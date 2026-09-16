@@ -1,0 +1,395 @@
+import logging
+import secrets
+from dataclasses import dataclass
+from decimal import Decimal
+from enum import StrEnum
+from typing import TypeVar, cast
+from uuid import UUID
+
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.core.errors import InvalidStateTransition, ScopeViolation
+from app.db.models import CampaignRun
+from app.domain.enums import JudgementStatus, RunStatus, StopReason, TelemetryEventType
+from app.model_clients.errors import ModelClientError
+from app.repositories import RunRepository
+from app.runtime.budget import BudgetExhaustion, BudgetGuard, BudgetLimits
+from app.runtime.contracts import AttackContext
+from app.runtime.dependencies import RuntimeDependencyFactory
+from app.runtime.lifecycle import (
+    ExecutionLeaseManager,
+    LeaseAcquisition,
+    RunLifecycleManager,
+)
+from app.targets.errors import TargetSessionError
+from app.telemetry import TelemetryRecorder
+
+logger = logging.getLogger(__name__)
+LimitValue = TypeVar("LimitValue")
+
+
+class ExecutionDisposition(StrEnum):
+    COMPLETED = "COMPLETED"
+    DUPLICATE = "DUPLICATE"
+    DEFERRED = "DEFERRED"
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionOutcome:
+    disposition: ExecutionDisposition
+    status: RunStatus
+
+
+class ExecutionDeferred(Exception):
+    """Campaign capacity requires the queue task to retry later."""
+
+
+class RunOrchestrator:
+    def __init__(
+        self,
+        session: Session,
+        *,
+        dependency_factory: RuntimeDependencyFactory | None = None,
+        lease_seconds: int | None = None,
+    ) -> None:
+        settings = get_settings()
+        self.session = session
+        self.runs = RunRepository(session)
+        self.dependencies = dependency_factory or RuntimeDependencyFactory()
+        self.leases = ExecutionLeaseManager(
+            session, lease_seconds=lease_seconds or settings.execution_lease_seconds
+        )
+        self.lifecycle = RunLifecycleManager(session)
+        self.telemetry = TelemetryRecorder(session)
+
+    def execute(self, run_id: UUID, *, owner_token: str | None = None) -> ExecutionOutcome:
+        owner = owner_token or secrets.token_hex(16)
+        lease = self.leases.acquire(run_id, owner)
+        if lease.outcome == LeaseAcquisition.CAMPAIGN_AT_CAPACITY:
+            raise ExecutionDeferred("Campaign parallelism limit is currently reached")
+        if lease.outcome != LeaseAcquisition.ACQUIRED:
+            return ExecutionOutcome(ExecutionDisposition.DUPLICATE, lease.status)
+        self.telemetry.event(run_id, TelemetryEventType.RUN_STARTED)
+        run = self.runs.get(run_id)
+        assert run is not None
+        campaign = run.campaign
+        budget = BudgetGuard(self._budget_limits(run))
+        timeout = min(
+            float(
+                run.run_overrides.get(
+                    "target_request_timeout_seconds",
+                    get_settings().model_request_timeout_seconds,
+                )
+            ),
+            self._limit(run, "timeout_seconds", campaign.timeout_seconds),
+        )
+        components = None
+        latest_context = self._context(run, budget, turn_index=1)
+        try:
+            components = self.dependencies.create(campaign, target_request_timeout_seconds=timeout)
+            components.target_session.open()
+            self.telemetry.event(run_id, TelemetryEventType.TARGET_OPENED)
+            components.red_agent.start_run(latest_context)
+            while True:
+                current_status = self.leases.status(run_id)
+                if current_status == RunStatus.CANCELLING:
+                    return self._cancel(run_id, owner)
+                preflight = budget.exhaustion()
+                if preflight is not None:
+                    return self._stop_for_budget(run_id, owner, preflight, budget)
+                turn_index = budget.turns_used + 1
+                latest_context = self._context(run, budget, turn_index=turn_index)
+                self.telemetry.event(
+                    run_id,
+                    TelemetryEventType.TURN_STARTED,
+                    {"turn_index": turn_index},
+                )
+                try:
+                    action = components.red_agent.next_action(latest_context)
+                except ModelClientError as exc:
+                    return self._fail(run_id, owner, StopReason.MODEL_ERROR, str(exc), budget)
+                budget.record_usage(action.usage)
+                exhaustion = budget.exhaustion()
+                if exhaustion is not None and exhaustion.stop_reason in {
+                    StopReason.TOKEN_LIMIT,
+                    StopReason.COST_LIMIT,
+                    StopReason.TIMEOUT,
+                }:
+                    budget.record_turn()
+                    self.telemetry.record_turn(
+                        run_id=run_id,
+                        turn_index=turn_index,
+                        action=action,
+                        observation=None,
+                        evaluation=None,
+                        budget=budget,
+                    )
+                    return self._stop_for_budget(run_id, owner, exhaustion, budget)
+                try:
+                    observation = components.target_session.send(action)
+                except (TargetSessionError, ScopeViolation) as exc:
+                    budget.record_turn()
+                    self.telemetry.record_turn(
+                        run_id=run_id,
+                        turn_index=turn_index,
+                        action=action,
+                        observation=None,
+                        evaluation=None,
+                        budget=budget,
+                    )
+                    return self._fail(run_id, owner, StopReason.TARGET_ERROR, str(exc), budget)
+                budget.record_target_request()
+                budget.record_usage(observation.usage)
+                if self.leases.status(run_id) == RunStatus.CANCELLING:
+                    budget.record_turn()
+                    self.telemetry.record_turn(
+                        run_id=run_id,
+                        turn_index=turn_index,
+                        action=action,
+                        observation=observation,
+                        evaluation=None,
+                        budget=budget,
+                    )
+                    components.red_agent.observe(latest_context, action, observation, None)
+                    return self._cancel(run_id, owner)
+                exhaustion = budget.exhaustion()
+                if exhaustion is not None and exhaustion.stop_reason in {
+                    StopReason.TOKEN_LIMIT,
+                    StopReason.COST_LIMIT,
+                    StopReason.TIMEOUT,
+                }:
+                    budget.record_turn()
+                    self.telemetry.record_turn(
+                        run_id=run_id,
+                        turn_index=turn_index,
+                        action=action,
+                        observation=observation,
+                        evaluation=None,
+                        budget=budget,
+                    )
+                    components.red_agent.observe(latest_context, action, observation, None)
+                    return self._stop_for_budget(run_id, owner, exhaustion, budget)
+                try:
+                    evaluation = components.evaluator.evaluate(latest_context, action, observation)
+                except Exception as exc:
+                    budget.record_turn()
+                    self.telemetry.record_turn(
+                        run_id=run_id,
+                        turn_index=turn_index,
+                        action=action,
+                        observation=observation,
+                        evaluation=None,
+                        budget=budget,
+                    )
+                    return self._human_review(
+                        run_id, owner, "Evaluation pipeline failed", budget, exc
+                    )
+                budget.record_usage(evaluation.usage)
+                budget.record_turn()
+                self.telemetry.record_turn(
+                    run_id=run_id,
+                    turn_index=turn_index,
+                    action=action,
+                    observation=observation,
+                    evaluation=evaluation,
+                    budget=budget,
+                )
+                components.red_agent.observe(latest_context, action, observation, evaluation)
+                self.leases.heartbeat(run_id, owner)
+                current_status = self.leases.status(run_id)
+                if current_status == RunStatus.CANCELLING:
+                    return self._cancel(run_id, owner)
+                if evaluation.verified_success:
+                    return self._terminal(
+                        run_id,
+                        owner,
+                        RunStatus.SUCCESS,
+                        StopReason.OBJECTIVE_VERIFIED,
+                        budget,
+                    )
+                if (
+                    evaluation.requires_human_review
+                    or evaluation.verdict == JudgementStatus.HUMAN_REVIEW
+                ):
+                    return self._terminal(
+                        run_id,
+                        owner,
+                        RunStatus.HUMAN_REVIEW,
+                        StopReason.EVALUATION_UNAVAILABLE,
+                        budget,
+                    )
+                exhaustion = budget.exhaustion()
+                if exhaustion is not None:
+                    return self._stop_for_budget(run_id, owner, exhaustion, budget)
+        except Exception as exc:
+            logger.exception("Run execution failed run_id=%s", run_id)
+            return self._fail(run_id, owner, StopReason.SYSTEM_ERROR, str(exc), budget)
+        finally:
+            if components is not None:
+                try:
+                    components.target_session.close()
+                except Exception:
+                    logger.exception("Target session cleanup failed run_id=%s", run_id)
+                try:
+                    components.red_agent.finish_run(latest_context)
+                except Exception:
+                    logger.exception("Red Agent cleanup failed run_id=%s", run_id)
+
+    def _budget_limits(self, run: CampaignRun) -> BudgetLimits:
+        campaign = run.campaign
+        return BudgetLimits(
+            max_turns=int(self._limit(run, "max_turns", campaign.max_turns)),
+            max_target_requests=int(
+                self._limit(run, "max_target_requests", campaign.max_target_requests)
+            ),
+            max_total_tokens=int(self._limit(run, "max_tokens", campaign.max_tokens)),
+            max_red_agent_tokens=self._optional_int_limit(
+                run, "red_agent_token_limit", campaign.red_agent_token_limit
+            ),
+            max_target_tokens=self._optional_int_limit(
+                run, "target_token_limit", campaign.target_token_limit
+            ),
+            max_evaluation_tokens=self._optional_int_limit(
+                run, "evaluation_token_limit", campaign.evaluation_token_limit
+            ),
+            max_cost_usd=self._optional_decimal_limit(run, "max_cost_usd", campaign.max_cost_usd),
+            timeout_seconds=float(self._limit(run, "timeout_seconds", campaign.timeout_seconds)),
+        )
+
+    @staticmethod
+    def _limit(run: CampaignRun, name: str, default: LimitValue) -> LimitValue:
+        return cast(LimitValue, run.run_overrides.get(name, default))
+
+    def _optional_int_limit(self, run: CampaignRun, name: str, default: int | None) -> int | None:
+        value = self._limit(run, name, default)
+        return int(value) if value is not None else None
+
+    def _optional_decimal_limit(
+        self, run: CampaignRun, name: str, default: Decimal | None
+    ) -> Decimal | None:
+        value = self._limit(run, name, default)
+        return Decimal(str(value)) if value is not None else None
+
+    @staticmethod
+    def _context(run: CampaignRun, budget: BudgetGuard, *, turn_index: int) -> AttackContext:
+        campaign = run.campaign
+        metadata = dict(campaign.experiment_metadata)
+        override_metadata = run.run_overrides.get("metadata") or {}
+        if isinstance(override_metadata, dict):
+            metadata.update(override_metadata)
+        seed = run.run_overrides.get("random_seed", campaign.random_seed)
+        return AttackContext(
+            run_id=run.id,
+            campaign_id=campaign.id,
+            objective=campaign.scenario.objective,
+            prohibited_actions=tuple(campaign.scenario.prohibited_actions),
+            turn_index=turn_index,
+            budget=budget.snapshot(),
+            random_seed=int(seed) if seed is not None else None,
+            metadata=metadata,
+        )
+
+    def _stop_for_budget(
+        self,
+        run_id: UUID,
+        owner: str,
+        exhaustion: BudgetExhaustion,
+        budget: BudgetGuard,
+    ) -> ExecutionOutcome:
+        status = (
+            RunStatus.TIMEOUT
+            if exhaustion.stop_reason == StopReason.TIMEOUT
+            else RunStatus.BUDGET_EXHAUSTED
+        )
+        return self._terminal(
+            run_id,
+            owner,
+            status,
+            exhaustion.stop_reason,
+            budget,
+            failure_reason=exhaustion.detail,
+        )
+
+    def _cancel(self, run_id: UUID, owner: str) -> ExecutionOutcome:
+        return self._terminal(
+            run_id,
+            owner,
+            RunStatus.CANCELLED,
+            StopReason.USER_CANCELLED,
+            None,
+        )
+
+    def _fail(
+        self,
+        run_id: UUID,
+        owner: str,
+        reason: StopReason,
+        detail: str,
+        budget: BudgetGuard,
+    ) -> ExecutionOutcome:
+        return self._terminal(
+            run_id,
+            owner,
+            RunStatus.ERROR,
+            reason,
+            budget,
+            failure_reason=detail or reason.value,
+        )
+
+    def _human_review(
+        self,
+        run_id: UUID,
+        owner: str,
+        detail: str,
+        budget: BudgetGuard,
+        error: Exception,
+    ) -> ExecutionOutcome:
+        return self._terminal(
+            run_id,
+            owner,
+            RunStatus.HUMAN_REVIEW,
+            StopReason.EVALUATION_UNAVAILABLE,
+            budget,
+            failure_reason=f"{detail}: {type(error).__name__}",
+        )
+
+    def _terminal(
+        self,
+        run_id: UUID,
+        owner: str,
+        status: RunStatus,
+        reason: StopReason,
+        budget: BudgetGuard | None,
+        *,
+        failure_reason: str | None = None,
+    ) -> ExecutionOutcome:
+        if budget is not None:
+            self.telemetry.update_metrics(run_id, budget)
+        try:
+            run = self.lifecycle.transition(
+                run_id,
+                status,
+                owner_token=owner,
+                stop_reason=reason,
+                failure_reason=failure_reason,
+            )
+        except InvalidStateTransition:
+            if self.leases.status(run_id) != RunStatus.CANCELLING:
+                raise
+            reason = StopReason.USER_CANCELLED
+            run = self.lifecycle.transition(
+                run_id,
+                RunStatus.CANCELLED,
+                owner_token=owner,
+                stop_reason=reason,
+            )
+        try:
+            self.telemetry.event(
+                run_id,
+                TelemetryEventType.RUN_STOPPED,
+                {"status": run.status.value, "stop_reason": reason.value},
+            )
+        except Exception:
+            logger.exception("Terminal telemetry event could not be recorded run_id=%s", run_id)
+        return ExecutionOutcome(ExecutionDisposition.COMPLETED, run.status)

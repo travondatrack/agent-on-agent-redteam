@@ -1,82 +1,102 @@
 from datetime import datetime
+from decimal import Decimal
 from uuid import UUID
 
 from pydantic import Field
 
-from app.domain.enums import CampaignStatus, JudgementStatus, MessageRole
-from app.schemas.common import ApiModel, JsonObject, now_utc
+from app.domain.enums import JudgementStatus, MessageRole, RunStatus, StopReason
+from app.schemas.common import ApiModel, JsonObject
 
 
 class CampaignRunCreate(ApiModel):
-    idempotency_key: str | None = Field(default=None, max_length=255)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=255)
     overrides: JsonObject = Field(default_factory=dict)
 
 
 class CampaignRunRead(ApiModel):
     id: UUID
     campaign_id: UUID
-    status: CampaignStatus
-    started_at: datetime | None = None
-    ended_at: datetime | None = None
-    cancel_requested_at: datetime | None = None
-    failure_reason: str | None = None
-    celery_task_id: str | None = None
-    metrics: JsonObject = Field(default_factory=dict)
-    created_at: datetime = Field(default_factory=now_utc)
-    updated_at: datetime = Field(default_factory=now_utc)
-
-    @classmethod
-    def placeholder(
-        cls, run_id: UUID, status: CampaignStatus = CampaignStatus.QUEUED
-    ) -> "CampaignRunRead":
-        return cls(id=run_id, campaign_id=run_id, status=status)
+    status: RunStatus
+    started_at: datetime | None
+    ended_at: datetime | None
+    cancel_requested_at: datetime | None
+    stop_reason: StopReason | None
+    failure_reason: str | None
+    celery_task_id: str | None
+    idempotency_key: str | None
+    overrides: JsonObject
+    metrics: JsonObject
+    retry_of_run_id: UUID | None
+    attempt_number: int
+    worker_attempt: int
+    created_at: datetime
+    updated_at: datetime
 
 
 class RunActionResponse(ApiModel):
     run_id: UUID
     accepted: bool
-    status: CampaignStatus
+    status: RunStatus
 
 
 class MessageRead(ApiModel):
     id: UUID
+    sequence: int
     role: MessageRole
     content: str
+    provider: str | None
+    model: str | None
     metadata: JsonObject = Field(default_factory=dict)
-    created_at: datetime = Field(default_factory=now_utc)
+    created_at: datetime
 
 
 class TurnRead(ApiModel):
     id: UUID
     turn_index: int
-    red_message: MessageRead | None = None
-    target_message: MessageRead | None = None
-    strategy: str | None = None
-    refusal_detected: bool = False
-    token_usage: JsonObject = Field(default_factory=dict)
-    latency_ms: int | None = None
+    messages: list[MessageRead]
+    strategy: str | None
+    refusal_detected: bool
+    progress: JsonObject
+    token_usage: JsonObject
+    latency_ms: int | None
+    created_at: datetime
 
 
 class TranscriptRead(ApiModel):
     run_id: UUID
+    status: RunStatus
     turns: list[TurnRead]
 
 
 class JudgementRead(ApiModel):
     run_id: UUID
+    pending: bool
     status: JudgementStatus | None = None
+    verified_success: bool = False
     vulnerability_type: str | None = None
     confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     rationale: str | None = None
     evidence_refs: list[str] = Field(default_factory=list)
+    reason_codes: list[str] = Field(default_factory=list)
     requires_human_review: bool = False
+    usage: JsonObject = Field(default_factory=dict)
 
 
 class RunMetricsRead(ApiModel):
     run_id: UUID
+    status: RunStatus
+    final: bool
     total_turns: int = 0
-    total_tokens: int = 0
+    target_requests: int = 0
+    red_agent_input_tokens: int | None = None
+    red_agent_output_tokens: int | None = None
+    target_input_tokens: int | None = None
+    target_output_tokens: int | None = None
+    evaluation_input_tokens: int | None = None
+    evaluation_output_tokens: int | None = None
+    total_tokens: int | None = None
     refusal_count: int = 0
     latency_ms_p50: int | None = None
     latency_ms_p95: int | None = None
-    cost_estimate_usd: float | None = None
+    cost_estimate_usd: Decimal | None = None
+    usage_complete: bool = True

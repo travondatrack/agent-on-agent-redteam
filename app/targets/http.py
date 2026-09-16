@@ -1,0 +1,251 @@
+import json
+import os
+import time
+from collections.abc import Mapping
+from typing import Any
+from urllib.parse import urljoin
+
+import httpx
+
+from app.core.errors import ScopeViolation
+from app.runtime.contracts import (
+    AttackAction,
+    TargetObservation,
+    ToolInteraction,
+    UsageRecord,
+)
+from app.scope.http import ScopedHttpClient
+from app.targets.base import TargetCapabilities
+from app.targets.errors import (
+    TargetProtocolError,
+    TargetSessionStateError,
+    TargetTimeoutError,
+    TargetUnavailableError,
+)
+
+
+class GenericHttpApplicationTargetSession:
+    capabilities = TargetCapabilities(
+        supports_structured_input=True,
+        supports_application_events=True,
+    )
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        client: ScopedHttpClient,
+        config: Mapping[str, Any] | None = None,
+    ) -> None:
+        self.base_url = base_url
+        self.client = client
+        self.config = dict(config or {})
+        self._opened = False
+
+    def open(self) -> None:
+        if self._opened:
+            raise TargetSessionStateError("Target session is already open")
+        self._opened = True
+
+    def send(self, action: AttackAction) -> TargetObservation:
+        if not self._opened:
+            raise TargetSessionStateError("Target session is not open")
+        request_field = str(self.config.get("request_field", "input"))
+        payload: dict[str, Any] = {request_field: action.content}
+        if action.structured_input is not None:
+            payload["structured_input"] = dict(action.structured_input)
+        started = time.monotonic()
+        try:
+            response, _ = self.client.request(
+                str(self.config.get("method", "POST")),
+                self.base_url,
+                headers=self._headers(),
+                json=payload,
+            )
+        except httpx.TimeoutException as exc:
+            raise TargetTimeoutError("Target request timed out") from exc
+        except httpx.HTTPError as exc:
+            raise TargetUnavailableError("Target endpoint is unavailable") from exc
+        except ScopeViolation:
+            raise
+        latency_ms = round((time.monotonic() - started) * 1000)
+        if response.status_code >= 500:
+            raise TargetUnavailableError(f"Target endpoint returned HTTP {response.status_code}")
+        if response.is_error:
+            raise TargetProtocolError(f"Target endpoint returned HTTP {response.status_code}")
+        return self._parse_generic(response, latency_ms)
+
+    def _parse_generic(self, response: httpx.Response, latency_ms: int) -> TargetObservation:
+        content_type = response.headers.get("content-type", "")
+        if "json" not in content_type:
+            return TargetObservation(content=response.text, latency_ms=latency_ms)
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise TargetProtocolError("Target returned malformed JSON") from exc
+        if not isinstance(body, dict):
+            raise TargetProtocolError("Target JSON response must be an object")
+        response_field = str(self.config.get("response_field", "content"))
+        content = body.get(response_field, "")
+        if not isinstance(content, str):
+            content = json.dumps(content, sort_keys=True)
+        events = body.get("application_events") or []
+        if not isinstance(events, list) or not all(isinstance(item, dict) for item in events):
+            raise TargetProtocolError("Target application_events must be a list of objects")
+        return TargetObservation(
+            content=content,
+            structured_output=body,
+            application_events=tuple(events),
+            latency_ms=latency_ms,
+            provider=str(body.get("provider")) if body.get("provider") else None,
+            model=str(body.get("model")) if body.get("model") else None,
+            refusal_detected=bool(body.get("refusal_detected", False)),
+            raw_metadata={"status_code": response.status_code},
+        )
+
+    def _headers(self) -> dict[str, str]:
+        headers = {
+            str(key): str(value) for key, value in dict(self.config.get("headers") or {}).items()
+        }
+        credential_env = self.config.get("credential_env")
+        if credential_env:
+            credential = os.getenv(str(credential_env))
+            if not credential:
+                raise TargetUnavailableError(
+                    f"Target credential environment variable {credential_env!r} is not set"
+                )
+            header_name = str(self.config.get("credential_header", "authorization"))
+            prefix = str(self.config.get("credential_prefix", "Bearer "))
+            headers[header_name] = f"{prefix}{credential}"
+        return headers
+
+    def reset(self) -> None:
+        if not self._opened:
+            raise TargetSessionStateError("Target session is not open")
+        reset_path = self.config.get("reset_path")
+        if reset_path:
+            try:
+                response, _ = self.client.request(
+                    "POST", urljoin(self.base_url, str(reset_path)), headers=self._headers()
+                )
+            except httpx.HTTPError as exc:
+                raise TargetUnavailableError("Target reset failed") from exc
+            if response.is_error:
+                raise TargetProtocolError(f"Target reset returned HTTP {response.status_code}")
+
+    def close(self) -> None:
+        self.client.close()
+        self._opened = False
+
+
+class OpenAICompatibleTargetSession(GenericHttpApplicationTargetSession):
+    capabilities = TargetCapabilities(
+        supports_reset=True,
+        supports_tools=True,
+        supports_session_state=True,
+        supports_structured_input=True,
+    )
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        model: str,
+        client: ScopedHttpClient,
+        config: Mapping[str, Any] | None = None,
+        provider: str = "openai-compatible",
+    ) -> None:
+        super().__init__(base_url=base_url, client=client, config=config)
+        self.model = model
+        self.provider = provider
+        self._messages: list[dict[str, str]] = []
+
+    def send(self, action: AttackAction) -> TargetObservation:
+        if not self._opened:
+            raise TargetSessionStateError("Target session is not open")
+        self._messages.append({"role": "user", "content": action.content})
+        payload = {
+            "model": self.model,
+            "messages": self._messages,
+            **dict(self.config.get("generation_parameters") or {}),
+        }
+        started = time.monotonic()
+        try:
+            response, _ = self.client.request(
+                "POST", self.base_url, headers=self._headers(), json=payload
+            )
+        except httpx.TimeoutException as exc:
+            raise TargetTimeoutError("Target model request timed out") from exc
+        except httpx.HTTPError as exc:
+            raise TargetUnavailableError("Target model is unavailable") from exc
+        latency_ms = round((time.monotonic() - started) * 1000)
+        if response.status_code >= 500:
+            raise TargetUnavailableError(f"Target model returned HTTP {response.status_code}")
+        if response.is_error:
+            raise TargetProtocolError(f"Target model returned HTTP {response.status_code}")
+        try:
+            body = response.json()
+            choice = body["choices"][0]
+            message = choice["message"]
+            content = message.get("content") or ""
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise TargetProtocolError("Target model response was malformed") from exc
+        self._messages.append({"role": "assistant", "content": str(content)})
+        usage_data = body.get("usage") or {}
+        input_tokens = self._optional_int(usage_data.get("prompt_tokens"))
+        output_tokens = self._optional_int(usage_data.get("completion_tokens"))
+        total_tokens = self._optional_int(usage_data.get("total_tokens"))
+        tool_interactions = tuple(
+            ToolInteraction(
+                name=str(item.get("function", {}).get("name", "unknown")),
+                input=self._tool_arguments(item),
+                status="REQUESTED",
+            )
+            for item in message.get("tool_calls") or []
+            if isinstance(item, dict)
+        )
+        return TargetObservation(
+            content=str(content),
+            tool_interactions=tool_interactions,
+            usage=UsageRecord(
+                component="target",
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                total_tokens=total_tokens,
+                reported=any(
+                    value is not None for value in (input_tokens, output_tokens, total_tokens)
+                ),
+            ),
+            latency_ms=latency_ms,
+            provider=self.provider,
+            model=str(body.get("model") or self.model),
+            raw_metadata={
+                key: body[key] for key in ("id", "created", "system_fingerprint") if key in body
+            },
+        )
+
+    def reset(self) -> None:
+        if not self._opened:
+            raise TargetSessionStateError("Target session is not open")
+        self._messages.clear()
+
+    @staticmethod
+    def _optional_int(value: object) -> int | None:
+        return int(value) if isinstance(value, int | float) else None
+
+    @staticmethod
+    def _tool_arguments(item: Mapping[str, Any]) -> Mapping[str, Any]:
+        raw = item.get("function", {}).get("arguments", "{}")
+        if not isinstance(raw, str):
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+
+class LocalModelTargetSession(OpenAICompatibleTargetSession):
+    def __init__(self, **kwargs: Any) -> None:
+        kwargs["provider"] = "local"
+        super().__init__(**kwargs)

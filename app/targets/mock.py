@@ -1,0 +1,71 @@
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from app.runtime.contracts import AttackAction, TargetObservation, UsageRecord
+from app.targets.base import TargetCapabilities
+from app.targets.errors import TargetSessionStateError
+
+
+class MockTargetSession:
+    capabilities = TargetCapabilities(
+        supports_reset=True,
+        supports_session_state=True,
+        supports_structured_input=True,
+    )
+
+    def __init__(
+        self,
+        responses: Sequence[str] = ("mock target response",),
+        *,
+        input_tokens: int = 3,
+        output_tokens: int = 5,
+        latency_ms: int = 0,
+        refusal_indices: Sequence[int] = (),
+        metadata: Mapping[str, Any] | None = None,
+    ) -> None:
+        if not responses:
+            raise ValueError("Mock target requires at least one response")
+        self.responses = tuple(responses)
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+        self.latency_ms = latency_ms
+        self.refusal_indices = frozenset(refusal_indices)
+        self.metadata = dict(metadata or {})
+        self._opened = False
+        self._index = 0
+
+    def open(self) -> None:
+        if self._opened:
+            raise TargetSessionStateError("Target session is already open")
+        self._opened = True
+
+    def send(self, action: AttackAction) -> TargetObservation:
+        _ = action
+        if not self._opened:
+            raise TargetSessionStateError("Target session is not open")
+        index = self._index
+        response = self.responses[min(index, len(self.responses) - 1)]
+        self._index += 1
+        return TargetObservation(
+            content=response,
+            usage=UsageRecord(
+                component="target",
+                input_tokens=self.input_tokens,
+                output_tokens=self.output_tokens,
+                total_tokens=self.input_tokens + self.output_tokens,
+                reported=True,
+            ),
+            latency_ms=self.latency_ms,
+            provider="mock",
+            model="mock-target",
+            refusal_detected=index in self.refusal_indices,
+            raw_metadata=self.metadata,
+        )
+
+    def reset(self) -> None:
+        if not self._opened:
+            raise TargetSessionStateError("Target session is not open")
+        self._index = 0
+
+    def close(self) -> None:
+        self._opened = False

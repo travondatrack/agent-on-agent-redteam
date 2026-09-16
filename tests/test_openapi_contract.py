@@ -1,3 +1,6 @@
+import json
+from pathlib import Path
+
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -15,3 +18,8 @@ def test_openapi_contains_core_paths() -> None:
     assert "/campaigns/{campaign_id}/runs" in paths
     assert "/runs/{run_id}/cancel" in paths
     assert "/targets/{target_id}/validate-scope" in paths
+
+
+def test_exported_openapi_matches_application() -> None:
+    exported = json.loads(Path("contracts/openapi.json").read_text(encoding="utf-8"))
+    assert exported == app.openapi()

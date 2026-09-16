@@ -1,0 +1,71 @@
+from collections.abc import Mapping
+from typing import Any
+from urllib.parse import urljoin
+
+import httpx
+
+from app.core.errors import ScopeViolation
+from app.scope.guard import ScopeDecision, ScopeGuard
+
+
+class ScopedHttpClient:
+    def __init__(
+        self,
+        scope_guard: ScopeGuard,
+        *,
+        timeout: float,
+        transport: httpx.BaseTransport | None = None,
+        max_redirects: int = 5,
+    ) -> None:
+        self.scope_guard = scope_guard
+        self.max_redirects = max_redirects
+        self.client = httpx.Client(
+            timeout=timeout,
+            follow_redirects=False,
+            transport=transport,
+        )
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        json: Any = None,
+    ) -> tuple[httpx.Response, ScopeDecision]:
+        current_url = url
+        for redirect_count in range(self.max_redirects + 1):
+            decision = self.scope_guard.evaluate(current_url)
+            if not decision.allowed:
+                raise ScopeViolation(
+                    "Outbound target destination is outside the configured scope",
+                    details={"reason_codes": list(decision.reason_codes)},
+                )
+            decision = self.scope_guard.revalidate(current_url, decision)
+            if not decision.allowed:
+                raise ScopeViolation(
+                    "Target DNS results changed before connection",
+                    details={"reason_codes": list(decision.reason_codes)},
+                )
+            response = self.client.request(method, current_url, headers=headers, json=json)
+            if response.status_code not in {301, 302, 303, 307, 308}:
+                return response, decision
+            location = response.headers.get("location")
+            if not location:
+                return response, decision
+            if redirect_count == self.max_redirects:
+                raise ScopeViolation("Target exceeded the redirect limit")
+            current_url = urljoin(current_url, location)
+            if response.status_code == 303:
+                method = "GET"
+                json = None
+        raise ScopeViolation("Target redirect validation failed")
+
+    def close(self) -> None:
+        self.client.close()
+
+    def __enter__(self) -> "ScopedHttpClient":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()

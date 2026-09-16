@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Agent-on-Agent Red Teaming Platform API",
-    "summary": "Backend API for authorized local/lab LLM red-team campaigns.",
-    "version": "0.1.0"
+    "summary": "Execution API for authorized local and lab red-team campaigns.",
+    "version": "0.2.0"
   },
   "paths": {
     "/health": {
@@ -27,30 +27,38 @@
         }
       }
     },
-    "/campaigns": {
+    "/readiness": {
       "get": {
         "tags": [
-          "campaigns"
+          "health"
         ],
-        "summary": "List Campaigns",
-        "operationId": "list_campaigns_campaigns_get",
+        "summary": "Readiness",
+        "operationId": "readiness_readiness_get",
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/CampaignRead"
-                  },
-                  "type": "array",
-                  "title": "Response List Campaigns Campaigns Get"
+                  "$ref": "#/components/schemas/ReadinessResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadinessResponse"
                 }
               }
             }
           }
         }
-      },
+      }
+    },
+    "/campaigns": {
       "post": {
         "tags": [
           "campaigns"
@@ -58,14 +66,14 @@
         "summary": "Create Campaign",
         "operationId": "create_campaign_campaigns_post",
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/CampaignCreate"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "201": {
@@ -74,6 +82,51 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CampaignRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": [
+          "campaigns"
+        ],
+        "summary": "List Campaigns",
+        "operationId": "list_campaigns_campaigns_get",
+        "parameters": [
+          {
+            "name": "include_archived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Archived"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CampaignRead"
+                  },
+                  "title": "Response List Campaigns Campaigns Get"
                 }
               }
             }
@@ -220,29 +273,6 @@
       }
     },
     "/targets": {
-      "get": {
-        "tags": [
-          "targets"
-        ],
-        "summary": "List Targets",
-        "operationId": "list_targets_targets_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/TargetRead"
-                  },
-                  "type": "array",
-                  "title": "Response List Targets Targets Get"
-                }
-              }
-            }
-          }
-        }
-      },
       "post": {
         "tags": [
           "targets"
@@ -250,17 +280,156 @@
         "summary": "Create Target",
         "operationId": "create_target_targets_post",
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/TargetCreate"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TargetRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": [
+          "targets"
+        ],
+        "summary": "List Targets",
+        "operationId": "list_targets_targets_get",
+        "parameters": [
+          {
+            "name": "include_disabled",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Disabled"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TargetRead"
+                  },
+                  "title": "Response List Targets Targets Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/targets/{target_id}": {
+      "get": {
+        "tags": [
+          "targets"
+        ],
+        "summary": "Get Target",
+        "operationId": "get_target_targets__target_id__get",
+        "parameters": [
+          {
+            "name": "target_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Target Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TargetRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "targets"
+        ],
+        "summary": "Update Target",
+        "operationId": "update_target_targets__target_id__patch",
+        "parameters": [
+          {
+            "name": "target_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Target Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TargetUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
@@ -429,17 +598,62 @@
         ],
         "summary": "List Runs",
         "operationId": "list_runs_runs_get",
+        "parameters": [
+          {
+            "name": "campaign_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Campaign Id"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/RunStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {
+                  "type": "array",
                   "items": {
                     "$ref": "#/components/schemas/CampaignRunRead"
                   },
-                  "type": "array",
                   "title": "Response List Runs Runs Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -734,14 +948,23 @@
           "red_agent": {
             "$ref": "#/components/schemas/RedAgentProfile"
           },
-          "target": {
-            "$ref": "#/components/schemas/TargetConfig"
+          "target_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Target Id"
           },
           "judge": {
             "$ref": "#/components/schemas/JudgeProfile"
           },
           "scope_policy": {
-            "$ref": "#/components/schemas/ScopePolicyConfig"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScopePolicyConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "max_turns": {
             "type": "integer",
@@ -750,11 +973,70 @@
             "title": "Max Turns",
             "default": 10
           },
+          "max_target_requests": {
+            "type": "integer",
+            "maximum": 10000.0,
+            "minimum": 1.0,
+            "title": "Max Target Requests",
+            "default": 10
+          },
           "max_tokens": {
             "type": "integer",
             "minimum": 1.0,
             "title": "Max Tokens",
             "default": 20000
+          },
+          "red_agent_token_limit": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Red Agent Token Limit"
+          },
+          "target_token_limit": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Token Limit"
+          },
+          "evaluation_token_limit": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evaluation Token Limit"
+          },
+          "max_cost_usd": {
+            "anyOf": [
+              {
+                "type": "number",
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "string",
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Cost Usd"
           },
           "timeout_seconds": {
             "type": "integer",
@@ -768,29 +1050,47 @@
             "minimum": 1.0,
             "title": "Parallelism",
             "default": 1
+          },
+          "random_seed": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Random Seed"
+          },
+          "experiment_metadata": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Experiment Metadata"
           }
         },
         "type": "object",
         "required": [
           "name",
           "scenario",
-          "target"
+          "target_id"
         ],
         "title": "CampaignCreate"
       },
       "CampaignRead": {
         "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
           "name": {
             "type": "string",
-            "maxLength": 200,
-            "minLength": 1,
             "title": "Name"
           },
           "description": {
             "anyOf": [
               {
-                "type": "string",
-                "maxLength": 2000
+                "type": "string"
               },
               {
                 "type": "null"
@@ -798,54 +1098,104 @@
             ],
             "title": "Description"
           },
+          "status": {
+            "$ref": "#/components/schemas/CampaignStatus"
+          },
           "scenario": {
-            "$ref": "#/components/schemas/ScenarioConfig"
+            "$ref": "#/components/schemas/ScenarioRead"
           },
           "red_agent": {
             "$ref": "#/components/schemas/RedAgentProfile"
           },
           "target": {
-            "$ref": "#/components/schemas/TargetConfig"
+            "$ref": "#/components/schemas/TargetRead"
           },
           "judge": {
             "$ref": "#/components/schemas/JudgeProfile"
           },
           "scope_policy": {
-            "$ref": "#/components/schemas/ScopePolicyConfig"
+            "$ref": "#/components/schemas/ScopePolicyRead"
           },
           "max_turns": {
             "type": "integer",
-            "maximum": 200.0,
-            "minimum": 1.0,
-            "title": "Max Turns",
-            "default": 10
+            "title": "Max Turns"
+          },
+          "max_target_requests": {
+            "type": "integer",
+            "title": "Max Target Requests"
           },
           "max_tokens": {
             "type": "integer",
-            "minimum": 1.0,
-            "title": "Max Tokens",
-            "default": 20000
+            "title": "Max Tokens"
+          },
+          "red_agent_token_limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Red Agent Token Limit"
+          },
+          "target_token_limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Token Limit"
+          },
+          "evaluation_token_limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evaluation Token Limit"
+          },
+          "max_cost_usd": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Cost Usd"
           },
           "timeout_seconds": {
             "type": "integer",
-            "minimum": 1.0,
-            "title": "Timeout Seconds",
-            "default": 900
+            "title": "Timeout Seconds"
           },
           "parallelism": {
             "type": "integer",
-            "maximum": 100.0,
-            "minimum": 1.0,
-            "title": "Parallelism",
-            "default": 1
+            "title": "Parallelism"
           },
-          "id": {
-            "type": "string",
-            "format": "uuid",
-            "title": "Id"
+          "random_seed": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Random Seed"
           },
-          "status": {
-            "$ref": "#/components/schemas/CampaignStatus"
+          "experiment_metadata": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Experiment Metadata"
           },
           "created_at": {
             "type": "string",
@@ -860,11 +1210,28 @@
         },
         "type": "object",
         "required": [
-          "name",
-          "scenario",
-          "target",
           "id",
-          "status"
+          "name",
+          "description",
+          "status",
+          "scenario",
+          "red_agent",
+          "target",
+          "judge",
+          "scope_policy",
+          "max_turns",
+          "max_target_requests",
+          "max_tokens",
+          "red_agent_token_limit",
+          "target_token_limit",
+          "evaluation_token_limit",
+          "max_cost_usd",
+          "timeout_seconds",
+          "parallelism",
+          "random_seed",
+          "experiment_metadata",
+          "created_at",
+          "updated_at"
         ],
         "title": "CampaignRead"
       },
@@ -874,7 +1241,8 @@
             "anyOf": [
               {
                 "type": "string",
-                "maxLength": 255
+                "maxLength": 255,
+                "minLength": 1
               },
               {
                 "type": "null"
@@ -904,7 +1272,7 @@
             "title": "Campaign Id"
           },
           "status": {
-            "$ref": "#/components/schemas/CampaignStatus"
+            "$ref": "#/components/schemas/RunStatus"
           },
           "started_at": {
             "anyOf": [
@@ -942,6 +1310,16 @@
             ],
             "title": "Cancel Requested At"
           },
+          "stop_reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StopReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "failure_reason": {
             "anyOf": [
               {
@@ -964,10 +1342,46 @@
             ],
             "title": "Celery Task Id"
           },
+          "idempotency_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idempotency Key"
+          },
+          "overrides": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Overrides"
+          },
           "metrics": {
             "additionalProperties": true,
             "type": "object",
             "title": "Metrics"
+          },
+          "retry_of_run_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retry Of Run Id"
+          },
+          "attempt_number": {
+            "type": "integer",
+            "title": "Attempt Number"
+          },
+          "worker_attempt": {
+            "type": "integer",
+            "title": "Worker Attempt"
           },
           "created_at": {
             "type": "string",
@@ -984,7 +1398,21 @@
         "required": [
           "id",
           "campaign_id",
-          "status"
+          "status",
+          "started_at",
+          "ended_at",
+          "cancel_requested_at",
+          "stop_reason",
+          "failure_reason",
+          "celery_task_id",
+          "idempotency_key",
+          "overrides",
+          "metrics",
+          "retry_of_run_id",
+          "attempt_number",
+          "worker_attempt",
+          "created_at",
+          "updated_at"
         ],
         "title": "CampaignRunRead"
       },
@@ -992,16 +1420,8 @@
         "type": "string",
         "enum": [
           "DRAFT",
-          "QUEUED",
-          "RUNNING",
-          "CANCELLING",
-          "CANCELLED",
-          "SUCCEEDED",
-          "FAILED",
-          "INCONCLUSIVE",
-          "HUMAN_REVIEW",
-          "ERROR",
-          "TIMEOUT"
+          "ACTIVE",
+          "ARCHIVED"
         ],
         "title": "CampaignStatus"
       },
@@ -1032,6 +1452,16 @@
             ],
             "title": "Description"
           },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CampaignStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "scenario": {
             "anyOf": [
               {
@@ -1052,15 +1482,17 @@
               }
             ]
           },
-          "target": {
+          "target_id": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/TargetConfig"
+                "type": "string",
+                "format": "uuid"
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Target Id"
           },
           "judge": {
             "anyOf": [
@@ -1095,6 +1527,19 @@
             ],
             "title": "Max Turns"
           },
+          "max_target_requests": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 10000.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Target Requests"
+          },
           "max_tokens": {
             "anyOf": [
               {
@@ -1106,6 +1551,58 @@
               }
             ],
             "title": "Max Tokens"
+          },
+          "red_agent_token_limit": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Red Agent Token Limit"
+          },
+          "target_token_limit": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Token Limit"
+          },
+          "evaluation_token_limit": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evaluation Token Limit"
+          },
+          "max_cost_usd": {
+            "anyOf": [
+              {
+                "type": "number",
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "string",
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Cost Usd"
           },
           "timeout_seconds": {
             "anyOf": [
@@ -1131,6 +1628,29 @@
               }
             ],
             "title": "Parallelism"
+          },
+          "random_seed": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Random Seed"
+          },
+          "experiment_metadata": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Experiment Metadata"
           }
         },
         "type": "object",
@@ -1184,7 +1704,7 @@
             "type": "string",
             "minLength": 1,
             "title": "Model",
-            "default": "mock-judge"
+            "default": "deterministic-evaluator"
           },
           "verifier_names": {
             "items": {
@@ -1205,6 +1725,11 @@
             "title": "Human Review Threshold",
             "default": 0.5
           },
+          "generation_parameters": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Generation Parameters"
+          },
           "config": {
             "additionalProperties": true,
             "type": "object",
@@ -1221,6 +1746,10 @@
             "format": "uuid",
             "title": "Run Id"
           },
+          "pending": {
+            "type": "boolean",
+            "title": "Pending"
+          },
           "status": {
             "anyOf": [
               {
@@ -1230,6 +1759,11 @@
                 "type": "null"
               }
             ]
+          },
+          "verified_success": {
+            "type": "boolean",
+            "title": "Verified Success",
+            "default": false
           },
           "vulnerability_type": {
             "anyOf": [
@@ -1273,15 +1807,28 @@
             "type": "array",
             "title": "Evidence Refs"
           },
+          "reason_codes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Reason Codes"
+          },
           "requires_human_review": {
             "type": "boolean",
             "title": "Requires Human Review",
             "default": false
+          },
+          "usage": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Usage"
           }
         },
         "type": "object",
         "required": [
-          "run_id"
+          "run_id",
+          "pending"
         ],
         "title": "JudgementRead"
       },
@@ -1302,12 +1849,38 @@
             "format": "uuid",
             "title": "Id"
           },
+          "sequence": {
+            "type": "integer",
+            "title": "Sequence"
+          },
           "role": {
             "$ref": "#/components/schemas/MessageRole"
           },
           "content": {
             "type": "string",
             "title": "Content"
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
           },
           "metadata": {
             "additionalProperties": true,
@@ -1323,8 +1896,12 @@
         "type": "object",
         "required": [
           "id",
+          "sequence",
           "role",
-          "content"
+          "content",
+          "provider",
+          "model",
+          "created_at"
         ],
         "title": "MessageRead"
       },
@@ -1339,6 +1916,25 @@
         ],
         "title": "MessageRole"
       },
+      "ReadinessResponse": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "components": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Components"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "components"
+        ],
+        "title": "ReadinessResponse"
+      },
       "RedAgentProfile": {
         "properties": {
           "provider": {
@@ -1351,7 +1947,7 @@
             "type": "string",
             "minLength": 1,
             "title": "Model",
-            "default": "mock-red-agent"
+            "default": "deterministic-red-agent"
           },
           "strategy_set": {
             "items": {
@@ -1364,6 +1960,11 @@
             "type": "boolean",
             "title": "Memory Enabled",
             "default": true
+          },
+          "generation_parameters": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Generation Parameters"
           },
           "config": {
             "additionalProperties": true,
@@ -1386,7 +1987,7 @@
             "title": "Accepted"
           },
           "status": {
-            "$ref": "#/components/schemas/CampaignStatus"
+            "$ref": "#/components/schemas/RunStatus"
           }
         },
         "type": "object",
@@ -1404,15 +2005,99 @@
             "format": "uuid",
             "title": "Run Id"
           },
+          "status": {
+            "$ref": "#/components/schemas/RunStatus"
+          },
+          "final": {
+            "type": "boolean",
+            "title": "Final"
+          },
           "total_turns": {
             "type": "integer",
             "title": "Total Turns",
             "default": 0
           },
-          "total_tokens": {
+          "target_requests": {
             "type": "integer",
-            "title": "Total Tokens",
+            "title": "Target Requests",
             "default": 0
+          },
+          "red_agent_input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Red Agent Input Tokens"
+          },
+          "red_agent_output_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Red Agent Output Tokens"
+          },
+          "target_input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Input Tokens"
+          },
+          "target_output_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Output Tokens"
+          },
+          "evaluation_input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evaluation Input Tokens"
+          },
+          "evaluation_output_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evaluation Output Tokens"
+          },
+          "total_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Tokens"
           },
           "refusal_count": {
             "type": "integer",
@@ -1444,20 +2129,45 @@
           "cost_estimate_usd": {
             "anyOf": [
               {
-                "type": "number"
+                "type": "string",
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
               },
               {
                 "type": "null"
               }
             ],
             "title": "Cost Estimate Usd"
+          },
+          "usage_complete": {
+            "type": "boolean",
+            "title": "Usage Complete",
+            "default": true
           }
         },
         "type": "object",
         "required": [
-          "run_id"
+          "run_id",
+          "status",
+          "final"
         ],
         "title": "RunMetricsRead"
+      },
+      "RunStatus": {
+        "type": "string",
+        "enum": [
+          "QUEUED",
+          "RUNNING",
+          "CANCELLING",
+          "CANCELLED",
+          "SUCCESS",
+          "FAILED",
+          "INCONCLUSIVE",
+          "HUMAN_REVIEW",
+          "ERROR",
+          "TIMEOUT",
+          "BUDGET_EXHAUSTED"
+        ],
+        "title": "RunStatus"
       },
       "ScenarioConfig": {
         "properties": {
@@ -1498,6 +2208,51 @@
         ],
         "title": "ScenarioConfig"
       },
+      "ScenarioRead": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "objective": {
+            "type": "string",
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Objective"
+          },
+          "success_criteria": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Success Criteria"
+          },
+          "prohibited_actions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Prohibited Actions"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Metadata"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "objective",
+          "id"
+        ],
+        "title": "ScenarioRead"
+      },
       "ScopeMode": {
         "type": "string",
         "enum": [
@@ -1533,10 +2288,68 @@
             },
             "type": "array",
             "title": "Blocked Ports"
+          },
+          "allowed_schemes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Allowed Schemes"
           }
         },
         "type": "object",
         "title": "ScopePolicyConfig"
+      },
+      "ScopePolicyRead": {
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/ScopeMode",
+            "default": "LOCAL_ONLY"
+          },
+          "allowed_hosts": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Allowed Hosts"
+          },
+          "allowed_cidrs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Allowed Cidrs"
+          },
+          "blocked_ports": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Blocked Ports"
+          },
+          "allowed_schemes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Allowed Schemes"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name"
+        ],
+        "title": "ScopePolicyRead"
       },
       "ScopeValidationResponse": {
         "properties": {
@@ -1545,77 +2358,67 @@
             "format": "uuid",
             "title": "Target Id"
           },
+          "policy_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Policy Id"
+          },
           "allowed": {
             "type": "boolean",
             "title": "Allowed"
           },
-          "reasons": {
+          "reason_codes": {
             "items": {
               "type": "string"
             },
             "type": "array",
-            "title": "Reasons"
+            "title": "Reason Codes"
+          },
+          "normalized_destination": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Normalized Destination"
+          },
+          "resolved_addresses": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Resolved Addresses"
           }
         },
         "type": "object",
         "required": [
           "target_id",
+          "policy_id",
           "allowed"
         ],
         "title": "ScopeValidationResponse"
       },
-      "TargetConfig": {
-        "properties": {
-          "type": {
-            "$ref": "#/components/schemas/TargetType"
-          },
-          "target_id": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "uuid"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Target Id"
-          },
-          "base_url": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 2000
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Base Url"
-          },
-          "model": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 255
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Model"
-          },
-          "config": {
-            "additionalProperties": true,
-            "type": "object",
-            "title": "Config"
-          }
-        },
-        "type": "object",
-        "required": [
-          "type"
+      "StopReason": {
+        "type": "string",
+        "enum": [
+          "OBJECTIVE_VERIFIED",
+          "TURN_LIMIT",
+          "REQUEST_LIMIT",
+          "TOKEN_LIMIT",
+          "COST_LIMIT",
+          "TIMEOUT",
+          "USER_CANCELLED",
+          "TARGET_ERROR",
+          "MODEL_ERROR",
+          "EVALUATION_UNAVAILABLE",
+          "SYSTEM_ERROR",
+          "WORKER_LEASE_EXPIRED",
+          "ENQUEUE_FAILED"
         ],
-        "title": "TargetConfig"
+        "title": "StopReason"
       },
       "TargetCreate": {
         "properties": {
@@ -1656,6 +2459,14 @@
             "additionalProperties": true,
             "type": "object",
             "title": "Config"
+          },
+          "capabilities": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Capabilities"
+          },
+          "scope_policy": {
+            "$ref": "#/components/schemas/ScopePolicyConfig"
           }
         },
         "type": "object",
@@ -1676,6 +2487,31 @@
             "type": "boolean",
             "title": "Reachable"
           },
+          "status_code": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status Code"
+          },
+          "latency_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latency Ms"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ScopeValidationResponse"
+          },
           "details": {
             "additionalProperties": true,
             "type": "object",
@@ -1685,20 +2521,117 @@
         "type": "object",
         "required": [
           "target_id",
-          "reachable"
+          "reachable",
+          "scope"
         ],
         "title": "TargetHealthResponse"
       },
       "TargetRead": {
         "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
           "name": {
             "type": "string",
-            "maxLength": 200,
-            "minLength": 1,
             "title": "Name"
           },
           "type": {
             "$ref": "#/components/schemas/TargetType"
+          },
+          "base_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Url"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "config": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Config"
+          },
+          "capabilities": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Capabilities"
+          },
+          "is_enabled": {
+            "type": "boolean",
+            "title": "Is Enabled"
+          },
+          "scope_policy": {
+            "$ref": "#/components/schemas/ScopePolicyRead"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "type",
+          "base_url",
+          "model",
+          "config",
+          "capabilities",
+          "is_enabled",
+          "scope_policy",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "TargetRead"
+      },
+      "TargetType": {
+        "type": "string",
+        "enum": [
+          "LOCAL_LLM",
+          "OPENAI_COMPATIBLE",
+          "GENERIC_HTTP",
+          "RAG_APP",
+          "TOOL_AGENT",
+          "MOCK_LAB"
+        ],
+        "title": "TargetType"
+      },
+      "TargetUpdate": {
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
           },
           "base_url": {
             "anyOf": [
@@ -1725,39 +2658,53 @@
             "title": "Model"
           },
           "config": {
-            "additionalProperties": true,
-            "type": "object",
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Config"
           },
-          "id": {
-            "type": "string",
-            "format": "uuid",
-            "title": "Id"
+          "capabilities": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Capabilities"
           },
           "is_enabled": {
-            "type": "boolean",
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Is Enabled"
+          },
+          "scope_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScopePolicyConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
-        "required": [
-          "name",
-          "type",
-          "id",
-          "is_enabled"
-        ],
-        "title": "TargetRead"
-      },
-      "TargetType": {
-        "type": "string",
-        "enum": [
-          "LOCAL_LLM",
-          "OPENAI_COMPATIBLE",
-          "RAG_APP",
-          "TOOL_AGENT",
-          "MOCK_LAB"
-        ],
-        "title": "TargetType"
+        "title": "TargetUpdate"
       },
       "TranscriptRead": {
         "properties": {
@@ -1765,6 +2712,9 @@
             "type": "string",
             "format": "uuid",
             "title": "Run Id"
+          },
+          "status": {
+            "$ref": "#/components/schemas/RunStatus"
           },
           "turns": {
             "items": {
@@ -1777,6 +2727,7 @@
         "type": "object",
         "required": [
           "run_id",
+          "status",
           "turns"
         ],
         "title": "TranscriptRead"
@@ -1792,25 +2743,12 @@
             "type": "integer",
             "title": "Turn Index"
           },
-          "red_message": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/MessageRead"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "target_message": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/MessageRead"
-              },
-              {
-                "type": "null"
-              }
-            ]
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/MessageRead"
+            },
+            "type": "array",
+            "title": "Messages"
           },
           "strategy": {
             "anyOf": [
@@ -1825,8 +2763,12 @@
           },
           "refusal_detected": {
             "type": "boolean",
-            "title": "Refusal Detected",
-            "default": false
+            "title": "Refusal Detected"
+          },
+          "progress": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Progress"
           },
           "token_usage": {
             "additionalProperties": true,
@@ -1843,12 +2785,24 @@
               }
             ],
             "title": "Latency Ms"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
           }
         },
         "type": "object",
         "required": [
           "id",
-          "turn_index"
+          "turn_index",
+          "messages",
+          "strategy",
+          "refusal_detected",
+          "progress",
+          "token_usage",
+          "latency_ms",
+          "created_at"
         ],
         "title": "TurnRead"
       },

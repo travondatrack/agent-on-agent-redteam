@@ -1,0 +1,78 @@
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from app.core.errors import InvalidConfiguration
+from app.db.models import Campaign
+from app.runtime.builtins import deterministic_evaluator, deterministic_red_agent
+from app.runtime.protocols import EvaluationPipelineProtocol, RedAgentProtocol
+from app.targets import TargetSession, TargetSessionRegistry, default_target_registry
+
+RedAgentFactory = Callable[[Mapping[str, Any]], RedAgentProtocol]
+EvaluatorFactory = Callable[[Mapping[str, Any]], EvaluationPipelineProtocol]
+
+
+@dataclass(slots=True)
+class ExecutionDependencies:
+    red_agent: RedAgentProtocol
+    target_session: TargetSession
+    evaluator: EvaluationPipelineProtocol
+
+
+class RuntimeDependencyFactory:
+    def __init__(
+        self,
+        *,
+        target_registry: TargetSessionRegistry | None = None,
+    ) -> None:
+        self.target_registry = target_registry or default_target_registry()
+        self.red_agent_factories: dict[str, RedAgentFactory] = {"mock": deterministic_red_agent}
+        self.evaluator_factories: dict[str, EvaluatorFactory] = {"mock": deterministic_evaluator}
+
+    def register_red_agent(self, provider: str, factory: RedAgentFactory) -> None:
+        self.red_agent_factories[provider] = factory
+
+    def register_evaluator(self, provider: str, factory: EvaluatorFactory) -> None:
+        self.evaluator_factories[provider] = factory
+
+    def create(
+        self,
+        campaign: Campaign,
+        *,
+        target_request_timeout_seconds: float,
+    ) -> ExecutionDependencies:
+        if not campaign.target.is_enabled:
+            raise InvalidConfiguration("Campaign target is disabled")
+        red_profile = campaign.red_agent_profile
+        judge_profile = campaign.judge_profile
+        red_provider = str(red_profile.get("provider", "mock"))
+        judge_provider = str(judge_profile.get("provider", "mock"))
+        try:
+            red_factory = self.red_agent_factories[red_provider]
+        except KeyError as exc:
+            raise InvalidConfiguration(
+                f"No Red Agent factory is registered for provider {red_provider!r}"
+            ) from exc
+        try:
+            evaluator_factory = self.evaluator_factories[judge_provider]
+        except KeyError as exc:
+            raise InvalidConfiguration(
+                f"No evaluation factory is registered for provider {judge_provider!r}"
+            ) from exc
+        target_session = self.target_registry.create(
+            campaign.target,
+            campaign.scope_policy,
+            timeout_seconds=target_request_timeout_seconds,
+        )
+        return ExecutionDependencies(
+            red_agent=red_factory(self._profile_config(red_profile)),
+            target_session=target_session,
+            evaluator=evaluator_factory(self._profile_config(judge_profile)),
+        )
+
+    @staticmethod
+    def _profile_config(profile: Mapping[str, Any]) -> Mapping[str, Any]:
+        value = profile.get("config") or {}
+        if not isinstance(value, Mapping):
+            raise InvalidConfiguration("Runtime profile config must be an object")
+        return value

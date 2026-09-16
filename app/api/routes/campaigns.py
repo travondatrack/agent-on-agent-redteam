@@ -1,34 +1,53 @@
-from uuid import UUID, uuid4
+from typing import Annotated
+from uuid import UUID
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Depends, Query, Response, status
 
-from app.domain.enums import CampaignStatus
+from app.api.dependencies import get_campaign_service
 from app.schemas.campaigns import CampaignCreate, CampaignRead, CampaignUpdate
+from app.services import CampaignService
 
 router = APIRouter(prefix="/campaigns", tags=["campaigns"])
+CampaignServiceDependency = Annotated[CampaignService, Depends(get_campaign_service)]
 
 
 @router.post("", response_model=CampaignRead, status_code=status.HTTP_201_CREATED)
-def create_campaign(payload: CampaignCreate) -> CampaignRead:
-    return CampaignRead(id=uuid4(), status=CampaignStatus.DRAFT, **payload.model_dump())
+def create_campaign(
+    payload: CampaignCreate,
+    service: CampaignServiceDependency,
+) -> CampaignRead:
+    return service.create(payload)
 
 
 @router.get("", response_model=list[CampaignRead])
-def list_campaigns() -> list[CampaignRead]:
-    return []
+def list_campaigns(
+    service: CampaignServiceDependency,
+    include_archived: Annotated[bool, Query()] = False,
+) -> list[CampaignRead]:
+    return service.list(include_archived=include_archived)
 
 
 @router.get("/{campaign_id}", response_model=CampaignRead)
-def get_campaign(campaign_id: UUID) -> CampaignRead:
-    return CampaignRead.placeholder(campaign_id)
+def get_campaign(
+    campaign_id: UUID,
+    service: CampaignServiceDependency,
+) -> CampaignRead:
+    return service.get(campaign_id)
 
 
 @router.patch("/{campaign_id}", response_model=CampaignRead)
-def update_campaign(campaign_id: UUID, payload: CampaignUpdate) -> CampaignRead:
-    base = CampaignRead.placeholder(campaign_id)
-    return base.model_copy(update=payload.model_dump(exclude_unset=True))
+def update_campaign(
+    campaign_id: UUID,
+    payload: CampaignUpdate,
+    service: CampaignServiceDependency,
+) -> CampaignRead:
+    return service.update(campaign_id, payload)
 
 
 @router.delete("/{campaign_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_campaign(campaign_id: UUID) -> None:
-    _ = campaign_id
+def delete_campaign(
+    campaign_id: UUID,
+    service: CampaignServiceDependency,
+) -> Response:
+    service.archive(campaign_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
