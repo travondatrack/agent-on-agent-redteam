@@ -9,6 +9,7 @@ from alembic.config import Config
 from sqlalchemy.engine import make_url
 
 from alembic import command
+from app.db.migrations import set_alembic_database_url
 
 EXPECTED_TABLES = {
     "alembic_version",
@@ -29,8 +30,20 @@ EXPECTED_TABLES = {
 
 def migrate(url: str) -> None:
     config = Config("alembic.ini")
-    config.set_main_option("sqlalchemy.url", url)
+    set_alembic_database_url(config, url)
     command.upgrade(config, "head")
+
+
+def test_alembic_database_url_preserves_percent_encoded_query_parameters() -> None:
+    url = (
+        "postgresql+psycopg://redteam:redteam@localhost/redteam"
+        "?options=-csearch_path%3Dmigration_regression"
+    )
+    config = Config()
+
+    set_alembic_database_url(config, url)
+
+    assert config.get_main_option("sqlalchemy.url") == url
 
 
 def test_migration_creates_an_empty_database(tmp_path: Path) -> None:

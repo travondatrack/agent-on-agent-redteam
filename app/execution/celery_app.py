@@ -2,23 +2,35 @@ from celery import Celery
 
 from app.core.config import get_settings
 
+
+def create_celery_app(
+    *, broker_url: str, result_backend: str | None, task_default_queue: str = "run-execution"
+) -> Celery:
+    app = Celery(
+        "agent_redteam",
+        broker=broker_url,
+        backend=result_backend,
+        include=["app.execution.tasks"],
+        set_as_current=False,
+    )
+    app.conf.update(
+        task_default_queue=task_default_queue,
+        task_serializer="json",
+        result_serializer="json",
+        accept_content=["json"],
+        task_track_started=True,
+        task_acks_late=True,
+        task_reject_on_worker_lost=True,
+        worker_prefetch_multiplier=1,
+        broker_connection_retry_on_startup=True,
+        timezone="UTC",
+        enable_utc=True,
+    )
+    return app
+
+
 settings = get_settings()
-celery_app = Celery(
-    "agent_redteam",
-    broker=settings.redis_url,
-    backend=settings.redis_url,
-    include=["app.execution.tasks"],
-)
-celery_app.conf.update(
-    task_default_queue="run-execution",
-    task_serializer="json",
-    result_serializer="json",
-    accept_content=["json"],
-    task_track_started=True,
-    task_acks_late=True,
-    task_reject_on_worker_lost=True,
-    worker_prefetch_multiplier=1,
-    broker_connection_retry_on_startup=True,
-    timezone="UTC",
-    enable_utc=True,
+celery_app = create_celery_app(
+    broker_url=settings.redis_url,
+    result_backend=settings.redis_url,
 )

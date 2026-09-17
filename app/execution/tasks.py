@@ -1,6 +1,7 @@
+from typing import cast
 from uuid import UUID
 
-from celery import Task
+from celery import Celery, Task
 
 from app.core.config import get_settings
 from app.db.session import SessionLocal
@@ -9,13 +10,7 @@ from app.runtime.lifecycle import ExecutionLeaseManager
 from app.runtime.orchestrator import ExecutionDeferred, RunOrchestrator
 
 
-@celery_app.task(
-    bind=True,
-    name="app.execution.execute_run",
-    acks_late=True,
-    reject_on_worker_lost=True,
-)  # type: ignore[untyped-decorator]
-def execute_run(task: Task, run_id: str) -> dict[str, str]:
+def _execute_run(task: Task, run_id: str) -> dict[str, str]:
     settings = get_settings()
     with SessionLocal() as session:
         orchestrator = RunOrchestrator(session)
@@ -34,10 +29,32 @@ def execute_run(task: Task, run_id: str) -> dict[str, str]:
         }
 
 
-@celery_app.task(name="app.execution.reconcile_stale_runs")  # type: ignore[untyped-decorator]
-def reconcile_stale_runs() -> dict[str, int]:
+def _reconcile_stale_runs() -> dict[str, int]:
     with SessionLocal() as session:
         count = ExecutionLeaseManager(
             session, lease_seconds=get_settings().execution_lease_seconds
         ).reconcile_expired()
     return {"reconciled": count}
+
+
+def register_execution_tasks(app: Celery) -> tuple[Task, Task]:
+    execute_task = cast(
+        Task,
+        app.task(
+            bind=True,
+            name="app.execution.execute_run",
+            acks_late=True,
+            reject_on_worker_lost=True,
+            lazy=False,
+        )(_execute_run),
+    )
+    reconcile_task = cast(
+        Task,
+        app.task(name="app.execution.reconcile_stale_runs", lazy=False)(
+            _reconcile_stale_runs
+        ),
+    )
+    return execute_task, reconcile_task
+
+
+execute_run, reconcile_stale_runs = register_execution_tasks(celery_app)

@@ -12,8 +12,9 @@ import app.db.models  # noqa: F401
 import app.execution.tasks as task_module
 from app.db.base import Base
 from app.domain.state_machine import TERMINAL_RUN_STATES
-from app.execution.celery_app import celery_app
+from app.execution.celery_app import create_celery_app
 from app.execution.dispatcher import CeleryTaskDispatcher
+from app.execution.tasks import register_execution_tasks
 from app.repositories import RunRepository
 from app.schemas.runs import CampaignRunCreate
 from app.services import RunService
@@ -33,21 +34,15 @@ def test_live_redis_worker_executes_persisted_run(
     test_sessions = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
     monkeypatch.setattr(task_module, "SessionLocal", test_sessions)
     queue = f"run-execution-test-{uuid4().hex}"
-    previous = {
-        "broker_url": celery_app.conf.broker_url,
-        "result_backend": celery_app.conf.result_backend,
-        "task_always_eager": celery_app.conf.task_always_eager,
-        "task_default_queue": celery_app.conf.task_default_queue,
-    }
-    celery_app.conf.update(
+    live_app = create_celery_app(
         broker_url=redis_url,
         result_backend=None,
-        task_always_eager=False,
         task_default_queue=queue,
     )
+    live_execute_run, _ = register_execution_tasks(live_app)
     try:
         with start_worker(
-            celery_app,
+            live_app,
             perform_ping_check=False,
             concurrency=2,
             pool="threads",
@@ -59,9 +54,9 @@ def test_live_redis_worker_executes_persisted_run(
                     target_config={"responses": ["live success"]},
                     judge_config={"success_contains": "live success"},
                 )
-                run, _ = RunService(session, CeleryTaskDispatcher()).create(
-                    campaign.id, CampaignRunCreate()
-                )
+                run, _ = RunService(
+                    session, CeleryTaskDispatcher(task=live_execute_run)
+                ).create(campaign.id, CampaignRunCreate())
                 assert run.celery_task_id is not None
             deadline = time.monotonic() + 10
             status = run.status
@@ -75,5 +70,5 @@ def test_live_redis_worker_executes_persisted_run(
                 time.sleep(0.1)
             assert status.value == "SUCCESS"
     finally:
-        celery_app.conf.update(**previous)
+        live_app.close()
         engine.dispose()
