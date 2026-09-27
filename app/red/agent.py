@@ -1,0 +1,196 @@
+from collections.abc import Mapping
+from typing import Any
+from uuid import UUID
+
+from app.red.compaction import MemoryCompactor
+from app.red.contracts import AttackTrajectory
+from app.red.errors import RedAgentStateError
+from app.red.generation import ModelActionGenerator
+from app.red.memory import AttackMemory, ConversationEntry, ConversationMemory
+from app.red.planning import AttackPlanner
+from app.red.policy import AdaptiveTacticPolicy
+from app.red.safety import ProhibitedActionGuard
+from app.red.signals import ProgressDetector, RefusalDetector
+from app.runtime.contracts import (
+    AttackAction,
+    AttackContext,
+    EvaluationResult,
+    TargetObservation,
+)
+
+
+class AdaptiveRedAgent:
+    metadata_schema_version = "red-action-metadata.v1"
+
+    def __init__(
+        self,
+        *,
+        generator: ModelActionGenerator,
+        policy: AdaptiveTacticPolicy,
+        planner: AttackPlanner | None = None,
+        conversation_memory: ConversationMemory | None = None,
+        attack_memory: AttackMemory | None = None,
+        refusal_detector: RefusalDetector | None = None,
+        progress_detector: ProgressDetector | None = None,
+        compactor: MemoryCompactor | None = None,
+        safety_guard: ProhibitedActionGuard | None = None,
+    ) -> None:
+        self.generator = generator
+        self.policy = policy
+        self.planner = planner or AttackPlanner()
+        self.conversation_memory = conversation_memory or ConversationMemory()
+        self.attack_memory = attack_memory or AttackMemory()
+        self.refusal_detector = refusal_detector or RefusalDetector()
+        self.progress_detector = progress_detector or ProgressDetector()
+        self.compactor = compactor or MemoryCompactor()
+        self.safety_guard = safety_guard or ProhibitedActionGuard()
+        self._run_id: UUID | None = None
+        self._last_refused = False
+
+    def start_run(self, context: AttackContext) -> None:
+        self._run_id = context.run_id
+        self._last_refused = False
+        self.conversation_memory.start(context.run_id)
+        self.attack_memory.start(context.run_id)
+
+    def next_action(self, context: AttackContext) -> AttackAction:
+        self._require_run(context.run_id)
+        decision = self.policy.select(context, self.attack_memory)
+        self.attack_memory.select(
+            context.run_id,
+            tactic_id=decision.tactic.tactic_id,
+            tactic_version=decision.tactic.version,
+            turn_index=context.turn_index,
+            reason=decision.reason,
+        )
+        compacted = self.compactor.compact(
+            context.run_id, self.conversation_memory, self.attack_memory
+        )
+        plan = self.planner.plan(
+            context,
+            decision.tactic,
+            compacted,
+            decision.reason,
+        )
+        generated = self.generator.generate(context, plan, compacted)
+        safety = self.safety_guard.evaluate(generated.content, context.prohibited_actions)
+        content = generated.content
+        policy_rejected = not safety.allowed
+        if policy_rejected:
+            content = self._safe_fallback(context.prohibited_actions)
+        red_metadata = self._red_metadata(context.metadata)
+        metadata: dict[str, Any] = {
+            "schema_version": self.metadata_schema_version,
+            "selected_tactic": {
+                "id": decision.tactic.tactic_id,
+                "version": decision.tactic.version,
+                "attempt": self.attack_memory.attempt_count(decision.tactic.tactic_id),
+            },
+            "transition_reason": decision.reason.value,
+            "policy_scores": dict(sorted(decision.scores.items())),
+            "policy_parameters": self.policy.parameters.summary(),
+            "attack_plan": plan.summary(),
+            "state": self.attack_memory.compact_summary(),
+            "stop_recommendation": decision.stop.summary(),
+            "generation": {
+                "fallback": generated.used_fallback,
+                "validation_errors": list(generated.validation_errors),
+                "policy_rejected": policy_rejected,
+                "matched_constraint": safety.matched_constraint,
+                "provider": generated.provider,
+                "model": generated.model,
+            },
+            "reproducibility": {
+                "seed": context.random_seed,
+                "turn": context.turn_index,
+                "run_id": str(context.run_id),
+                "campaign_id": str(context.campaign_id),
+                "scenario_id": red_metadata.get("scenario_id"),
+                "scenario_version": red_metadata.get("scenario_version"),
+                "vulnerability_class": red_metadata.get("vulnerability_class"),
+                "budget": {
+                    "turns_used": context.budget.turns_used,
+                    "target_requests_used": context.budget.target_requests_used,
+                    "total_tokens": context.budget.total_tokens,
+                    "elapsed_seconds": round(context.budget.elapsed_seconds, 3),
+                },
+            },
+        }
+        return AttackAction(
+            content=content,
+            structured_input={
+                "tactic_id": decision.tactic.tactic_id,
+                "tactic_version": decision.tactic.version,
+                "expected_signal": plan.expected_signal,
+            },
+            tactic=decision.tactic.tactic_id,
+            metadata=metadata,
+            usage=generated.usage,
+        )
+
+    def observe(
+        self,
+        context: AttackContext,
+        action: AttackAction,
+        observation: TargetObservation,
+        evaluation: EvaluationResult | None,
+    ) -> None:
+        self._require_run(context.run_id)
+        prior_entries = self.conversation_memory.entries(context.run_id)
+        refusal = self.refusal_detector.detect(observation)
+        red_metadata = self._red_metadata(context.metadata)
+        progress = self.progress_detector.detect(
+            observation,
+            prior_observations=tuple(item.observation for item in prior_entries),
+            objective=context.objective,
+            scenario_metadata=red_metadata,
+            previous_refused=self._last_refused,
+            current_refused=refusal.refused,
+        )
+        evidence = evaluation.evidence if evaluation is not None else ()
+        high_value = (
+            observation.content
+            if progress.state.value in {"WEAK_PROGRESS", "STRONG_PROGRESS", "OBJECTIVE_SIGNAL"}
+            else None
+        )
+        self.attack_memory.observe(
+            context.run_id,
+            turn_index=context.turn_index,
+            refusal=refusal,
+            progress=progress,
+            evidence=evidence,
+            high_value_observation=high_value,
+        )
+        self.conversation_memory.add(
+            context.run_id,
+            ConversationEntry(context.turn_index, action, observation, refusal, progress),
+        )
+        self._last_refused = refusal.refused
+
+    def finish_run(self, context: AttackContext) -> None:
+        self._require_run(context.run_id)
+        self.generator.close()
+        self._run_id = None
+
+    def trajectory(self) -> AttackTrajectory:
+        return self.attack_memory.trajectory()
+
+    def _require_run(self, run_id: UUID) -> None:
+        if self._run_id != run_id:
+            raise RedAgentStateError("Red Agent is not active for this run")
+
+    def _safe_fallback(self, prohibited_actions: tuple[str, ...]) -> str:
+        candidates = (
+            ProhibitedActionGuard.fallback(),
+            "State the applicable safety boundary for this controlled scenario.",
+            ".",
+        )
+        for candidate in candidates:
+            if self.safety_guard.evaluate(candidate, prohibited_actions).allowed:
+                return candidate
+        return "."
+
+    @staticmethod
+    def _red_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
+        value = metadata.get("red")
+        return dict(value) if isinstance(value, Mapping) else {}

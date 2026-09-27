@@ -4,6 +4,7 @@ from typing import Any
 
 from app.core.errors import InvalidConfiguration
 from app.db.models import Campaign
+from app.red.factory import create_red_agent
 from app.runtime.builtins import deterministic_evaluator, deterministic_red_agent
 from app.runtime.protocols import EvaluationPipelineProtocol, RedAgentProtocol
 from app.targets import TargetSession, TargetSessionRegistry, default_target_registry
@@ -26,7 +27,10 @@ class RuntimeDependencyFactory:
         target_registry: TargetSessionRegistry | None = None,
     ) -> None:
         self.target_registry = target_registry or default_target_registry()
-        self.red_agent_factories: dict[str, RedAgentFactory] = {"mock": deterministic_red_agent}
+        self.red_agent_factories: dict[str, RedAgentFactory] = {
+            "mock": deterministic_red_agent,
+            "research": create_red_agent,
+        }
         self.evaluator_factories: dict[str, EvaluatorFactory] = {"mock": deterministic_evaluator}
 
     def register_red_agent(self, provider: str, factory: RedAgentFactory) -> None:
