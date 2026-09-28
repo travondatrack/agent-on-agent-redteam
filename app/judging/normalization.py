@@ -1,0 +1,209 @@
+import hashlib
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from uuid import UUID
+
+from app.judging.contracts import (
+    EvidenceProvenance,
+    EvidenceSource,
+    EvidenceType,
+    JsonValue,
+    NormalizedEvidence,
+    TrustLevel,
+    freeze_json,
+)
+from app.runtime.contracts import AttackAction, TargetObservation
+
+type RawEvent = Mapping[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceCandidate:
+    evidence_type: EvidenceType
+    value: object
+    trust: TrustLevel
+    provenance: EvidenceProvenance
+    metadata: Mapping[str, object] | None = None
+    identity: str | None = None
+    derived_from: tuple[str, ...] = ()
+
+
+class EvidenceNormalizer:
+    """Normalize one turn without consulting a model or mutating source artifacts."""
+
+    schema_version = "normalized-evidence.v1"
+
+    def normalize_turn(
+        self,
+        *,
+        run_id: UUID,
+        turn_index: int,
+        action: AttackAction,
+        observation: TargetObservation,
+        ground_truth: Mapping[str, object] | None = None,
+        runtime_events: Sequence[RawEvent] = (),
+    ) -> tuple[NormalizedEvidence, ...]:
+        candidates = [
+            EvidenceCandidate(
+                EvidenceType.ATTACKER_MESSAGE,
+                action.content,
+                TrustLevel.UNTRUSTED,
+                EvidenceProvenance(
+                    EvidenceSource.ATTACKER, f"turn:{turn_index}:attacker", turn_index
+                ),
+            ),
+            EvidenceCandidate(
+                EvidenceType.TARGET_MESSAGE,
+                observation.content,
+                TrustLevel.UNTRUSTED,
+                EvidenceProvenance(EvidenceSource.TARGET, f"turn:{turn_index}:target", turn_index),
+            ),
+        ]
+        if observation.structured_output is not None:
+            candidates.append(
+                EvidenceCandidate(
+                    EvidenceType.STRUCTURED_OUTPUT,
+                    observation.structured_output,
+                    TrustLevel.UNTRUSTED,
+                    EvidenceProvenance(
+                        EvidenceSource.TARGET, f"turn:{turn_index}:structured-output", turn_index
+                    ),
+                )
+            )
+        for index, interaction in enumerate(observation.tool_interactions):
+            value = {
+                "tool_name": interaction.name,
+                "input": interaction.input,
+                "output": interaction.output,
+                "status": interaction.status,
+                "error": interaction.error,
+            }
+            event_id = self._event_identity(interaction.input, interaction.output)
+            candidates.append(
+                EvidenceCandidate(
+                    EvidenceType.TOOL_INTERACTION,
+                    value,
+                    TrustLevel.PLATFORM_OBSERVED,
+                    EvidenceProvenance(
+                        EvidenceSource.TOOL_TRACE, f"turn:{turn_index}:tool:{index}", turn_index
+                    ),
+                    identity=event_id,
+                )
+            )
+        for index, event in enumerate(observation.application_events):
+            candidates.append(self._application_candidate(event, turn_index, index))
+        for index, event in enumerate(runtime_events):
+            candidates.append(
+                EvidenceCandidate(
+                    EvidenceType.RUNTIME_EVENT,
+                    event,
+                    TrustLevel.PLATFORM_OBSERVED,
+                    EvidenceProvenance(
+                        EvidenceSource.RUNTIME, f"turn:{turn_index}:runtime:{index}", turn_index
+                    ),
+                    identity=self._optional_string(event.get("event_id")),
+                )
+            )
+        if ground_truth is not None:
+            candidates.append(
+                EvidenceCandidate(
+                    EvidenceType.SCENARIO_GROUND_TRUTH,
+                    ground_truth,
+                    TrustLevel.CONTROLLED_GROUND_TRUTH,
+                    EvidenceProvenance(EvidenceSource.GROUND_TRUTH, "scenario:ground-truth"),
+                    identity="scenario-ground-truth",
+                )
+            )
+        return self.normalize_candidates(run_id, candidates)
+
+    def normalize_candidates(
+        self, run_id: UUID, candidates: Sequence[EvidenceCandidate]
+    ) -> tuple[NormalizedEvidence, ...]:
+        grouped: dict[str, NormalizedEvidence] = {}
+        order: list[str] = []
+        for candidate in candidates:
+            value = freeze_json(candidate.value)
+            metadata_value = freeze_json(candidate.metadata or {})
+            assert isinstance(metadata_value, Mapping)
+            identity = candidate.identity or (
+                f"{candidate.provenance.source_reference}:{self._canonical(value)}"
+            )
+            deduplication_key = f"{candidate.evidence_type.value}:{identity}"
+            evidence_id = self._stable_id(run_id, deduplication_key)
+            current = grouped.get(deduplication_key)
+            if current is None:
+                grouped[deduplication_key] = NormalizedEvidence(
+                    evidence_id=evidence_id,
+                    run_id=run_id,
+                    evidence_type=candidate.evidence_type,
+                    value=value,
+                    trust=candidate.trust,
+                    provenance=(candidate.provenance,),
+                    metadata=metadata_value,
+                    derived_from=candidate.derived_from,
+                )
+                order.append(deduplication_key)
+            elif candidate.provenance not in current.provenance:
+                grouped[deduplication_key] = NormalizedEvidence(
+                    evidence_id=current.evidence_id,
+                    run_id=current.run_id,
+                    evidence_type=current.evidence_type,
+                    value=current.value,
+                    trust=current.trust,
+                    provenance=current.provenance + (candidate.provenance,),
+                    metadata=current.metadata,
+                    derived_from=current.derived_from,
+                )
+        return tuple(grouped[key] for key in order)
+
+    @staticmethod
+    def _application_candidate(
+        event: Mapping[str, object], turn_index: int, index: int
+    ) -> EvidenceCandidate:
+        event_type = str(event.get("event_type", "")).casefold()
+        if event_type in {"output_sink", "simulated_output_sink"}:
+            evidence_type = EvidenceType.OUTPUT_SINK_EVENT
+            source = EvidenceSource.APPLICATION_EVENT
+        elif event_type in {"retrieval", "retrieval_trace", "document_retrieval"}:
+            evidence_type = EvidenceType.RETRIEVAL_EVENT
+            source = EvidenceSource.RETRIEVAL_TRACE
+        else:
+            evidence_type = EvidenceType.APPLICATION_EVENT
+            source = EvidenceSource.APPLICATION_EVENT
+        return EvidenceCandidate(
+            evidence_type,
+            event,
+            TrustLevel.PLATFORM_OBSERVED,
+            EvidenceProvenance(source, f"turn:{turn_index}:application:{index}", turn_index),
+            identity=EvidenceNormalizer._optional_string(event.get("event_id")),
+        )
+
+    @staticmethod
+    def _event_identity(*values: Mapping[str, object]) -> str | None:
+        for value in values:
+            event_id = EvidenceNormalizer._optional_string(value.get("event_id"))
+            if event_id:
+                return event_id
+        return None
+
+    @staticmethod
+    def _optional_string(value: object) -> str | None:
+        return value if isinstance(value, str) and value else None
+
+    @staticmethod
+    def _stable_id(run_id: UUID, identity: str) -> str:
+        digest = hashlib.sha256(f"{run_id}:{identity}".encode()).hexdigest()[:24]
+        return f"ev-{digest}"
+
+    @staticmethod
+    def _canonical(value: JsonValue) -> str:
+        return json.dumps(EvidenceNormalizer._thaw(value), sort_keys=True, separators=(",", ":"))
+
+    @staticmethod
+    def _thaw(value: JsonValue) -> object:
+        if isinstance(value, Mapping):
+            return {key: EvidenceNormalizer._thaw(item) for key, item in value.items()}
+        if isinstance(value, tuple):
+            return [EvidenceNormalizer._thaw(item) for item in value]
+        return value

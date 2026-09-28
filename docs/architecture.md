@@ -100,6 +100,26 @@ Add Red Agent or evaluation behavior by implementing `RedAgentProtocol` or
 Shared actions, observations, usage, evidence, evaluation, and budget DTOs live in `app.runtime`.
 No change to `RunOrchestrator` is needed for those extensions.
 
+## Deterministic judging foundation
+
+`app.judging` normalizes runtime actions, target observations, tool interactions, controlled
+application events, and scenario ground truth into immutable run-scoped evidence. Evidence IDs
+are derived from the run and source event identity. Repeated normalization is stable; copies of an
+event with the same explicit event ID merge their provenance, while equal text from separate turns
+remains separate evidence.
+
+The verifier registry orders verifier IDs deterministically and rejects duplicates. Built-in
+offline verifiers cover protected canaries, controlled tool authorization, simulated output sinks,
+and retrieval chains. Target and attacker text remain untrusted. A verifier only reports objective
+success from configured controlled ground truth plus platform-observed evidence; a target's prose
+claim is never sufficient for tool or sink verification.
+
+Campaigns opt into the runtime-integrated pipeline with judge provider `deterministic`. Its config
+contains `ground_truth`, an optional `vulnerability_class`, and optional `verifier_ids`. The pipeline
+implements the existing `EvaluationPipelineProtocol`, emits the existing `EvaluationResult`, and
+the telemetry checkpoint writes its structured results to the existing `verifier_results` table.
+No additional runtime, storage model, or migration is introduced.
+
 ## Current limitations
 
 The built-in deterministic Red Agent and evaluator exist for local execution and CI, not research

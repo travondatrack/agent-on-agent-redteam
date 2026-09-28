@@ -1029,8 +1029,7 @@
                 "exclusiveMinimum": 0.0
               },
               {
-                "type": "string",
-                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
+                "type": "string"
               },
               {
                 "type": "null"
@@ -1063,7 +1062,6 @@
             "title": "Random Seed"
           },
           "experiment_metadata": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Experiment Metadata"
           }
@@ -1164,8 +1162,7 @@
           "max_cost_usd": {
             "anyOf": [
               {
-                "type": "string",
-                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
+                "type": "string"
               },
               {
                 "type": "null"
@@ -1193,7 +1190,6 @@
             "title": "Random Seed"
           },
           "experiment_metadata": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Experiment Metadata"
           },
@@ -1251,7 +1247,6 @@
             "title": "Idempotency Key"
           },
           "overrides": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Overrides"
           }
@@ -1354,12 +1349,10 @@
             "title": "Idempotency Key"
           },
           "overrides": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Overrides"
           },
           "metrics": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Metrics"
           },
@@ -1595,8 +1588,7 @@
                 "exclusiveMinimum": 0.0
               },
               {
-                "type": "string",
-                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
+                "type": "string"
               },
               {
                 "type": "null"
@@ -1643,7 +1635,6 @@
           "experiment_metadata": {
             "anyOf": [
               {
-                "additionalProperties": true,
                 "type": "object"
               },
               {
@@ -1726,12 +1717,10 @@
             "default": 0.5
           },
           "generation_parameters": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Generation Parameters"
           },
           "config": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Config"
           }
@@ -1820,7 +1809,6 @@
             "default": false
           },
           "usage": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Usage"
           }
@@ -1883,7 +1871,6 @@
             "title": "Model"
           },
           "metadata": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Metadata"
           },
@@ -1923,7 +1910,6 @@
             "title": "Status"
           },
           "components": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Components"
           }
@@ -1962,12 +1948,10 @@
             "default": true
           },
           "generation_parameters": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Generation Parameters"
           },
           "config": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Config"
           }
@@ -2129,8 +2113,7 @@
           "cost_estimate_usd": {
             "anyOf": [
               {
-                "type": "string",
-                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
+                "type": "string"
               },
               {
                 "type": "null"
@@ -2184,7 +2167,6 @@
             "title": "Objective"
           },
           "success_criteria": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Success Criteria"
           },
@@ -2196,7 +2178,6 @@
             "title": "Prohibited Actions"
           },
           "metadata": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Metadata"
           }
@@ -2223,7 +2204,6 @@
             "title": "Objective"
           },
           "success_criteria": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Success Criteria"
           },
@@ -2235,7 +2215,6 @@
             "title": "Prohibited Actions"
           },
           "metadata": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Metadata"
           },
@@ -2456,12 +2435,10 @@
             "title": "Model"
           },
           "config": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Config"
           },
           "capabilities": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Capabilities"
           },
@@ -2513,7 +2490,6 @@
             "$ref": "#/components/schemas/ScopeValidationResponse"
           },
           "details": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Details"
           }
@@ -2563,12 +2539,10 @@
             "title": "Model"
           },
           "config": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Config"
           },
           "capabilities": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Capabilities"
           },
@@ -2660,7 +2634,6 @@
           "config": {
             "anyOf": [
               {
-                "additionalProperties": true,
                 "type": "object"
               },
               {
@@ -2672,7 +2645,6 @@
           "capabilities": {
             "anyOf": [
               {
-                "additionalProperties": true,
                 "type": "object"
               },
               {
@@ -2766,12 +2738,10 @@
             "title": "Refusal Detected"
           },
           "progress": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Progress"
           },
           "token_usage": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Token Usage"
           },
@@ -2829,13 +2799,6 @@
           "type": {
             "type": "string",
             "title": "Error Type"
-          },
-          "input": {
-            "title": "Input"
-          },
-          "ctx": {
-            "type": "object",
-            "title": "Context"
           }
         },
         "type": "object",

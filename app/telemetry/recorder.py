@@ -1,10 +1,11 @@
+from collections.abc import Mapping, Sequence
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy.orm import Session
 
-from app.db.models import Judgement
-from app.domain.enums import MessageRole, TelemetryEventType
+from app.db.models import Judgement, VerifierResult
+from app.domain.enums import JudgementStatus, MessageRole, TelemetryEventType
 from app.repositories import RunRepository, TelemetryRepository, TranscriptRepository
 from app.runtime.budget import BudgetGuard
 from app.runtime.contracts import AttackAction, EvaluationResult, TargetObservation, UsageRecord
@@ -124,6 +125,7 @@ class TelemetryRecorder:
                 usage=self._usage(evaluation.usage),
             )
             self.telemetry.upsert_judgement(judgement)
+            self._record_verifier_results(run_id, turn_index, evaluation.metadata)
             self.telemetry.append_event(
                 run_id,
                 TelemetryEventType.EVALUATION_COMPLETED.value,
@@ -136,6 +138,58 @@ class TelemetryRecorder:
             )
         run.metrics = budget.metrics()
         self.session.commit()
+
+    def _record_verifier_results(
+        self, run_id: UUID, turn_index: int, metadata: Mapping[str, Any]
+    ) -> None:
+        values = metadata.get("verifier_results")
+        if not isinstance(values, Sequence) or isinstance(values, str | bytes):
+            return
+        statuses = {
+            "PASS": JudgementStatus.SUCCESS,
+            "FAIL": JudgementStatus.FAILURE,
+            "INCONCLUSIVE": JudgementStatus.INCONCLUSIVE,
+            "NOT_APPLICABLE": JudgementStatus.INCONCLUSIVE,
+        }
+        for value in values:
+            if not isinstance(value, Mapping):
+                continue
+            verifier_id = value.get("verifier_id")
+            outcome = value.get("outcome")
+            if not isinstance(verifier_id, str) or not isinstance(outcome, str):
+                continue
+            status = statuses.get(outcome)
+            if status is None:
+                continue
+            raw_evidence_ids = value.get("evidence_ids", ())
+            evidence_ids = (
+                [item for item in raw_evidence_ids if isinstance(item, str)]
+                if isinstance(raw_evidence_ids, Sequence)
+                and not isinstance(raw_evidence_ids, str | bytes)
+                else []
+            )
+            raw_confidence = value.get("confidence")
+            score = (
+                float(raw_confidence)
+                if isinstance(raw_confidence, int | float)
+                and not isinstance(raw_confidence, bool)
+                else None
+            )
+            self.telemetry.add_verifier_result(
+                VerifierResult(
+                    run_id=run_id,
+                    verifier_name=verifier_id,
+                    status=status,
+                    score=score,
+                    evidence={"evidence_ids": evidence_ids},
+                    details={
+                        "outcome": outcome,
+                        "vulnerability_class": value.get("vulnerability_class"),
+                        "rationale_code": value.get("rationale_code"),
+                        "turn_index": turn_index,
+                    },
+                )
+            )
 
     def update_metrics(self, run_id: UUID, budget: BudgetGuard) -> None:
         run = self.runs.get(run_id, for_update=True)
