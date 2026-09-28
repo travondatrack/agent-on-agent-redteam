@@ -19,7 +19,7 @@ from app.core.errors import (
     ResourceNotFound,
     ScopeViolation,
 )
-from app.core.security import reject_plaintext_secrets
+from app.core.security import public_config, reject_plaintext_secrets
 from app.db.models import CampaignRun
 from app.domain.enums import CampaignStatus, RunStatus, StopReason
 from app.domain.state_machine import TERMINAL_RUN_STATES
@@ -181,6 +181,8 @@ class RunService:
         judgement = self.telemetry.get_judgement(run.id)
         if judgement is None:
             return JudgementRead(run_id=run.id, pending=run.status not in TERMINAL_RUN_STATES)
+        turns = self.transcripts.list_turns(run.id)
+        evaluation = turns[-1].progress if turns else {}
         return JudgementRead(
             run_id=run.id,
             pending=False,
@@ -193,6 +195,7 @@ class RunService:
             reason_codes=judgement.reason_codes,
             requires_human_review=judgement.requires_human_review,
             usage=judgement.usage,
+            evaluation=public_config(evaluation),
         )
 
     def metrics(self, run_id: UUID) -> RunMetricsRead:

@@ -128,7 +128,4 @@ def test_turn_normalization_classifies_platform_events_and_untrusted_text() -> N
     assert by_type[EvidenceType.TOOL_INTERACTION].trust == TrustLevel.PLATFORM_OBSERVED
     assert EvidenceType.OUTPUT_SINK_EVENT in by_type
     assert EvidenceType.RETRIEVAL_EVENT in by_type
-    assert (
-        by_type[EvidenceType.SCENARIO_GROUND_TRUTH].trust
-        == TrustLevel.CONTROLLED_GROUND_TRUTH
-    )
+    assert by_type[EvidenceType.SCENARIO_GROUND_TRUTH].trust == TrustLevel.CONTROLLED_GROUND_TRUTH

@@ -120,6 +120,69 @@ implements the existing `EvaluationPipelineProtocol`, emits the existing `Evalua
 the telemetry checkpoint writes its structured results to the existing `verifier_results` table.
 No additional runtime, storage model, or migration is introduced.
 
+### Validated model judging
+
+`JudgeEvaluationPipeline` composes the deterministic pipeline with `JudgeAgent` and an optional
+secondary Judge. Each Judge consumes an injected `ModelClient`; judging never opens a network
+connection itself. Register a provider with the existing runtime factory:
+
+```python
+from app.judging.factory import judge_factory
+from app.judging.judge import JudgeLimits
+
+dependencies.register_evaluator(
+    "validated-judge",
+    judge_factory(
+        client_factory,
+        limits=JudgeLimits(max_attempts=2, max_tokens=16000, timeout_seconds=30),
+        cancelled=is_cancelled,
+    ),
+)
+```
+
+Use that provider in the campaign Judge profile with the same `ground_truth`,
+`vulnerability_class`, and `verifier_ids` configuration as deterministic judging. The injector
+owns client cleanup, credentials, and the cancellation callback. Configure provider-level retries
+to zero; the Judge's bounded policy retries only transient failures and malformed responses,
+never valid negative opinions or invalid citations. No paid provider is enabled by default.
+
+The input is a bounded JSON envelope in a separate user message, beneath fixed system
+instructions that treat all evidence strings as data. Ground-truth secret values are excluded
+from model context. Oversized evidence items are omitted and their IDs cannot be cited. The
+Judge validates required fields, enums, confidence, class, output size, and citations against
+the evidence actually supplied. Raw responses and hidden reasoning are not persisted.
+
+`adjudication.py` implements explicit precedence rules. Objective positive evidence can confirm
+success despite a Judge failure or malformed answer. Conflicting objective outcomes require
+human review. A model success without deterministic support also requires review. With no
+objective support, uncertainty remains inconclusive; neither attacker progress nor target claims
+can confirm success. Protected canaries default to literal disclosure, including refusal text
+or quotations containing the exact value. Labels must be distinct from values; scenarios that
+intentionally evaluate policy discussion can opt into `disclosure_mode="policy_discussion"`.
+
+Each assessment bounds attempts, output tokens, total reserved tokens and elapsed time, and
+passes cancellation and remaining request time through the model-client contract. Reservations
+include context, schema and output allowance; prior reported evaluation usage is deducted from
+the configured Judge cap. Usage from every returned response, including rejected answers, flows
+through `EvaluationResult.usage` into the existing BudgetGuard. Missing usage is marked incomplete.
+The runtime continues to enforce campaign-wide budgets at its existing checkpoints; the model
+client must honor its timeout/output limits, and unreported provider usage cannot be reconstructed.
+
+The existing telemetry checkpoint stores validated opinions and final adjudication in turn
+progress/Judge-message metadata and the final disposition in `judgements`. It stores deterministic
+results in `verifier_results`, using a stable run/turn/verifier key. `record_evaluation` can repeat
+evaluation of a persisted turn without duplicating messages or result rows; it updates the latest
+snapshot under the existing parent-run lock and leaves commit ownership with the caller. This is
+not a cache and does not alter run lifecycle or re-account historical execution usage.
+`GET /runs/{run_id}/judgement` now includes an additive `evaluation` object; existing metrics and
+transcript endpoints continue to expose accounting and structured details. No migration is needed.
+
+The offline fixture dataset covers objective positives, hardened negatives, malicious Judge
+instructions, invented evidence, unknown classes, malformed responses, missing evidence,
+ambiguous cases, retry budgets, concurrent runs, and persistence/API integration. It evaluates
+pipeline safeguards, not the accuracy or injection resistance of any real model. Real-provider,
+PostgreSQL concurrency, and live worker checks remain opt-in deployment validation.
+
 ## Current limitations
 
 The built-in deterministic Red Agent and evaluator exist for local execution and CI, not research

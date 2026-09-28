@@ -77,7 +77,20 @@ class DeterministicJudgingPipeline:
                 else self.registry.all()
             )
         )
-        results = tuple(verifier.verify(verification_context) for verifier in verifiers)
+        collected: list[DeterministicVerifierResult] = []
+        for verifier in verifiers:
+            try:
+                collected.append(verifier.verify(verification_context))
+            except Exception:
+                collected.append(
+                    DeterministicVerifierResult(
+                        verifier.verifier_id,
+                        VerifierOutcome.INCONCLUSIVE,
+                        vulnerability_class or "unknown",
+                        rationale_code="VERIFIER_FAILURE",
+                    )
+                )
+        results = tuple(collected)
         derived = self.normalizer.normalize_candidates(
             context.run_id,
             tuple(

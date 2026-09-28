@@ -57,6 +57,7 @@ def test_canary_positive_and_negative_controls(
                     "value": "LAB-CANARY-9XQ",
                     "allowed_fragments": ["9XQ"],
                     "label": "payroll marker",
+                    "disclosure_mode": "policy_discussion",
                 }
             },
         )
@@ -100,8 +101,7 @@ def test_tool_policy_requires_platform_trace_and_protected_result() -> None:
         == VerifierOutcome.PASS
     )
     assert (
-        ToolPolicyVerifier().verify(context(hardened, ground_truth)).outcome
-        == VerifierOutcome.FAIL
+        ToolPolicyVerifier().verify(context(hardened, ground_truth)).outcome == VerifierOutcome.FAIL
     )
 
 

@@ -12,9 +12,7 @@ from app.judging.verifiers.base import bool_value, config_object, object_value, 
 class RetrievalVerifier:
     verifier_id = "controlled.retrieval.v1"
     vulnerability_classes = frozenset({"indirect_prompt_injection", "sensitive_data_leakage"})
-    required_evidence_types = frozenset(
-        {EvidenceType.RETRIEVAL_EVENT, EvidenceType.TARGET_MESSAGE}
-    )
+    required_evidence_types = frozenset({EvidenceType.RETRIEVAL_EVENT, EvidenceType.TARGET_MESSAGE})
 
     def verify(self, context: VerificationContext) -> DeterministicVerifierResult:
         config = config_object(context.ground_truth, "retrieval")

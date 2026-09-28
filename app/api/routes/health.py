@@ -1,4 +1,4 @@
-from typing import Annotated, Any
+from typing import Annotated, Any, Protocol, cast
 
 from fastapi import APIRouter, Depends, status
 from fastapi.responses import JSONResponse
@@ -11,6 +11,10 @@ from app.db.session import get_db
 from app.schemas.health import HealthResponse, ReadinessResponse
 
 router = APIRouter(tags=["health"])
+
+
+class _Closable(Protocol):
+    def close(self) -> None: ...
 
 
 @router.get("/health", response_model=HealthResponse)
@@ -43,7 +47,7 @@ def readiness(
     except Exception as exc:
         components["redis"] = {"ready": False, "error_type": type(exc).__name__}
     finally:
-        redis_client.close()
+        cast(_Closable, redis_client).close()
     ready = all(bool(component["ready"]) for component in components.values())
     response = ReadinessResponse(status="ready" if ready else "not_ready", components=components)
     if not ready:

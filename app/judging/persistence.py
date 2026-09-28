@@ -1,11 +1,13 @@
+import json
 from types import MappingProxyType
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from sqlalchemy.orm import Session
 
 from app.db.models import VerifierResult
 from app.domain.enums import JudgementStatus
-from app.judging.contracts import DeterministicVerifierResult, VerifierOutcome
+from app.judging.contracts import DeterministicVerifierResult, VerifierOutcome, freeze_json
+from app.judging.normalization import EvidenceNormalizer
 from app.repositories import TelemetryRepository
 
 _STATUS = MappingProxyType(
@@ -25,10 +27,15 @@ class VerifierResultRecorder:
         self.session = session
         self.repository = TelemetryRepository(session)
 
-    def record(
-        self, run_id: UUID, result: DeterministicVerifierResult
-    ) -> VerifierResult:
+    def record(self, run_id: UUID, result: DeterministicVerifierResult) -> VerifierResult:
         model = VerifierResult(
+            id=uuid5(
+                NAMESPACE_URL,
+                json.dumps(
+                    [str(run_id), result.verifier_id, list(result.evidence_ids)],
+                    separators=(",", ":"),
+                ),
+            ),
             run_id=run_id,
             verifier_name=result.verifier_id,
             status=_STATUS[result.outcome],
@@ -38,7 +45,7 @@ class VerifierResultRecorder:
                 "outcome": result.outcome.value,
                 "vulnerability_class": result.vulnerability_class,
                 "rationale_code": result.rationale_code,
-                **dict(result.details),
+                "result_details": EvidenceNormalizer._thaw(freeze_json(result.details)),
             },
         )
         return self.repository.add_verifier_result(model)

@@ -192,6 +192,15 @@ class TelemetryRepository:
         self.session.execute(delete(Judgement).where(Judgement.run_id == run_id))
 
     def add_verifier_result(self, result: VerifierResult) -> VerifierResult:
+        if result.id is not None:
+            existing = self.session.get(VerifierResult, result.id)
+            if existing is not None:
+                existing.status = result.status
+                existing.score = result.score
+                existing.evidence = result.evidence
+                existing.details = result.details
+                self.session.flush()
+                return existing
         self.session.add(result)
         self.session.flush()
         return result

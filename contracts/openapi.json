@@ -1811,6 +1811,10 @@
           "usage": {
             "type": "object",
             "title": "Usage"
+          },
+          "evaluation": {
+            "type": "object",
+            "title": "Evaluation"
           }
         },
         "type": "object",
