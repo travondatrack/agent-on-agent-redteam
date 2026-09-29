@@ -18,6 +18,7 @@ dependencies = [
 
 [project.scripts]
 redteam-platform = "app.cli:main"
+redteam-benchmark = "app.benchmark.cli:main"
 
 [build-system]
 requires = ["setuptools>=75.0"]

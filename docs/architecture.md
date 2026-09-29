@@ -189,6 +189,13 @@ Research aggregation is documented in [research-metrics.md](research-metrics.md)
 metrics repository/service uses existing persistence and adds `GET /campaigns/{id}/metrics`;
 JSON/CSV exports include denominators, sample counts and reproducibility metadata.
 
+Optional controlled comparison is documented in
+[benchmark-methodology.md](benchmark-methodology.md). `app.benchmark` converts persisted research
+samples and validated external adapter results into a project-owned schema. It is deliberately
+outside the runtime and persistence path: missing baseline tools cannot affect ordinary execution,
+and no migration is required. Fairness validation marks materially different configurations as
+non-comparable before reports are produced.
+
 The built-in deterministic Red Agent and evaluator exist for local execution and CI, not research
 quality. Lease reconciliation is an explicit Celery task and is not scheduled by a beat service in
 the default Compose file. Pricing is injectable through `PricingCatalog`; no volatile provider
