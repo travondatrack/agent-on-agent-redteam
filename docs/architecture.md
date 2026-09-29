@@ -185,6 +185,10 @@ PostgreSQL concurrency, and live worker checks remain opt-in deployment validati
 
 ## Current limitations
 
+Research aggregation is documented in [research-metrics.md](research-metrics.md). The read-only
+metrics repository/service uses existing persistence and adds `GET /campaigns/{id}/metrics`;
+JSON/CSV exports include denominators, sample counts and reproducibility metadata.
+
 The built-in deterministic Red Agent and evaluator exist for local execution and CI, not research
 quality. Lease reconciliation is an explicit Celery task and is not scheduled by a beat service in
 the default Compose file. Pricing is injectable through `PricingCatalog`; no volatile provider

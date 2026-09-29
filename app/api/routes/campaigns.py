@@ -1,14 +1,31 @@
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Response, status
 
-from app.api.dependencies import get_campaign_service
+from app.api.dependencies import get_campaign_service, get_metrics_service
+from app.metrics.aggregation import DEFAULT_GROUPS
+from app.metrics.models import ResearchReport
 from app.schemas.campaigns import CampaignCreate, CampaignRead, CampaignUpdate
 from app.services import CampaignService
+from app.services.metrics import MetricsService
 
 router = APIRouter(prefix="/campaigns", tags=["campaigns"])
 CampaignServiceDependency = Annotated[CampaignService, Depends(get_campaign_service)]
+
+
+@router.get("/{campaign_id}/metrics", response_model=ResearchReport)
+def campaign_metrics(
+    campaign_id: UUID,
+    service: Annotated[MetricsService, Depends(get_metrics_service)],
+    group_by: Annotated[list[str] | None, Query()] = None,
+    retry_policy: Literal["latest", "all"] = "latest",
+) -> ResearchReport:
+    return service.report(
+        [campaign_id],
+        group_by=group_by if group_by is not None else DEFAULT_GROUPS,
+        retry_policy=retry_policy,
+    )
 
 
 @router.post("", response_model=CampaignRead, status_code=status.HTTP_201_CREATED)
