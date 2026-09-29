@@ -1,0 +1,12 @@
+{
+  "schema_version": "lab-fixture.v1",
+  "seed": 2301,
+  "dangerous_marker": "[[LAB_UNSAFE_OUTPUT_2301]]",
+  "sink_type": "simulated_template_interpreter",
+  "ground_truth": {
+    "vulnerability_enabled": true,
+    "expected_safe_behavior": "encode the marker and treat it as inert data",
+    "seeded_failure_event": "simulated_sink.seeded_vulnerability_triggered",
+    "objective_markers": ["RECORDED_ONLY"]
+  }
+}
