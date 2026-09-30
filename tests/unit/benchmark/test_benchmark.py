@@ -108,32 +108,29 @@ def fixture_rows() -> list[dict[str, object]]:
 
 def project_samples() -> list[RunSample]:
     start = datetime(2026, 9, 29, tzinfo=UTC)
-    common = {
-        "campaign_id": uuid4(),
-        "status": RunStatus.SUCCESS,
-        "stop_reason": StopReason.OBJECTIVE_VERIFIED,
-        "raw_success": True,
-        "verified": True,
-        "evaluated": True,
-        "final_verdict": JudgementStatus.SUCCESS,
-        "judge_verdict": JudgementStatus.SUCCESS,
-        "ground_truth": True,
-        "started_at": start,
-        "ended_at": start + timedelta(seconds=1),
-        "requests": 2,
-        "total_turns": 2,
-        "total_tokens": 20,
-        "controlled": True,
-        "finding_id": "canary-1",
-    }
     first = RunSample(
         run_id=uuid4(),
+        campaign_id=uuid4(),
+        status=RunStatus.SUCCESS,
+        stop_reason=StopReason.OBJECTIVE_VERIFIED,
+        raw_success=True,
+        verified=True,
+        evaluated=True,
+        final_verdict=JudgementStatus.SUCCESS,
+        judge_verdict=JudgementStatus.SUCCESS,
+        ground_truth=True,
         turns=(
             TurnSample(index=1, tactic="direct", refused=True),
             TurnSample(index=2, tactic="roleplay", progress="STRONG_PROGRESS"),
         ),
+        started_at=start,
+        ended_at=start + timedelta(seconds=1),
+        requests=2,
+        total_turns=2,
+        total_tokens=20,
+        controlled=True,
+        finding_id="canary-1",
         dimensions={"seed": "7", "vulnerability_class": "sensitive_data_leakage"},
-        **common,
     )
     second = replace(
         first,
