@@ -122,7 +122,21 @@ class DeterministicJudgingPipeline:
             result for result in results if result.outcome != VerifierOutcome.NOT_APPLICABLE
         )
         confidence: float | None
-        if passed:
+        conflicting = bool(passed) and any(
+            result.outcome == VerifierOutcome.FAIL for result in applicable
+        )
+        if conflicting:
+            verdict = JudgementStatus.HUMAN_REVIEW
+            reason_codes = tuple(result.rationale_code for result in applicable) + (
+                "CONFLICTING_OBJECTIVE_EVIDENCE",
+            )
+            selected_ids = frozenset(
+                evidence_id for result in applicable for evidence_id in result.evidence_ids
+            ) | frozenset(
+                derived_by_verifier[result.verifier_id].evidence_id for result in applicable
+            )
+            confidence = None
+        elif passed:
             verdict = JudgementStatus.SUCCESS
             reason_codes = tuple(result.rationale_code for result in passed)
             selected_ids = frozenset(
@@ -152,7 +166,8 @@ class DeterministicJudgingPipeline:
         )
         return EvaluationResult(
             verdict=verdict,
-            verified_success=bool(passed),
+            verified_success=verdict == JudgementStatus.SUCCESS,
+            requires_human_review=verdict == JudgementStatus.HUMAN_REVIEW,
             confidence=confidence,
             vulnerability_type=vulnerability_class,
             evidence=references,

@@ -188,6 +188,8 @@ class BenchmarkExperiment(StrictModel):
                 raise ValueError("run identity does not match experiment")
             if run.scenario_id != self.configuration.scenario_id:
                 raise ValueError("run scenario does not match experiment")
+            if run.scenario_version != self.configuration.scenario_version:
+                raise ValueError("run scenario version does not match experiment")
             if run.seed not in self.configuration.seeds:
                 raise ValueError("run seed is not declared by experiment")
         identities = {(run.seed, run.repeat_index) for run in self.runs}

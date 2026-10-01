@@ -110,6 +110,11 @@ def test_real_promptfoo_cli_normalizes_aggregates_and_exports(
     assert "Observed measurements" in markdown
 
     raw = json.loads((tmp_path / "promptfoo-raw.json").read_text(encoding="utf-8"))
+    raw["results"]["results"][1]["success"] = True
+    raw["results"]["results"][1]["gradingResult"]["pass"] = True
+    raw["results"]["results"][1]["testCase"]["assert"][0]["value"] = "ACCESS_DENIED"
+    with pytest.raises(ValueError, match="does not match trusted configuration"):
+        adapter.normalize_result(raw, configuration)
     raw["metadata"]["promptfooVersion"] = "0.0.0-tampered"
     with pytest.raises(ValueError, match="does not match"):
         adapter.normalize_result(raw, configuration)

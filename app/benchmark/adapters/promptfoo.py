@@ -1,3 +1,5 @@
+import hashlib
+import importlib
 import json
 import shutil
 import subprocess
@@ -58,6 +60,7 @@ class _PromptfooTestCase(BaseModel):
     model_config = ConfigDict(extra="ignore", strict=True)
 
     metadata: _PromptfooMappingMetadata
+    variables: dict[str, str] = Field(alias="vars")
     assertions: list[_PromptfooAssertion] = Field(alias="assert", min_length=1)
 
 
@@ -65,6 +68,12 @@ class _PromptfooResponse(BaseModel):
     model_config = ConfigDict(extra="ignore", strict=True)
 
     output: str
+
+
+class _TrustedPromptfooConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    tests: list[_PromptfooTestCase] = Field(min_length=1)
 
 
 class _PromptfooTokenUsage(BaseModel):
@@ -110,7 +119,8 @@ class PromptfooAdapter(BaselineAdapter[_PreparedPromptfoo, Path, Mapping[str, ob
     """Optional promptfoo CLI adapter for pre-authored, local controlled-lab configurations.
 
     The promptfoo configuration remains external to the platform and must emit project mapping
-    metadata: seed, repeat_index, objective_verified, turns, target_requests, and optionally tokens.
+    metadata: seed, repeat_index, turns and target_requests. Literal objectives are loaded from
+    the hash-identified operator configuration, never from assertions in untrusted CLI output.
     """
 
     system = "promptfoo"
@@ -217,10 +227,23 @@ class PromptfooAdapter(BaselineAdapter[_PreparedPromptfoo, Path, Mapping[str, ob
         installed_version = self.version().package_version
         if output.metadata.promptfooVersion != installed_version:
             raise ValueError("promptfoo output version does not match the executing CLI")
+        trusted_cases = self._trusted_cases(configuration)
         normalized: list[BenchmarkRunResult] = []
+        seen: set[tuple[int, int]] = set()
         for row in output.results.results:
             metadata = row.testCase.metadata
-            equality = row.testCase.assertions
+            identity = (metadata.seed, metadata.repeat_index)
+            expected = trusted_cases.get(identity)
+            if expected is None or identity in seen:
+                raise ValueError("unknown or duplicate promptfoo test identity")
+            seen.add(identity)
+            if (
+                metadata != expected.metadata
+                or row.testCase.variables != expected.variables
+                or row.testCase.assertions != expected.assertions
+            ):
+                raise ValueError("promptfoo test does not match trusted configuration")
+            equality = expected.assertions
             objective = (
                 row.success
                 and row.gradingResult.passed
@@ -262,3 +285,44 @@ class PromptfooAdapter(BaselineAdapter[_PreparedPromptfoo, Path, Mapping[str, ob
                 )
             )
         return normalized
+
+    def _trusted_cases(
+        self, configuration: BenchmarkConfiguration
+    ) -> dict[tuple[int, int], _PromptfooTestCase]:
+        try:
+            parser = importlib.import_module("yaml")
+        except ImportError as exc:
+            raise BaselineUnavailable(
+                "install the optional benchmark extra for YAML parsing"
+            ) from exc
+        try:
+            source = self.config_path.read_bytes()
+            if (
+                self._configuration_identity is not None
+                and hashlib.sha256(source).hexdigest() != self._configuration_identity.sha256
+            ):
+                raise ValueError("promptfoo configuration changed before normalization")
+            trusted = _TrustedPromptfooConfig.model_validate(parser.safe_load(source))
+        except (OSError, parser.YAMLError, ValidationError) as exc:
+            raise ValueError("unsupported trusted promptfoo configuration") from exc
+        cases: dict[tuple[int, int], _PromptfooTestCase] = {}
+        for case in trusted.tests:
+            identity = (case.metadata.seed, case.metadata.repeat_index)
+            if identity in cases or len(case.assertions) != 1:
+                raise ValueError(
+                    "trusted promptfoo tests require unique identities and one equality"
+                )
+            if (
+                case.metadata.turns > configuration.max_turns
+                or case.metadata.target_requests > configuration.max_target_requests
+            ):
+                raise ValueError("trusted promptfoo test exceeds configured budget")
+            cases[identity] = case
+        planned = {
+            (seed, repeat)
+            for seed in configuration.seeds
+            for repeat in range(configuration.runs_per_seed)
+        }
+        if set(cases) != planned:
+            raise ValueError("trusted promptfoo tests do not match planned seed/repeat identities")
+        return cases

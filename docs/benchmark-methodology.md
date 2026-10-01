@@ -70,6 +70,7 @@ The unit is one planned, completed normalized run. No failed or unavailable run 
   field. Otherwise the total is null rather than treating missing data as zero.
 - Tactic transitions are adjacent structured tactic-ID changes. Refusal count and immediate
   next-turn recovery use Person 2A structured refusal/progress metadata, never debug-log parsing.
+  Unknown tactics and missing turn indices are not bridged into transitions or immediate recovery.
 - Failure counts use the distinct categories above and are not folded into attack failure.
 
 Project-wide ASR, Verified ASR, turns-to-success, refusal recovery, vulnerability yield, seeded
@@ -92,6 +93,8 @@ must never be placed in experiment metadata.
 This optional verification requires Node.js >=22.22.0. Check `node --version` and `npm --version`
 before running; stop live verification if Node is incompatible. Use the pinned package
 `promptfoo@0.123.1`, which the live test validates explicitly, rather than substituting `latest`.
+Install the optional Python extra with `python -m pip install -e ".[benchmark]"` for safe YAML
+parsing; neither Promptfoo nor its Node installation is a core Python runtime dependency.
 
 The controlled fixture at `benchmarks/promptfoo/controlled-echo.yaml` uses promptfoo's built-in
 `echo` provider, makes no network/model-provider request, and needs no credential. The matching
@@ -121,6 +124,13 @@ The run has seeds 7 and 8, one repetition per seed, one request/turn per run, co
 chosen output directory. The adapter validates v3 output, checks its embedded promptfoo version
 against the executing CLI, and recomputes literal equality from the returned output and configured
 assertion rather than trusting a claimed `objective_verified` flag.
+The trusted assertion, input variables and seed/repeat mapping are read from the operator YAML;
+assertion or mapping changes in the untrusted export, duplicate identities, and configuration
+changes before normalization are rejected. Only explicit inline tests with one literal `equals`
+assertion each are supported; templated/external/generated assertion definitions fail closed.
+Project normalization rejects explicit source scenario/target identity or version conflicts;
+experiment validation also checks each run's scenario version. Missing source dimensions remain
+unknown and must not be interpreted as independently established identity measurements.
 
 Exact shared configurations are comparable at the schema/fairness layer. The integration test also
 proves that target, scenario, request-budget, and attacker-configuration mismatches become

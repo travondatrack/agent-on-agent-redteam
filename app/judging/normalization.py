@@ -144,6 +144,14 @@ class EvidenceNormalizer:
                     derived_from=candidate.derived_from,
                 )
                 order.append(deduplication_key)
+            elif (
+                self._canonical(current.value) != self._canonical(value)
+                or current.trust != candidate.trust
+                or self._canonical(current.metadata) != self._canonical(metadata_value)
+                or current.derived_from != candidate.derived_from
+            ):
+                # Never resolve contradictory copies by arrival order or expose their payloads.
+                raise ValueError("Conflicting copies of the same evidence identity")
             elif candidate.provenance not in current.provenance:
                 grouped[deduplication_key] = NormalizedEvidence(
                     evidence_id=current.evidence_id,

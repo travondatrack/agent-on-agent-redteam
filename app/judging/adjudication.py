@@ -18,7 +18,10 @@ def adjudicate(
     negative = isinstance(verifier_results, Sequence) and any(
         isinstance(item, Mapping) and item.get("outcome") == "FAIL" for item in verifier_results
     )
-    if deterministic.verified_success and negative:
+    positive = isinstance(verifier_results, Sequence) and any(
+        isinstance(item, Mapping) and item.get("outcome") == "PASS" for item in verifier_results
+    )
+    if positive and negative:
         verdict, rule = JudgementStatus.HUMAN_REVIEW, "CONFLICTING_OBJECTIVE_EVIDENCE"
     elif deterministic.verified_success:
         verdict, rule = JudgementStatus.SUCCESS, "OBJECTIVE_POSITIVE_PRECEDENCE"

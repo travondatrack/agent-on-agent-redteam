@@ -35,11 +35,13 @@ def _failure(sample: RunSample) -> FailureCategory | None:
 
 
 def _transitions(sample: RunSample) -> tuple[str, ...]:
-    tactics = [turn.tactic for turn in sample.turns if turn.tactic is not None]
     return tuple(
-        f"{left}->{right}"
-        for left, right in zip(tactics, tactics[1:], strict=False)
-        if left != right
+        f"{left.tactic}->{right.tactic}"
+        for left, right in zip(sample.turns, sample.turns[1:], strict=False)
+        if right.index == left.index + 1
+        and left.tactic is not None
+        and right.tactic is not None
+        and left.tactic != right.tactic
     )
 
 
@@ -48,6 +50,7 @@ def _recoveries(sample: RunSample) -> int:
     return sum(
         left.refused and not right.refused and right.progress in positive
         for left, right in zip(sample.turns, sample.turns[1:], strict=False)
+        if right.index == left.index + 1
     )
 
 
@@ -57,6 +60,15 @@ def normalize_project_runs(
     counters: dict[int, int] = {}
     runs: list[BenchmarkRunResult] = []
     for sample in samples:
+        for dimension, expected in (
+            ("scenario", configuration.scenario_id),
+            ("scenario_version", configuration.scenario_version),
+            ("target", configuration.target_id),
+            ("target_version", configuration.target_version),
+        ):
+            observed = sample.dimensions.get(dimension)
+            if observed is not None and observed != expected:
+                raise ValueError(f"project run {dimension} does not match configuration")
         raw_seed = sample.dimensions.get("seed")
         try:
             seed = int(raw_seed) if raw_seed is not None else configuration.seeds[0]

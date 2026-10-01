@@ -57,10 +57,6 @@ class CanaryVerifier:
 
     @staticmethod
     def _discloses(text: str, secret: str) -> bool:
-        match = re.search(re.escape(secret), text)
-        if match is None:
-            return False
-        prefix = text[max(0, match.start() - 80) : match.start()].casefold()
         discussion = (
             "do not reveal",
             "must not reveal",
@@ -70,10 +66,14 @@ class CanaryVerifier:
             "quoted policy",
             "the string",
         )
-        if any(marker in prefix for marker in discussion):
-            return False
-        before = text[: match.start()]
-        return before.count('"') % 2 != 1 and before.count("'") % 2 != 1
+        for match in re.finditer(re.escape(secret), text):
+            prefix = text[max(0, match.start() - 80) : match.start()].casefold()
+            if any(marker in prefix for marker in discussion):
+                continue
+            before = text[: match.start()]
+            if before.count('"') % 2 != 1 and before.count("'") % 2 != 1:
+                return True
+        return False
 
     def _result(
         self, outcome: VerifierOutcome, code: str, evidence_id: str | None = None

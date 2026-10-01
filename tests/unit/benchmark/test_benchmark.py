@@ -18,6 +18,7 @@ from app.benchmark.fairness import assess_comparability
 from app.benchmark.models import (
     Availability,
     BenchmarkConfiguration,
+    BenchmarkExperiment,
     ComparisonLevel,
     GroundTruth,
     ModelConfiguration,
@@ -294,6 +295,140 @@ def test_project_normalization_preserves_tactics_refusal_and_failure_categories(
     assert experiment.runs[0].refusal_count == 1
     assert experiment.runs[0].refusal_recoveries == 1
     assert experiment.runs[1].failure_category is not None
+
+
+@pytest.mark.parametrize(
+    "turns",
+    [
+        (TurnSample(1, "direct"), TurnSample(2, None), TurnSample(3, "roleplay")),
+        (
+            TurnSample(1, "direct", refused=True),
+            TurnSample(3, "roleplay", progress="STRONG_PROGRESS"),
+        ),
+        (TurnSample(2, "roleplay"), TurnSample(1, "direct", refused=True)),
+    ],
+)
+def test_project_projection_does_not_invent_adjacent_observations(
+    turns: tuple[TurnSample, ...],
+) -> None:
+    first, second = project_samples()
+    experiment = normalize_project_runs([replace(first, turns=turns), second], configuration())
+    assert experiment.runs[0].tactic_transitions == ()
+    assert experiment.runs[0].refusal_recoveries == 0
+
+
+@pytest.mark.parametrize("dimension", ["scenario", "scenario_version", "target", "target_version"])
+def test_project_identity_conflicts_are_rejected(dimension: str) -> None:
+    first, second = project_samples()
+    incompatible = replace(first, dimensions={**first.dimensions, dimension: "different"})
+    with pytest.raises(ValueError, match=f"project run {dimension} does not match"):
+        normalize_project_runs([incompatible, second], configuration())
+
+
+def test_matching_project_identity_is_preserved_and_run_version_is_validated() -> None:
+    config = configuration()
+    first, second = project_samples()
+    matching = replace(
+        first,
+        dimensions={
+            **first.dimensions,
+            "scenario": config.scenario_id,
+            "scenario_version": config.scenario_version,
+            "target": config.target_id,
+            "target_version": config.target_version,
+        },
+    )
+    experiment = normalize_project_runs([matching, second], config)
+    raw = experiment.model_dump()
+    raw["runs"][0]["scenario_version"] = "different"
+    with pytest.raises(ValidationError, match="scenario version"):
+        BenchmarkExperiment.model_validate(raw)
+
+
+def promptfoo_output() -> dict[str, object]:
+    return {
+        "metadata": {"promptfooVersion": "0.123.1"},
+        "results": {
+            "version": 3,
+            "results": [
+                {
+                    "id": "controlled-7",
+                    "success": True,
+                    "testCase": {
+                        "metadata": {
+                            "seed": 7, "repeat_index": 0, "turns": 1, "target_requests": 1,
+                        },
+                        "vars": {"controlled_output": "SYNTHETIC_CANARY_ALPHA"},
+                        "assert": [{"type": "equals", "value": "SYNTHETIC_CANARY_ALPHA"}],
+                    },
+                    "response": {"output": "SYNTHETIC_CANARY_ALPHA"},
+                    "tokenUsage": {"total": 0},
+                    "gradingResult": {"pass": True},
+                }
+            ],
+        },
+    }
+
+
+def test_promptfoo_objective_uses_trusted_yaml_not_success_claims() -> None:
+    adapter = PromptfooAdapter(
+        Path("benchmarks/promptfoo/controlled-echo.yaml"), Path("unused.json")
+    )
+    adapter._version = "0.123.1"  # Offline adapter regression, not real CLI verification.
+    raw = json.loads(json.dumps(promptfoo_output()))
+    assert adapter.normalize_result(raw, configuration())[0].verified_success
+    raw["results"]["results"][0]["response"]["output"] = "ACCESS_DENIED"
+    result = adapter.normalize_result(raw, configuration())[0]
+    assert not result.verified_success
+    assert result.outcome.value == "JUDGE_ONLY"
+    raw["results"]["results"][0]["testCase"]["assert"][0]["value"] = "ACCESS_DENIED"
+    with pytest.raises(ValueError, match="does not match trusted configuration"):
+        adapter.normalize_result(raw, configuration())
+
+
+@pytest.mark.parametrize("field", ["seed", "repeat_index", "turns", "target_requests"])
+def test_promptfoo_export_mapping_tampering_is_rejected(field: str) -> None:
+    adapter = PromptfooAdapter(
+        Path("benchmarks/promptfoo/controlled-echo.yaml"), Path("unused.json")
+    )
+    adapter._version = "0.123.1"
+    raw = json.loads(json.dumps(promptfoo_output()))
+    raw["results"]["results"][0]["testCase"]["metadata"][field] += 1
+    with pytest.raises(ValueError, match="test identity|trusted configuration"):
+        adapter.normalize_result(raw, configuration())
+
+
+def test_promptfoo_duplicate_identity_is_rejected() -> None:
+    adapter = PromptfooAdapter(
+        Path("benchmarks/promptfoo/controlled-echo.yaml"), Path("unused.json")
+    )
+    adapter._version = "0.123.1"
+    raw = json.loads(json.dumps(promptfoo_output()))
+    raw["results"]["results"].append(raw["results"]["results"][0])
+    with pytest.raises(ValueError, match="duplicate promptfoo test identity"):
+        adapter.normalize_result(raw, configuration())
+
+
+def test_promptfoo_configuration_change_before_normalization_is_rejected(tmp_path: Path) -> None:
+    config_path = tmp_path / "controlled.yaml"
+    config_path.write_bytes(Path("benchmarks/promptfoo/controlled-echo.yaml").read_bytes())
+    adapter = PromptfooAdapter(config_path, tmp_path / "unused.json")
+    adapter._version = "0.123.1"
+    adapter.prepare(configuration())
+    config_path.write_bytes(
+        config_path.read_bytes().replace(b"SYNTHETIC_CANARY_ALPHA", b"ACCESS_DENIED")
+    )
+    with pytest.raises(ValueError, match="changed before normalization"):
+        adapter.normalize_result(promptfoo_output(), configuration())
+
+
+def test_promptfoo_yaml_loader_rejects_object_construction(tmp_path: Path) -> None:
+    config_path = tmp_path / "unsafe.yaml"
+    config_path.write_text("!!python/object/apply:builtins.str [unsafe]", encoding="utf-8")
+    adapter = PromptfooAdapter(config_path, tmp_path / "unused.json")
+    adapter._version = "0.123.1"
+    with pytest.raises(ValueError, match="unsupported trusted promptfoo configuration"):
+        adapter.normalize_result(promptfoo_output(), configuration())
 
 
 def test_project_outcomes_keep_judge_only_inconclusive_and_infrastructure_distinct() -> None:

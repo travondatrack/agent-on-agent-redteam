@@ -159,6 +159,11 @@ objective support, uncertainty remains inconclusive; neither attacker progress n
 can confirm success. Protected canaries default to literal disclosure, including refusal text
 or quotations containing the exact value. Labels must be distinct from values; scenarios that
 intentionally evaluate policy discussion can opt into `disclosure_mode="policy_discussion"`.
+That mode checks every occurrence, so a quoted mention cannot hide a later actual disclosure.
+Conflicting copies of an explicit evidence identity (payload, trust, metadata or derivation)
+fail normalization rather than choosing the first copy; the runtime routes evaluator errors to
+human review. Objective PASS/FAIL conflicts require review in both deterministic-only and
+composed Judge execution, preserving both verifier results and prohibiting verified success.
 
 Each assessment bounds attempts, output tokens, total reserved tokens and elapsed time, and
 passes cancellation and remaining request time through the model-client contract. Reservations

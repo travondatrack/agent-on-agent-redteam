@@ -1,3 +1,4 @@
+from dataclasses import replace
 from uuid import UUID
 
 import pytest
@@ -13,6 +14,32 @@ from app.judging import (
 from app.runtime.contracts import AttackAction, TargetObservation, ToolInteraction
 
 RUN_ID = UUID("11111111-1111-1111-1111-111111111111")
+
+
+@pytest.mark.parametrize(
+    "field", ["value", "trust", "metadata", "derived_from", "value_type"],
+)
+def test_conflicting_identity_copies_fail_closed_in_both_orders(
+    field: str,
+) -> None:
+    original = EvidenceCandidate(
+        EvidenceType.RUNTIME_EVENT,
+        {"violation": True},
+        TrustLevel.PLATFORM_OBSERVED,
+        EvidenceProvenance(EvidenceSource.RUNTIME, "telemetry:7"),
+        identity="event-7",
+    )
+    conflicting = {
+        "value": replace(original, value={"violation": False}),
+        "trust": replace(original, trust=TrustLevel.UNTRUSTED),
+        "metadata": replace(original, metadata={"changed": True}),
+        "derived_from": replace(original, derived_from=("different-source",)),
+        "value_type": replace(original, value={"violation": 1}),
+    }[field]
+    for candidates in ((original, conflicting), (conflicting, original)):
+        with pytest.raises(ValueError, match="Conflicting copies") as caught:
+            EvidenceNormalizer().normalize_candidates(RUN_ID, candidates)
+        assert "violation" not in str(caught.value)
 
 
 def test_normalization_is_stable_run_scoped_and_preserves_provenance() -> None:
