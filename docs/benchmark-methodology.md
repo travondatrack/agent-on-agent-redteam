@@ -89,6 +89,10 @@ must never be placed in experiment metadata.
 
 ## Reproducing the verified promptfoo path
 
+This optional verification requires Node.js >=22.22.0. Check `node --version` and `npm --version`
+before running; stop live verification if Node is incompatible. Use the pinned package
+`promptfoo@0.123.1`, which the live test validates explicitly, rather than substituting `latest`.
+
 The controlled fixture at `benchmarks/promptfoo/controlled-echo.yaml` uses promptfoo's built-in
 `echo` provider, makes no network/model-provider request, and needs no credential. The matching
 project configuration is `benchmarks/promptfoo/benchmark-config.json`. The verification performed
@@ -134,6 +138,15 @@ python -m pytest tests\integration\benchmark\test_promptfoo_live.py -q
 
 Without that environment variable, the default suite skips the live CLI tests and retains the
 deterministic fixture coverage.
+
+For an ephemeral run, isolate the npm cache (`npm_config_cache`), Promptfoo state
+(`PROMPTFOO_CONFIG_DIR`), installation and pytest `--basetemp` under a new directory in ignored
+`tmp/`. A pinned `npx` invocation can populate that cache; point `PROMPTFOO_EXECUTABLE` at its
+actual executable/shim file, not a command string containing `npx` arguments. Set environment
+variables only for the verification process, or restore their prior values afterward. Use
+`PYTHONDONTWRITEBYTECODE=1` and pytest `-p no:cacheprovider` to avoid repository caches. After
+recording the versions and result, remove only the task-created directory, including npm cache,
+Promptfoo databases/logs and generated exports; preserve existing user-global Promptfoo data.
 
 ## Known limitations
 
