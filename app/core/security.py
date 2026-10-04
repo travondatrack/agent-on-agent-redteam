@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from app.core.errors import InvalidConfiguration
 
@@ -35,13 +36,41 @@ def reject_plaintext_secrets(value: Mapping[str, Any], *, path: str = "config") 
             reject_plaintext_secrets(item, path=current_path)
 
 
+def _public_string(value: str) -> str:
+    """Remove URI credentials while retaining useful endpoint identity."""
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return value
+    if not parsed.scheme or not parsed.netloc:
+        return value
+    netloc = parsed.netloc.rsplit("@", 1)[-1]
+    query = urlencode(
+        [
+            (key, "REDACTED" if _is_secret_key(key) else item)
+            for key, item in parse_qsl(parsed.query, keep_blank_values=True)
+        ],
+        doseq=True,
+    )
+    return urlunsplit((parsed.scheme, netloc, parsed.path, query, parsed.fragment))
+
+
+def _public_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return public_config(value)
+    if isinstance(value, list):
+        return [_public_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_public_value(item) for item in value)
+    if isinstance(value, str):
+        return _public_string(value)
+    return value
+
+
 def public_config(value: Mapping[str, Any]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, item in value.items():
         if _is_secret_key(key):
             continue
-        if isinstance(item, Mapping):
-            result[key] = public_config(item)
-        else:
-            result[key] = item
+        result[key] = _public_value(item)
     return result

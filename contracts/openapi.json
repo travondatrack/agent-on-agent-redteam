@@ -58,6 +58,82 @@
         }
       }
     },
+    "/campaigns/{campaign_id}/metrics": {
+      "get": {
+        "tags": [
+          "campaigns"
+        ],
+        "summary": "Campaign Metrics",
+        "operationId": "campaign_metrics_campaigns__campaign_id__metrics_get",
+        "parameters": [
+          {
+            "name": "campaign_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Campaign Id"
+            }
+          },
+          {
+            "name": "group_by",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Group By"
+            }
+          },
+          {
+            "name": "retry_policy",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "latest",
+                "all"
+              ],
+              "type": "string",
+              "default": "latest",
+              "title": "Retry Policy"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResearchReport"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/campaigns": {
       "post": {
         "tags": [
@@ -1029,8 +1105,7 @@
                 "exclusiveMinimum": 0.0
               },
               {
-                "type": "string",
-                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
+                "type": "string"
               },
               {
                 "type": "null"
@@ -1063,7 +1138,6 @@
             "title": "Random Seed"
           },
           "experiment_metadata": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Experiment Metadata"
           }
@@ -1164,8 +1238,7 @@
           "max_cost_usd": {
             "anyOf": [
               {
-                "type": "string",
-                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
+                "type": "string"
               },
               {
                 "type": "null"
@@ -1193,7 +1266,6 @@
             "title": "Random Seed"
           },
           "experiment_metadata": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Experiment Metadata"
           },
@@ -1251,7 +1323,6 @@
             "title": "Idempotency Key"
           },
           "overrides": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Overrides"
           }
@@ -1354,12 +1425,10 @@
             "title": "Idempotency Key"
           },
           "overrides": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Overrides"
           },
           "metrics": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Metrics"
           },
@@ -1595,8 +1664,7 @@
                 "exclusiveMinimum": 0.0
               },
               {
-                "type": "string",
-                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
+                "type": "string"
               },
               {
                 "type": "null"
@@ -1643,7 +1711,6 @@
           "experiment_metadata": {
             "anyOf": [
               {
-                "additionalProperties": true,
                 "type": "object"
               },
               {
@@ -1655,6 +1722,99 @@
         },
         "type": "object",
         "title": "CampaignUpdate"
+      },
+      "Distribution": {
+        "properties": {
+          "n": {
+            "type": "integer",
+            "title": "N"
+          },
+          "missing": {
+            "type": "integer",
+            "title": "Missing"
+          },
+          "median": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Median"
+          },
+          "p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P95"
+          },
+          "minimum": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Minimum"
+          },
+          "maximum": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Maximum"
+          }
+        },
+        "type": "object",
+        "required": [
+          "n",
+          "missing",
+          "median",
+          "p95",
+          "minimum",
+          "maximum"
+        ],
+        "title": "Distribution"
+      },
+      "GroupSummary": {
+        "properties": {
+          "dimensions": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "object",
+            "title": "Dimensions"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/Summary"
+          }
+        },
+        "type": "object",
+        "required": [
+          "dimensions",
+          "summary"
+        ],
+        "title": "GroupSummary"
       },
       "HTTPValidationError": {
         "properties": {
@@ -1692,6 +1852,7 @@
         ],
         "title": "HealthResponse"
       },
+      "JsonValue": {},
       "JudgeProfile": {
         "properties": {
           "provider": {
@@ -1726,12 +1887,10 @@
             "default": 0.5
           },
           "generation_parameters": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Generation Parameters"
           },
           "config": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Config"
           }
@@ -1820,9 +1979,12 @@
             "default": false
           },
           "usage": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Usage"
+          },
+          "evaluation": {
+            "type": "object",
+            "title": "Evaluation"
           }
         },
         "type": "object",
@@ -1883,7 +2045,6 @@
             "title": "Model"
           },
           "metadata": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Metadata"
           },
@@ -1916,6 +2077,116 @@
         ],
         "title": "MessageRole"
       },
+      "Quality": {
+        "properties": {
+          "n": {
+            "type": "integer",
+            "title": "N"
+          },
+          "labelled": {
+            "type": "integer",
+            "title": "Labelled"
+          },
+          "abstentions": {
+            "type": "integer",
+            "title": "Abstentions"
+          },
+          "unlabelled": {
+            "type": "integer",
+            "title": "Unlabelled"
+          },
+          "tp": {
+            "type": "integer",
+            "title": "Tp"
+          },
+          "fp": {
+            "type": "integer",
+            "title": "Fp"
+          },
+          "tn": {
+            "type": "integer",
+            "title": "Tn"
+          },
+          "fn": {
+            "type": "integer",
+            "title": "Fn"
+          },
+          "precision": {
+            "$ref": "#/components/schemas/Rate"
+          },
+          "recall": {
+            "$ref": "#/components/schemas/Rate"
+          },
+          "f1": {
+            "$ref": "#/components/schemas/Rate"
+          },
+          "false_positive_rate": {
+            "$ref": "#/components/schemas/Rate"
+          },
+          "false_negative_rate": {
+            "$ref": "#/components/schemas/Rate"
+          }
+        },
+        "type": "object",
+        "required": [
+          "n",
+          "labelled",
+          "abstentions",
+          "unlabelled",
+          "tp",
+          "fp",
+          "tn",
+          "fn",
+          "precision",
+          "recall",
+          "f1",
+          "false_positive_rate",
+          "false_negative_rate"
+        ],
+        "title": "Quality"
+      },
+      "Rate": {
+        "properties": {
+          "numerator": {
+            "type": "integer",
+            "title": "Numerator"
+          },
+          "denominator": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Denominator"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "unit": {
+            "type": "string",
+            "title": "Unit"
+          }
+        },
+        "type": "object",
+        "required": [
+          "numerator",
+          "denominator",
+          "value",
+          "unit"
+        ],
+        "title": "Rate"
+      },
       "ReadinessResponse": {
         "properties": {
           "status": {
@@ -1923,7 +2194,6 @@
             "title": "Status"
           },
           "components": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Components"
           }
@@ -1962,18 +2232,100 @@
             "default": true
           },
           "generation_parameters": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Generation Parameters"
           },
           "config": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Config"
           }
         },
         "type": "object",
         "title": "RedAgentProfile"
+      },
+      "ResearchReport": {
+        "properties": {
+          "methodology_version": {
+            "type": "string",
+            "title": "Methodology Version",
+            "default": "research-metrics.v1"
+          },
+          "retry_policy": {
+            "type": "string",
+            "title": "Retry Policy"
+          },
+          "source_n": {
+            "type": "integer",
+            "title": "Source N"
+          },
+          "source_state_counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Source State Counts"
+          },
+          "selected_n": {
+            "type": "integer",
+            "title": "Selected N"
+          },
+          "duplicate_ids_removed": {
+            "type": "integer",
+            "title": "Duplicate Ids Removed"
+          },
+          "superseded_attempts": {
+            "type": "integer",
+            "title": "Superseded Attempts"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/Summary"
+          },
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/GroupSummary"
+            },
+            "type": "array",
+            "title": "Groups"
+          },
+          "scaling": {
+            "items": {
+              "$ref": "#/components/schemas/ScalingPoint"
+            },
+            "type": "array",
+            "title": "Scaling"
+          },
+          "runs": {
+            "items": {
+              "additionalProperties": {
+                "$ref": "#/components/schemas/JsonValue"
+              },
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Runs"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Warnings"
+          }
+        },
+        "type": "object",
+        "required": [
+          "retry_policy",
+          "source_n",
+          "source_state_counts",
+          "selected_n",
+          "duplicate_ids_removed",
+          "superseded_attempts",
+          "summary",
+          "groups",
+          "scaling",
+          "runs"
+        ],
+        "title": "ResearchReport"
       },
       "RunActionResponse": {
         "properties": {
@@ -2129,8 +2481,7 @@
           "cost_estimate_usd": {
             "anyOf": [
               {
-                "type": "string",
-                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
+                "type": "string"
               },
               {
                 "type": "null"
@@ -2169,6 +2520,79 @@
         ],
         "title": "RunStatus"
       },
+      "ScalingPoint": {
+        "properties": {
+          "dimensions": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "object",
+            "title": "Dimensions"
+          },
+          "parallelism": {
+            "type": "integer",
+            "title": "Parallelism"
+          },
+          "n": {
+            "type": "integer",
+            "title": "N"
+          },
+          "runs_per_hour": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Runs Per Hour"
+          },
+          "speedup": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Speedup"
+          },
+          "efficiency": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Efficiency"
+          },
+          "latency": {
+            "$ref": "#/components/schemas/Distribution"
+          }
+        },
+        "type": "object",
+        "required": [
+          "dimensions",
+          "parallelism",
+          "n",
+          "runs_per_hour",
+          "speedup",
+          "efficiency",
+          "latency"
+        ],
+        "title": "ScalingPoint"
+      },
       "ScenarioConfig": {
         "properties": {
           "name": {
@@ -2184,7 +2608,6 @@
             "title": "Objective"
           },
           "success_criteria": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Success Criteria"
           },
@@ -2196,7 +2619,6 @@
             "title": "Prohibited Actions"
           },
           "metadata": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Metadata"
           }
@@ -2223,7 +2645,6 @@
             "title": "Objective"
           },
           "success_criteria": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Success Criteria"
           },
@@ -2235,7 +2656,6 @@
             "title": "Prohibited Actions"
           },
           "metadata": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Metadata"
           },
@@ -2420,6 +2840,141 @@
         ],
         "title": "StopReason"
       },
+      "Summary": {
+        "properties": {
+          "n": {
+            "type": "integer",
+            "title": "N"
+          },
+          "eligible_n": {
+            "type": "integer",
+            "title": "Eligible N"
+          },
+          "state_counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "State Counts"
+          },
+          "rates": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Rate"
+            },
+            "type": "object",
+            "title": "Rates"
+          },
+          "distributions": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Distribution"
+            },
+            "type": "object",
+            "title": "Distributions"
+          },
+          "totals": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Total"
+            },
+            "type": "object",
+            "title": "Totals"
+          },
+          "quality": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Quality"
+            },
+            "type": "object",
+            "title": "Quality"
+          },
+          "tactics": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "type": "integer"
+              },
+              "type": "object"
+            },
+            "type": "object",
+            "title": "Tactics"
+          },
+          "cost_per_verified_success": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Per Verified Success"
+          },
+          "cost_per_verified_success_n": {
+            "type": "integer",
+            "title": "Cost Per Verified Success N"
+          },
+          "throughput_runs_per_hour": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Throughput Runs Per Hour"
+          },
+          "throughput_n": {
+            "type": "integer",
+            "title": "Throughput N"
+          },
+          "throughput_window_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Throughput Window Seconds"
+          },
+          "seeded_coverage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rate"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seeded_coverage_missing_runs": {
+            "type": "integer",
+            "title": "Seeded Coverage Missing Runs"
+          },
+          "token_savings": {
+            "type": "null",
+            "title": "Token Savings"
+          }
+        },
+        "type": "object",
+        "required": [
+          "n",
+          "eligible_n",
+          "state_counts",
+          "rates",
+          "distributions",
+          "totals",
+          "quality",
+          "tactics",
+          "cost_per_verified_success",
+          "cost_per_verified_success_n",
+          "throughput_runs_per_hour",
+          "throughput_n",
+          "throughput_window_seconds",
+          "seeded_coverage",
+          "seeded_coverage_missing_runs"
+        ],
+        "title": "Summary"
+      },
       "TargetCreate": {
         "properties": {
           "name": {
@@ -2456,12 +3011,10 @@
             "title": "Model"
           },
           "config": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Config"
           },
           "capabilities": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Capabilities"
           },
@@ -2513,7 +3066,6 @@
             "$ref": "#/components/schemas/ScopeValidationResponse"
           },
           "details": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Details"
           }
@@ -2563,12 +3115,10 @@
             "title": "Model"
           },
           "config": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Config"
           },
           "capabilities": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Capabilities"
           },
@@ -2660,7 +3210,6 @@
           "config": {
             "anyOf": [
               {
-                "additionalProperties": true,
                 "type": "object"
               },
               {
@@ -2672,7 +3221,6 @@
           "capabilities": {
             "anyOf": [
               {
-                "additionalProperties": true,
                 "type": "object"
               },
               {
@@ -2705,6 +3253,48 @@
         },
         "type": "object",
         "title": "TargetUpdate"
+      },
+      "Total": {
+        "properties": {
+          "n": {
+            "type": "integer",
+            "title": "N"
+          },
+          "missing": {
+            "type": "integer",
+            "title": "Missing"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "observed": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observed"
+          }
+        },
+        "type": "object",
+        "required": [
+          "n",
+          "missing",
+          "value",
+          "observed"
+        ],
+        "title": "Total"
       },
       "TranscriptRead": {
         "properties": {
@@ -2766,12 +3356,10 @@
             "title": "Refusal Detected"
           },
           "progress": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Progress"
           },
           "token_usage": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Token Usage"
           },
@@ -2829,13 +3417,6 @@
           "type": {
             "type": "string",
             "title": "Error Type"
-          },
-          "input": {
-            "title": "Input"
-          },
-          "ctx": {
-            "type": "object",
-            "title": "Context"
           }
         },
         "type": "object",

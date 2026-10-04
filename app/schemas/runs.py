@@ -80,6 +80,7 @@ class JudgementRead(ApiModel):
     reason_codes: list[str] = Field(default_factory=list)
     requires_human_review: bool = False
     usage: JsonObject = Field(default_factory=dict)
+    evaluation: JsonObject = Field(default_factory=dict)
 
 
 class RunMetricsRead(ApiModel):

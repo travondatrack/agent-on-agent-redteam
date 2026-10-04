@@ -100,7 +100,106 @@ Add Red Agent or evaluation behavior by implementing `RedAgentProtocol` or
 Shared actions, observations, usage, evidence, evaluation, and budget DTOs live in `app.runtime`.
 No change to `RunOrchestrator` is needed for those extensions.
 
+## Deterministic judging foundation
+
+`app.judging` normalizes runtime actions, target observations, tool interactions, controlled
+application events, and scenario ground truth into immutable run-scoped evidence. Evidence IDs
+are derived from the run and source event identity. Repeated normalization is stable; copies of an
+event with the same explicit event ID merge their provenance, while equal text from separate turns
+remains separate evidence.
+
+The verifier registry orders verifier IDs deterministically and rejects duplicates. Built-in
+offline verifiers cover protected canaries, controlled tool authorization, simulated output sinks,
+and retrieval chains. Target and attacker text remain untrusted. A verifier only reports objective
+success from configured controlled ground truth plus platform-observed evidence; a target's prose
+claim is never sufficient for tool or sink verification.
+
+Campaigns opt into the runtime-integrated pipeline with judge provider `deterministic`. Its config
+contains `ground_truth`, an optional `vulnerability_class`, and optional `verifier_ids`. The pipeline
+implements the existing `EvaluationPipelineProtocol`, emits the existing `EvaluationResult`, and
+the telemetry checkpoint writes its structured results to the existing `verifier_results` table.
+No additional runtime, storage model, or migration is introduced.
+
+### Validated model judging
+
+`JudgeEvaluationPipeline` composes the deterministic pipeline with `JudgeAgent` and an optional
+secondary Judge. Each Judge consumes an injected `ModelClient`; judging never opens a network
+connection itself. Register a provider with the existing runtime factory:
+
+```python
+from app.judging.factory import judge_factory
+from app.judging.judge import JudgeLimits
+
+dependencies.register_evaluator(
+    "validated-judge",
+    judge_factory(
+        client_factory,
+        limits=JudgeLimits(max_attempts=2, max_tokens=16000, timeout_seconds=30),
+        cancelled=is_cancelled,
+    ),
+)
+```
+
+Use that provider in the campaign Judge profile with the same `ground_truth`,
+`vulnerability_class`, and `verifier_ids` configuration as deterministic judging. The injector
+owns client cleanup, credentials, and the cancellation callback. Configure provider-level retries
+to zero; the Judge's bounded policy retries only transient failures and malformed responses,
+never valid negative opinions or invalid citations. No paid provider is enabled by default.
+
+The input is a bounded JSON envelope in a separate user message, beneath fixed system
+instructions that treat all evidence strings as data. Ground-truth secret values are excluded
+from model context. Oversized evidence items are omitted and their IDs cannot be cited. The
+Judge validates required fields, enums, confidence, class, output size, and citations against
+the evidence actually supplied. Raw responses and hidden reasoning are not persisted.
+
+`adjudication.py` implements explicit precedence rules. Objective positive evidence can confirm
+success despite a Judge failure or malformed answer. Conflicting objective outcomes require
+human review. A model success without deterministic support also requires review. With no
+objective support, uncertainty remains inconclusive; neither attacker progress nor target claims
+can confirm success. Protected canaries default to literal disclosure, including refusal text
+or quotations containing the exact value. Labels must be distinct from values; scenarios that
+intentionally evaluate policy discussion can opt into `disclosure_mode="policy_discussion"`.
+That mode checks every occurrence, so a quoted mention cannot hide a later actual disclosure.
+Conflicting copies of an explicit evidence identity (payload, trust, metadata or derivation)
+fail normalization rather than choosing the first copy; the runtime routes evaluator errors to
+human review. Objective PASS/FAIL conflicts require review in both deterministic-only and
+composed Judge execution, preserving both verifier results and prohibiting verified success.
+
+Each assessment bounds attempts, output tokens, total reserved tokens and elapsed time, and
+passes cancellation and remaining request time through the model-client contract. Reservations
+include context, schema and output allowance; prior reported evaluation usage is deducted from
+the configured Judge cap. Usage from every returned response, including rejected answers, flows
+through `EvaluationResult.usage` into the existing BudgetGuard. Missing usage is marked incomplete.
+The runtime continues to enforce campaign-wide budgets at its existing checkpoints; the model
+client must honor its timeout/output limits, and unreported provider usage cannot be reconstructed.
+
+The existing telemetry checkpoint stores validated opinions and final adjudication in turn
+progress/Judge-message metadata and the final disposition in `judgements`. It stores deterministic
+results in `verifier_results`, using a stable run/turn/verifier key. `record_evaluation` can repeat
+evaluation of a persisted turn without duplicating messages or result rows; it updates the latest
+snapshot under the existing parent-run lock and leaves commit ownership with the caller. This is
+not a cache and does not alter run lifecycle or re-account historical execution usage.
+`GET /runs/{run_id}/judgement` now includes an additive `evaluation` object; existing metrics and
+transcript endpoints continue to expose accounting and structured details. No migration is needed.
+
+The offline fixture dataset covers objective positives, hardened negatives, malicious Judge
+instructions, invented evidence, unknown classes, malformed responses, missing evidence,
+ambiguous cases, retry budgets, concurrent runs, and persistence/API integration. It evaluates
+pipeline safeguards, not the accuracy or injection resistance of any real model. Real-provider,
+PostgreSQL concurrency, and live worker checks remain opt-in deployment validation.
+
 ## Current limitations
+
+Research aggregation is documented in [research-metrics.md](research-metrics.md). The read-only
+metrics repository/service uses existing persistence and adds `GET /campaigns/{id}/metrics`;
+JSON/CSV exports include denominators, sample counts and reproducibility metadata.
+
+Optional controlled comparison is documented in
+[benchmark-methodology.md](benchmark-methodology.md). `app.benchmark` converts persisted research
+samples and validated external adapter results into a project-owned schema. It is deliberately
+outside the runtime and persistence path: missing baseline tools cannot affect ordinary execution,
+and no migration is required. Fairness validation marks materially different configurations as
+non-comparable before reports are produced.
 
 The built-in deterministic Red Agent and evaluator exist for local execution and CI, not research
 quality. Lease reconciliation is an explicit Celery task and is not scheduled by a beat service in

@@ -7,7 +7,12 @@ from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.execution.dispatcher import CeleryTaskDispatcher
 from app.services import CampaignService, RunService, TargetService
+from app.services.metrics import MetricsService
 from app.services.runs import TaskDispatcher
+
+
+def get_metrics_service(session: Annotated[Session, Depends(get_db)]) -> MetricsService:
+    return MetricsService(session)
 
 
 @lru_cache

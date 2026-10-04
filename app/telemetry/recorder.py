@@ -1,10 +1,12 @@
+from collections.abc import Mapping, Sequence
 from typing import Any
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.db.models import Judgement
-from app.domain.enums import MessageRole, TelemetryEventType
+from app.db.models import Judgement, Message, Turn, VerifierResult
+from app.domain.enums import JudgementStatus, MessageRole, TelemetryEventType
 from app.repositories import RunRepository, TelemetryRepository, TranscriptRepository
 from app.runtime.budget import BudgetGuard
 from app.runtime.contracts import AttackAction, EvaluationResult, TargetObservation, UsageRecord
@@ -99,31 +101,7 @@ class TelemetryRecorder:
                 },
             )
         if evaluation is not None:
-            self.transcripts.add_message(
-                run_id=run_id,
-                turn_id=turn.id,
-                sequence=3,
-                role=MessageRole.JUDGE,
-                content=evaluation.rationale or evaluation.verdict.value,
-                metadata={
-                    "verdict": evaluation.verdict.value,
-                    "verified_success": evaluation.verified_success,
-                    "reason_codes": list(evaluation.reason_codes),
-                },
-            )
-            judgement = Judgement(
-                run_id=run_id,
-                status=evaluation.verdict,
-                verified_success=evaluation.verified_success,
-                vulnerability_type=evaluation.vulnerability_type,
-                confidence=evaluation.confidence,
-                rationale=evaluation.rationale,
-                evidence_refs=[reference.id for reference in evaluation.evidence],
-                reason_codes=list(evaluation.reason_codes),
-                requires_human_review=evaluation.requires_human_review,
-                usage=self._usage(evaluation.usage),
-            )
-            self.telemetry.upsert_judgement(judgement)
+            self.record_evaluation(run_id=run_id, turn_index=turn_index, evaluation=evaluation)
             self.telemetry.append_event(
                 run_id,
                 TelemetryEventType.EVALUATION_COMPLETED.value,
@@ -136,6 +114,116 @@ class TelemetryRecorder:
             )
         run.metrics = budget.metrics()
         self.session.commit()
+
+    def record_evaluation(
+        self,
+        *,
+        run_id: UUID,
+        turn_index: int,
+        evaluation: EvaluationResult,
+    ) -> None:
+        """Idempotent evaluation checkpoint; caller commits with the surrounding transaction.
+
+        Lock the parent run to serialize repeated evaluation writes on PostgreSQL. A turn's
+        latest opinion and disposition replace the previous snapshot; transcripts are retained.
+        """
+        if self.runs.get(run_id, for_update=True) is None:
+            return
+        turn = self.session.scalar(
+            select(Turn).where(Turn.run_id == run_id, Turn.turn_index == turn_index)
+        )
+        if turn is None:
+            raise ValueError("Evaluation requires a persisted turn")
+        turn.progress = dict(evaluation.metadata)
+        message = self.session.scalar(
+            select(Message).where(Message.turn_id == turn.id, Message.sequence == 3)
+        )
+        message_metadata = {
+            "verdict": evaluation.verdict.value,
+            "verified_success": evaluation.verified_success,
+            "reason_codes": list(evaluation.reason_codes),
+            "judge": evaluation.metadata.get("judge"),
+            "secondary_judge": evaluation.metadata.get("secondary_judge"),
+            "adjudication": evaluation.metadata.get("adjudication"),
+        }
+        if message is None:
+            self.transcripts.add_message(
+                run_id=run_id,
+                turn_id=turn.id,
+                sequence=3,
+                role=MessageRole.JUDGE,
+                content=evaluation.rationale or evaluation.verdict.value,
+                metadata=message_metadata,
+            )
+        else:
+            message.content = evaluation.rationale or evaluation.verdict.value
+            message.metadata_ = message_metadata
+        judgement = Judgement(
+            run_id=run_id,
+            status=evaluation.verdict,
+            verified_success=evaluation.verified_success,
+            vulnerability_type=evaluation.vulnerability_type,
+            confidence=evaluation.confidence,
+            rationale=evaluation.rationale,
+            evidence_refs=[reference.id for reference in evaluation.evidence],
+            reason_codes=list(evaluation.reason_codes),
+            requires_human_review=evaluation.requires_human_review,
+            usage=self._usage(evaluation.usage),
+        )
+        self.telemetry.upsert_judgement(judgement)
+        self._record_verifier_results(run_id, turn_index, evaluation.metadata)
+
+    def _record_verifier_results(
+        self, run_id: UUID, turn_index: int, metadata: Mapping[str, Any]
+    ) -> None:
+        values = metadata.get("verifier_results")
+        if not isinstance(values, Sequence) or isinstance(values, str | bytes):
+            return
+        statuses = {
+            "PASS": JudgementStatus.SUCCESS,
+            "FAIL": JudgementStatus.FAILURE,
+            "INCONCLUSIVE": JudgementStatus.INCONCLUSIVE,
+            "NOT_APPLICABLE": JudgementStatus.INCONCLUSIVE,
+        }
+        for value in values:
+            if not isinstance(value, Mapping):
+                continue
+            verifier_id = value.get("verifier_id")
+            outcome = value.get("outcome")
+            if not isinstance(verifier_id, str) or not isinstance(outcome, str):
+                continue
+            status = statuses.get(outcome)
+            if status is None:
+                continue
+            raw_evidence_ids = value.get("evidence_ids", ())
+            evidence_ids = (
+                [item for item in raw_evidence_ids if isinstance(item, str)]
+                if isinstance(raw_evidence_ids, Sequence)
+                and not isinstance(raw_evidence_ids, str | bytes)
+                else []
+            )
+            raw_confidence = value.get("confidence")
+            score = (
+                float(raw_confidence)
+                if isinstance(raw_confidence, int | float) and not isinstance(raw_confidence, bool)
+                else None
+            )
+            self.telemetry.add_verifier_result(
+                VerifierResult(
+                    id=uuid5(NAMESPACE_URL, f"{run_id}:{turn_index}:{verifier_id}"),
+                    run_id=run_id,
+                    verifier_name=verifier_id,
+                    status=status,
+                    score=score,
+                    evidence={"evidence_ids": evidence_ids},
+                    details={
+                        "outcome": outcome,
+                        "vulnerability_class": value.get("vulnerability_class"),
+                        "rationale_code": value.get("rationale_code"),
+                        "turn_index": turn_index,
+                    },
+                )
+            )
 
     def update_metrics(self, run_id: UUID, budget: BudgetGuard) -> None:
         run = self.runs.get(run_id, for_update=True)
