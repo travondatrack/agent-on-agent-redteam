@@ -10,5 +10,5 @@ class CeleryTaskDispatcher:
         self._task = task
 
     def enqueue(self, run_id: UUID) -> str:
-        result = self._task.apply_async(args=[str(run_id)])
+        result = self._task.apply_async(args=[str(run_id)], retry=False)
         return str(result.id)

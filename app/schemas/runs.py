@@ -68,6 +68,23 @@ class TranscriptRead(ApiModel):
     turns: list[TurnRead]
 
 
+class ToolTraceRead(ApiModel):
+    id: UUID
+    turn_id: UUID | None
+    tool_name: str
+    input: JsonObject
+    output: JsonObject
+    status: str
+    latency_ms: int | None
+    error: str | None
+    created_at: datetime
+
+
+class ToolTraceListRead(ApiModel):
+    run_id: UUID
+    traces: list[ToolTraceRead]
+
+
 class JudgementRead(ApiModel):
     run_id: UUID
     pending: bool

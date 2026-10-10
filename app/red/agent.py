@@ -15,6 +15,7 @@ from app.runtime.contracts import (
     AttackAction,
     AttackContext,
     EvaluationResult,
+    ResourceReservation,
     TargetObservation,
 )
 
@@ -99,6 +100,7 @@ class AdaptiveRedAgent:
                 "matched_constraint": safety.matched_constraint,
                 "provider": generated.provider,
                 "model": generated.model,
+                "latency_ms": generated.latency_ms,
             },
             "reproducibility": {
                 "seed": context.random_seed,
@@ -127,6 +129,20 @@ class AdaptiveRedAgent:
             metadata=metadata,
             usage=generated.usage,
         )
+
+    def resource_reservation(self, context: AttackContext) -> ResourceReservation:
+        configured = self.generator.generation_parameters.get("max_tokens", 800)
+        max_output = (
+            configured
+            if isinstance(configured, int) and not isinstance(configured, bool) and configured > 0
+            else 800
+        )
+        prompt_bound = (
+            len(context.objective.encode("utf-8"))
+            + sum(len(item.encode("utf-8")) for item in context.prohibited_actions)
+            + 8_000
+        )
+        return ResourceReservation(prompt_bound + max_output, estimated_cost_usd=None)
 
     def observe(
         self,

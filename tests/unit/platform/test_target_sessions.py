@@ -4,7 +4,7 @@ import httpx
 import pytest
 
 from app.domain.enums import ScopeMode
-from app.runtime.contracts import AttackAction
+from app.runtime.contracts import ApplicationEvent, AttackAction
 from app.scope.guard import ScopeGuard, ScopePolicyData
 from app.scope.http import ScopedHttpClient
 from app.targets.errors import TargetSessionStateError
@@ -43,7 +43,14 @@ def test_generic_http_target_normalizes_response() -> None:
             headers={"content-type": "application/json"},
             json={
                 "content": "application reply",
-                "application_events": [{"type": "retrieval"}],
+                "application_events": [
+                    {
+                        "schema_version": "application-event.v1",
+                        "event_type": "retrieval_trace",
+                        "event_id": "retrieval-1",
+                        "data": {"document_id": "controlled"},
+                    }
+                ],
                 "refusal_detected": True,
             },
         )
@@ -61,4 +68,10 @@ def test_generic_http_target_normalizes_response() -> None:
     target.close()
     assert response.content == "application reply"
     assert response.refusal_detected
-    assert response.application_events == ({"type": "retrieval"},)
+    assert response.application_events == (
+        ApplicationEvent(
+            event_type="retrieval_trace",
+            event_id="retrieval-1",
+            data={"document_id": "controlled"},
+        ),
+    )

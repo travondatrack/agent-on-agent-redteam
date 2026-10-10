@@ -81,7 +81,7 @@ class RuntimeDependencyFactory:
         )
 
         return ExecutionDependencies(
-            red_agent=red_factory(self._profile_config(red_profile)),
+            red_agent=red_factory(self._red_profile_config(red_profile)),
             target_session=target_session,
             evaluator=evaluator_factory(self._profile_config(judge_profile)),
         )
@@ -92,3 +92,15 @@ class RuntimeDependencyFactory:
         if not isinstance(value, Mapping):
             raise InvalidConfiguration("Runtime profile config must be an object")
         return value
+
+    @staticmethod
+    def _red_profile_config(profile: Mapping[str, Any]) -> Mapping[str, Any]:
+        config = dict(RuntimeDependencyFactory._profile_config(profile))
+        config.update(
+            {
+                "model_profile": profile.get("model_profile", "mock"),
+                "model": profile.get("model", "deterministic-red-agent"),
+                "generation_parameters": profile.get("generation_parameters") or {},
+            }
+        )
+        return config

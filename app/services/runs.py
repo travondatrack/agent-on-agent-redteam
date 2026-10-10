@@ -29,6 +29,8 @@ from app.schemas.runs import (
     CampaignRunRead,
     JudgementRead,
     RunMetricsRead,
+    ToolTraceListRead,
+    ToolTraceRead,
     TranscriptRead,
 )
 from app.services.campaigns import CampaignService
@@ -175,6 +177,26 @@ class RunService:
         turns = self.transcripts.list_turns(run.id)
         messages = self.transcripts.list_messages([turn.id for turn in turns])
         return transcript_read(run, turns, messages)
+
+    def tool_traces(self, run_id: UUID) -> ToolTraceListRead:
+        run = self.get_model(run_id)
+        return ToolTraceListRead(
+            run_id=run.id,
+            traces=[
+                ToolTraceRead(
+                    id=trace.id,
+                    turn_id=trace.turn_id,
+                    tool_name=trace.tool_name,
+                    input=public_config(trace.input),
+                    output=public_config(trace.output),
+                    status=trace.status,
+                    latency_ms=trace.latency_ms,
+                    error=trace.error,
+                    created_at=trace.created_at,
+                )
+                for trace in self.transcripts.list_tool_traces(run.id)
+            ],
+        )
 
     def judgement(self, run_id: UUID) -> JudgementRead:
         run = self.get_model(run_id)

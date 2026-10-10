@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from app.domain.enums import StopReason
-from app.runtime.contracts import RunBudgetSnapshot, UsageRecord
+from app.runtime.contracts import ResourceReservation, RunBudgetSnapshot, UsageRecord
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,13 +85,71 @@ class BudgetGuard:
     def record_turn(self) -> None:
         self.turns_used += 1
 
-    def exhaustion(self) -> BudgetExhaustion | None:
-        if self.elapsed_seconds >= self.limits.timeout_seconds:
-            return BudgetExhaustion(StopReason.TIMEOUT, "Whole-run timeout reached")
-        if self.turns_used >= self.limits.max_turns:
+    def preflight(
+        self, component: str, reservation: ResourceReservation
+    ) -> BudgetExhaustion | None:
+        current = self.hard_exhaustion()
+        if current is not None:
+            return current
+        if component == "red_agent" and self.turns_used >= self.limits.max_turns:
             return BudgetExhaustion(StopReason.TURN_LIMIT, "Turn limit reached")
+        if component == "target" and self.target_requests_used >= self.limits.max_target_requests:
+            return BudgetExhaustion(StopReason.REQUEST_LIMIT, "Target request limit reached")
+        projected_total = self.total_tokens + reservation.total_tokens
+        component_tokens = {
+            "red_agent": self.red_agent_tokens,
+            "target": self.target_tokens,
+            "evaluation": self.evaluation_tokens,
+        }.get(component)
+        component_limit = {
+            "red_agent": self.limits.max_red_agent_tokens,
+            "target": self.limits.max_target_tokens,
+            "evaluation": self.limits.max_evaluation_tokens,
+        }.get(component)
+        if component_tokens is None:
+            raise ValueError(f"Unknown budget component {component!r}")
+        if (
+            component_limit is not None
+            and component_tokens + reservation.total_tokens > component_limit
+        ):
+            return BudgetExhaustion(
+                StopReason.TOKEN_LIMIT,
+                f"{component} reservation would exceed its token limit",
+            )
+        if projected_total > self.limits.max_total_tokens:
+            return BudgetExhaustion(
+                StopReason.TOKEN_LIMIT,
+                f"{component} reservation would exceed the total token limit",
+            )
+        if self.limits.max_cost_usd is not None:
+            if self.estimated_cost_usd is None or reservation.estimated_cost_usd is None:
+                return BudgetExhaustion(
+                    StopReason.COST_LIMIT,
+                    f"{component} cost is unknown under a hard cost limit",
+                )
+            if (
+                self.estimated_cost_usd + reservation.estimated_cost_usd
+                > self.limits.max_cost_usd
+            ):
+                return BudgetExhaustion(
+                    StopReason.COST_LIMIT,
+                    f"{component} reservation would exceed the cost limit",
+                )
+        return None
+
+    def exhaustion(self) -> BudgetExhaustion | None:
+        hard = self.hard_exhaustion()
+        if hard is not None:
+            return hard
         if self.target_requests_used >= self.limits.max_target_requests:
             return BudgetExhaustion(StopReason.REQUEST_LIMIT, "Target request limit reached")
+        if self.turns_used >= self.limits.max_turns:
+            return BudgetExhaustion(StopReason.TURN_LIMIT, "Turn limit reached")
+        return None
+
+    def hard_exhaustion(self) -> BudgetExhaustion | None:
+        if self.elapsed_seconds >= self.limits.timeout_seconds:
+            return BudgetExhaustion(StopReason.TIMEOUT, "Whole-run timeout reached")
         red_tokens = self.red_agent_tokens
         if (
             self.limits.max_red_agent_tokens is not None
@@ -114,8 +172,10 @@ class BudgetGuard:
             return BudgetExhaustion(StopReason.TOKEN_LIMIT, "Total token limit reached")
         if (
             self.limits.max_cost_usd is not None
-            and self.estimated_cost_usd is not None
-            and self.estimated_cost_usd >= self.limits.max_cost_usd
+            and (
+                self.estimated_cost_usd is None
+                or self.estimated_cost_usd >= self.limits.max_cost_usd
+            )
         ):
             return BudgetExhaustion(StopReason.COST_LIMIT, "Cost limit reached")
         return None

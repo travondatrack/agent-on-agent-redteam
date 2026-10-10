@@ -11,6 +11,11 @@ from app.model_clients.openai_compatible import (
     ConfigurableLocalModelClient,
     OpenAICompatibleModelClient,
 )
+from app.model_clients.registry import (
+    ModelProviderProfile,
+    ModelProviderRegistry,
+    default_model_provider_registry,
+)
 
 __all__ = [
     "ConfigurableLocalModelClient",
@@ -20,6 +25,9 @@ __all__ = [
     "ModelRequest",
     "ModelResponse",
     "ModelToolCall",
+    "ModelProviderProfile",
+    "ModelProviderRegistry",
     "OpenAICompatibleModelClient",
     "TokenUsage",
+    "default_model_provider_registry",
 ]

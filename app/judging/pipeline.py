@@ -21,7 +21,14 @@ from app.judging.verifiers import (
     RetrievalVerifier,
     ToolPolicyVerifier,
 )
-from app.runtime.contracts import AttackAction, AttackContext, EvaluationResult, TargetObservation
+from app.runtime.contracts import (
+    AttackAction,
+    AttackContext,
+    EvaluationResult,
+    ResourceReservation,
+    TargetObservation,
+    UsageRecord,
+)
 
 
 def default_verifier_registry() -> VerifierRegistry:
@@ -173,11 +180,27 @@ class DeterministicJudgingPipeline:
             evidence=references,
             reason_codes=reason_codes,
             rationale="; ".join(reason_codes),
+            usage=UsageRecord(
+                component="evaluation",
+                input_tokens=0,
+                output_tokens=0,
+                total_tokens=0,
+                reported=True,
+            ),
             metadata={
                 "evidence_schema": self.normalizer.schema_version,
                 "verifier_results": tuple(self._result_summary(item) for item in results),
             },
         )
+
+    def resource_reservation(
+        self,
+        context: AttackContext,
+        action: AttackAction,
+        observation: TargetObservation,
+    ) -> ResourceReservation:
+        _ = (context, action, observation)
+        return ResourceReservation()
 
     @staticmethod
     def _context_vulnerability(context: AttackContext) -> str | None:

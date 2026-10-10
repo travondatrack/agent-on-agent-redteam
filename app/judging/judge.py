@@ -207,7 +207,12 @@ class JudgeAgent:
                     "max_tokens": self.limits.max_output_tokens,
                     "temperature": 0,
                 },
-                timeout_seconds=self.limits.timeout_seconds - elapsed,
+                timeout_seconds=min(
+                    self.limits.timeout_seconds - elapsed,
+                    context.timeout_seconds_remaining
+                    if context.timeout_seconds_remaining is not None
+                    else self.limits.timeout_seconds,
+                ),
             )
             try:
                 response = self.client.complete(request, cancelled=cancelled)

@@ -38,6 +38,7 @@ class RunLifecycleManager:
         owner_token: str | None = None,
         stop_reason: StopReason | None = None,
         failure_reason: str | None = None,
+        last_error: str | None = None,
     ) -> CampaignRun:
         run = self.runs.get(run_id, for_update=True)
         if run is None:
@@ -55,6 +56,9 @@ class RunLifecycleManager:
             run.stop_reason = stop_reason
         if failure_reason is not None:
             run.failure_reason = failure_reason[:2000]
+        if last_error is not None:
+            run.last_error = last_error[:2000]
+        elif failure_reason is not None:
             run.last_error = failure_reason[:2000]
         if is_terminal(to_status):
             run.ended_at = datetime.now(UTC)

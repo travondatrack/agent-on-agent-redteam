@@ -3,14 +3,18 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Response, status
 
-from app.api.dependencies import get_campaign_service, get_metrics_service
+from app.api.dependencies import get_campaign_service, get_metrics_service, require_api_auth
 from app.metrics.aggregation import DEFAULT_GROUPS
 from app.metrics.models import ResearchReport
 from app.schemas.campaigns import CampaignCreate, CampaignRead, CampaignUpdate
 from app.services import CampaignService
 from app.services.metrics import MetricsService
 
-router = APIRouter(prefix="/campaigns", tags=["campaigns"])
+router = APIRouter(
+    prefix="/campaigns",
+    tags=["campaigns"],
+    dependencies=[Depends(require_api_auth)],
+)
 CampaignServiceDependency = Annotated[CampaignService, Depends(get_campaign_service)]
 
 

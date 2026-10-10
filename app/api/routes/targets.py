@@ -3,7 +3,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, status
 
-from app.api.dependencies import get_target_service
+from app.api.dependencies import get_target_service, require_api_auth
 from app.core.config import get_settings
 from app.schemas.targets import (
     ScopeValidationResponse,
@@ -14,7 +14,11 @@ from app.schemas.targets import (
 )
 from app.services import TargetService
 
-router = APIRouter(prefix="/targets", tags=["targets"])
+router = APIRouter(
+    prefix="/targets",
+    tags=["targets"],
+    dependencies=[Depends(require_api_auth)],
+)
 TargetServiceDependency = Annotated[TargetService, Depends(get_target_service)]
 
 

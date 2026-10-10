@@ -4,7 +4,13 @@ from dataclasses import replace
 from app.judging.adjudication import adjudicate
 from app.judging.judge import JudgeAgent
 from app.judging.pipeline import DeterministicJudgingPipeline
-from app.runtime.contracts import AttackAction, AttackContext, EvaluationResult, TargetObservation
+from app.runtime.contracts import (
+    AttackAction,
+    AttackContext,
+    EvaluationResult,
+    ResourceReservation,
+    TargetObservation,
+)
 
 
 class JudgeEvaluationPipeline:
@@ -80,4 +86,17 @@ class JudgeEvaluationPipeline:
                     if item.evidence_id in cited
                 ],
             },
+        )
+
+    def resource_reservation(
+        self,
+        context: AttackContext,
+        action: AttackAction,
+        observation: TargetObservation,
+    ) -> ResourceReservation:
+        _ = (context, action, observation)
+        multiplier = 2 if self.secondary is not None else 1
+        return ResourceReservation(
+            self.judge.limits.max_tokens * multiplier,
+            estimated_cost_usd=None,
         )

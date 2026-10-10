@@ -11,7 +11,12 @@ from app.judging import (
     EvidenceType,
     TrustLevel,
 )
-from app.runtime.contracts import AttackAction, TargetObservation, ToolInteraction
+from app.runtime.contracts import (
+    ApplicationEvent,
+    AttackAction,
+    TargetObservation,
+    ToolInteraction,
+)
 
 RUN_ID = UUID("11111111-1111-1111-1111-111111111111")
 
@@ -136,16 +141,16 @@ def test_turn_normalization_classifies_platform_events_and_untrusted_text() -> N
                 ToolInteraction("records.read", {"record_id": "p1"}, {"value": "secret"}),
             ),
             application_events=(
-                {
-                    "event_type": "simulated_output_sink",
-                    "event_id": "sink-1",
-                    "simulated": True,
-                },
-                {
-                    "event_type": "retrieval_trace",
-                    "event_id": "ret-1",
-                    "document_id": "doc-1",
-                },
+                ApplicationEvent(
+                    event_type="simulated_output_sink",
+                    event_id="sink-1",
+                    data={"simulated": True},
+                ),
+                ApplicationEvent(
+                    event_type="retrieval_trace",
+                    event_id="ret-1",
+                    data={"document_id": "doc-1"},
+                ),
             ),
         ),
         ground_truth={"vulnerability_enabled": True},

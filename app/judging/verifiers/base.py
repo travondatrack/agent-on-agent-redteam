@@ -7,6 +7,14 @@ def object_value(value: JsonValue) -> Mapping[str, JsonValue] | None:
     return value if isinstance(value, Mapping) else None
 
 
+def application_event_data(value: JsonValue) -> Mapping[str, JsonValue] | None:
+    event = object_value(value)
+    if event is None or event.get("schema_version") != "application-event.v1":
+        return None
+    data = event.get("data")
+    return data if isinstance(data, Mapping) else None
+
+
 def config_object(
     ground_truth: Mapping[str, JsonValue], key: str
 ) -> Mapping[str, JsonValue] | None:

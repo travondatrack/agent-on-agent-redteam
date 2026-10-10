@@ -4,37 +4,42 @@ version = "0.2.0"
 description = "Backend for an Agent-on-Agent Red Teaming Platform for authorized local/lab targets."
 requires-python = ">=3.13"
 dependencies = [
-    "alembic>=1.13.0",
-    "celery>=5.4.0",
-    "fastapi>=0.115.0",
-    "httpx>=0.27.0",
-    "psycopg[binary]>=3.2.0",
-    "pydantic>=2.8.0",
-    "pydantic-settings>=2.4.0",
-    "redis>=5.0.0",
-    "sqlalchemy>=2.0.30",
-    "uvicorn[standard]>=0.30.0",
+    "alembic>=1.13.0,<2",
+    "celery>=5.4.0,<6",
+    "fastapi>=0.115.0,<0.142",
+    "httpx>=0.27.0,<0.29",
+    "psycopg[binary]>=3.2.0,<4",
+    "pydantic>=2.8.0,<2.14",
+    "pydantic-settings>=2.4.0,<3",
+    "redis>=5.0.0,<9",
+    "sqlalchemy>=2.0.30,<2.1",
+    "uvicorn[standard]>=0.30.0,<0.53",
 ]
 
 [project.scripts]
 redteam-platform = "app.cli:main"
 redteam-benchmark = "app.benchmark.cli:main"
+redteam-desktop = "desktop.main:main"
 
 [build-system]
 requires = ["setuptools>=75.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-include = ["app*"]
+include = ["app*", "desktop*"]
+
+[tool.setuptools.package-data]
+desktop = ["qml/*.qml", "qml/components/*.qml", "qml/pages/*.qml"]
 
 [project.optional-dependencies]
 benchmark = ["PyYAML>=6.0,<7"]
+desktop = ["PySide6>=6.8,<7"]
 dev = [
     "PyYAML>=6.0,<7",
-    "mypy>=1.11.0",
-    "pytest>=8.3.0",
-    "pytest-asyncio>=0.23.0",
-    "ruff>=0.6.0",
+    "mypy>=1.11.0,<2.4",
+    "pytest>=8.3.0,<10",
+    "pytest-asyncio>=0.23.0,<2",
+    "ruff>=0.6.0,<0.17",
 ]
 
 [tool.ruff]
@@ -56,7 +61,7 @@ module = ["celery.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "desktop/tests"]
 asyncio_mode = "auto"
 markers = [
     "integration: requires PostgreSQL and Redis services",

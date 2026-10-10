@@ -1,8 +1,9 @@
 from datetime import datetime
 from decimal import Decimal
+from typing import Literal
 from uuid import UUID
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from app.domain.enums import CampaignStatus
 from app.schemas.common import ApiModel, JsonObject
@@ -22,22 +23,96 @@ class ScenarioRead(ScenarioConfig):
 
 
 class RedAgentProfile(ApiModel):
-    provider: str = Field(default="mock", min_length=1)
+    provider: Literal["mock", "research"] = "mock"
+    model_profile: Literal["mock", "deepseek", "trusted-local"] = "mock"
     model: str = Field(default="deterministic-red-agent", min_length=1)
     strategy_set: list[str] = Field(default_factory=list)
     memory_enabled: bool = True
     generation_parameters: JsonObject = Field(default_factory=dict)
     config: JsonObject = Field(default_factory=dict)
 
+    @model_validator(mode="after")
+    def validate_provider_boundary(self) -> "RedAgentProfile":
+        forbidden = {
+            "endpoint",
+            "base_url",
+            "api_key_env",
+            "credential_env",
+            "credential_ref",
+        }
+        selected = forbidden.intersection(self.config)
+        if selected:
+            raise ValueError(
+                "Red Agent config cannot control endpoints or credential references: "
+                + ", ".join(sorted(selected))
+            )
+        approved = {
+            "mock": {"deterministic-red-agent"},
+            "deepseek": {"deepseek-flash", "deepseek-v4-pro"},
+            "trusted-local": {"local-research-model"},
+        }
+        if self.model not in approved[self.model_profile]:
+            raise ValueError("Model is not approved for the selected model profile")
+        if self.provider == "mock" and self.model_profile != "mock":
+            raise ValueError("The mock Red Agent can use only the mock model profile")
+        if self.provider == "research" and self.model_profile == "mock" and not self.config.get(
+            "responses"
+        ):
+            raise ValueError("Research mock profiles require controlled responses")
+        generation_fields = {"temperature", "top_p", "max_tokens", "seed"}
+        unknown_generation = set(self.generation_parameters) - generation_fields
+        if unknown_generation:
+            raise ValueError(
+                "Unsupported generation parameters: "
+                + ", ".join(sorted(unknown_generation))
+            )
+        max_tokens = self.generation_parameters.get("max_tokens")
+        if max_tokens is not None and (
+            not isinstance(max_tokens, int)
+            or isinstance(max_tokens, bool)
+            or not 1 <= max_tokens <= 4096
+        ):
+            raise ValueError("generation_parameters.max_tokens must be between 1 and 4096")
+        allowed_config = (
+            {"actions", "input_tokens", "output_tokens"}
+            if self.provider == "mock"
+            else {
+                "responses",
+                "refusal_switch_threshold",
+                "no_progress_switch_threshold",
+                "cooldown_turns",
+                "exploration_weight",
+                "max_action_chars",
+            }
+        )
+        unknown_config = set(self.config) - allowed_config
+        if unknown_config:
+            raise ValueError(
+                "Unsupported Red Agent config fields: " + ", ".join(sorted(unknown_config))
+            )
+        return self
+
 
 class JudgeProfile(ApiModel):
-    provider: str = Field(default="mock", min_length=1)
+    provider: Literal["mock", "deterministic"] = "mock"
     model: str = Field(default="deterministic-evaluator", min_length=1)
     verifier_names: list[str] = Field(default_factory=list)
     cross_model_adjudication: bool = False
     human_review_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
     generation_parameters: JsonObject = Field(default_factory=dict)
     config: JsonObject = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_judge_config(self) -> "JudgeProfile":
+        allowed = (
+            {"success_contains", "human_review_contains", "input_tokens", "output_tokens"}
+            if self.provider == "mock"
+            else {"ground_truth", "verifier_ids", "vulnerability_class"}
+        )
+        unknown = set(self.config) - allowed
+        if unknown:
+            raise ValueError("Unsupported Judge config fields: " + ", ".join(sorted(unknown)))
+        return self
 
 
 class CampaignCreate(ApiModel):

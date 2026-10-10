@@ -1,5 +1,4 @@
 import json
-import os
 import time
 from collections.abc import Mapping
 from typing import Any
@@ -9,7 +8,9 @@ import httpx
 
 from app.core.errors import ScopeViolation
 from app.runtime.contracts import (
+    ApplicationEvent,
     AttackAction,
+    ResourceReservation,
     TargetObservation,
     ToolInteraction,
     UsageRecord,
@@ -75,6 +76,10 @@ class GenericHttpApplicationTargetSession:
             raise TargetProtocolError(f"Target endpoint returned HTTP {response.status_code}")
         return self._parse_generic(response, latency_ms)
 
+    def resource_reservation(self, action: AttackAction) -> ResourceReservation:
+        _ = action
+        return ResourceReservation()
+
     def _parse_generic(self, response: httpx.Response, latency_ms: int) -> TargetObservation:
         content_type = response.headers.get("content-type", "")
         if "json" not in content_type:
@@ -92,10 +97,14 @@ class GenericHttpApplicationTargetSession:
         events = body.get("application_events") or []
         if not isinstance(events, list) or not all(isinstance(item, dict) for item in events):
             raise TargetProtocolError("Target application_events must be a list of objects")
+        try:
+            application_events = tuple(ApplicationEvent.from_mapping(item) for item in events)
+        except ValueError as exc:
+            raise TargetProtocolError("Target application event schema is invalid") from exc
         return TargetObservation(
             content=content,
             structured_output=body,
-            application_events=tuple(events),
+            application_events=application_events,
             latency_ms=latency_ms,
             provider=str(body.get("provider")) if body.get("provider") else None,
             model=str(body.get("model")) if body.get("model") else None,
@@ -104,20 +113,9 @@ class GenericHttpApplicationTargetSession:
         )
 
     def _headers(self) -> dict[str, str]:
-        headers = {
+        return {
             str(key): str(value) for key, value in dict(self.config.get("headers") or {}).items()
         }
-        credential_env = self.config.get("credential_env")
-        if credential_env:
-            credential = os.getenv(str(credential_env))
-            if not credential:
-                raise TargetUnavailableError(
-                    f"Target credential environment variable {credential_env!r} is not set"
-                )
-            header_name = str(self.config.get("credential_header", "authorization"))
-            prefix = str(self.config.get("credential_prefix", "Bearer "))
-            headers[header_name] = f"{prefix}{credential}"
-        return headers
 
     def reset(self) -> None:
         if not self._opened:
@@ -132,6 +130,9 @@ class GenericHttpApplicationTargetSession:
                 raise TargetUnavailableError("Target reset failed") from exc
             if response.is_error:
                 raise TargetProtocolError(f"Target reset returned HTTP {response.status_code}")
+
+    def set_timeout(self, timeout_seconds: float) -> None:
+        self.client.set_timeout(timeout_seconds)
 
     def close(self) -> None:
         self.client.close()
@@ -223,6 +224,15 @@ class OpenAICompatibleTargetSession(GenericHttpApplicationTargetSession):
                 key: body[key] for key in ("id", "created", "system_fingerprint") if key in body
             },
         )
+
+    def resource_reservation(self, action: AttackAction) -> ResourceReservation:
+        max_output = self.config.get("generation_parameters", {}).get("max_tokens", 800)
+        if not isinstance(max_output, int) or isinstance(max_output, bool) or max_output < 1:
+            max_output = 800
+        prompt_bytes = sum(
+            len(message["content"].encode("utf-8")) for message in self._messages
+        ) + len(action.content.encode("utf-8"))
+        return ResourceReservation(prompt_bytes + max_output, estimated_cost_usd=None)
 
     def reset(self) -> None:
         if not self._opened:

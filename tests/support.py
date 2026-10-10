@@ -11,7 +11,7 @@ def create_mock_campaign(
     *,
     max_turns: int = 3,
     max_target_requests: int = 3,
-    max_tokens: int = 1000,
+    max_tokens: int = 20_000,
     timeout_seconds: int = 30,
     parallelism: int = 1,
     target_config: dict[str, object] | None = None,

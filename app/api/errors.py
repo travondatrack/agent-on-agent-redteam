@@ -25,10 +25,11 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def unexpected_error_handler(request: Request, exc: Exception) -> JSONResponse:
-        logger.exception(
-            "Unhandled API exception method=%s path=%s",
+        logger.error(
+            "Unhandled API exception method=%s path=%s error_type=%s",
             request.method,
             request.url.path,
+            type(exc).__name__,
         )
         return JSONResponse(
             status_code=500,

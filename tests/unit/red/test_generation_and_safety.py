@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -70,6 +71,16 @@ def test_model_unavailability_remains_a_normalized_model_failure() -> None:
     )
     with pytest.raises(ModelUnavailableError, match="offline"):
         generator.generate(attack_context(), plan(), compacted())
+
+
+def test_model_request_is_bounded_by_remaining_run_timeout() -> None:
+    client = StructuredModelClient()
+    generator = ModelActionGenerator(client)
+    context = replace(attack_context(), timeout_seconds_remaining=0.75)
+
+    generator.generate(context, plan(), compacted())
+
+    assert client.requests[0].timeout_seconds == 0.75
 
 
 def test_policy_rejection_replaces_prohibited_output_without_raising_model_error() -> None:

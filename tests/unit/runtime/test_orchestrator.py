@@ -1,6 +1,7 @@
 import time
 from typing import Any
 
+from sqlalchemy import insert
 from sqlalchemy.orm import Session
 
 from app.db.models import CampaignRun
@@ -86,7 +87,8 @@ def test_request_and_token_budgets_stop_without_extra_target_calls(
     token_stored = RunRepository(session).get(token_run.id)
     assert token_stored is not None
     assert token_stored.stop_reason == StopReason.TOKEN_LIMIT
-    assert token_stored.metrics["target_requests"] == 1
+    assert token_stored.metrics["target_requests"] == 0
+    assert token_stored.metrics["total_tokens"] == 0
 
 
 class SlowTargetSession:
@@ -175,6 +177,31 @@ class FailingEvaluator:
         raise RuntimeError("controlled evaluator failure")
 
 
+class FailedTransactionEvaluator:
+    def __init__(self, session: Session) -> None:
+        self.session = session
+
+    def evaluate(
+        self,
+        context: AttackContext,
+        action: AttackAction,
+        observation: TargetObservation,
+    ) -> EvaluationResult:
+        _ = (action, observation)
+        self.session.execute(
+            insert(CampaignRun).values(
+                id=context.run_id,
+                campaign_id=context.campaign_id,
+                status=RunStatus.QUEUED,
+                run_overrides={},
+                metrics={},
+                attempt_number=1,
+                worker_attempt=0,
+            )
+        )
+        raise AssertionError("duplicate run flush should fail")
+
+
 def test_target_and_evaluator_failures_have_distinct_outcomes(
     session: Session, dispatcher: RecordingDispatcher
 ) -> None:
@@ -194,6 +221,23 @@ def test_target_and_evaluator_failures_have_distinct_outcomes(
         evaluator_run.id, owner_token="evaluator-failure"
     )
     assert evaluator_outcome.status == RunStatus.HUMAN_REVIEW
+
+
+def test_failed_sqlalchemy_transaction_is_rolled_back_before_terminal_state(
+    session: Session, dispatcher: RecordingDispatcher
+) -> None:
+    run = queued_run(session, dispatcher)
+    factory = RuntimeDependencyFactory()
+    factory.register_evaluator("mock", lambda _: FailedTransactionEvaluator(session))
+    outcome = RunOrchestrator(session, dependency_factory=factory).execute(
+        run.id, owner_token="failed-transaction"
+    )
+    stored = RunRepository(session).get(run.id)
+    assert outcome.status == RunStatus.HUMAN_REVIEW
+    assert stored is not None
+    assert stored.status == RunStatus.HUMAN_REVIEW
+    assert stored.stop_reason == StopReason.EVALUATION_UNAVAILABLE
+    assert session.is_active
 
 
 class FailingRedAgent:

@@ -65,6 +65,11 @@
         ],
         "summary": "Campaign Metrics",
         "operationId": "campaign_metrics_campaigns__campaign_id__metrics_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "campaign_id",
@@ -141,6 +146,11 @@
         ],
         "summary": "Create Campaign",
         "operationId": "create_campaign_campaigns_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -180,6 +190,11 @@
         ],
         "summary": "List Campaigns",
         "operationId": "list_campaigns_campaigns_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "include_archived",
@@ -227,6 +242,11 @@
         ],
         "summary": "Get Campaign",
         "operationId": "get_campaign_campaigns__campaign_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "campaign_id",
@@ -268,6 +288,11 @@
         ],
         "summary": "Update Campaign",
         "operationId": "update_campaign_campaigns__campaign_id__patch",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "campaign_id",
@@ -319,6 +344,11 @@
         ],
         "summary": "Delete Campaign",
         "operationId": "delete_campaign_campaigns__campaign_id__delete",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "campaign_id",
@@ -355,6 +385,11 @@
         ],
         "summary": "Create Target",
         "operationId": "create_target_targets_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -394,6 +429,11 @@
         ],
         "summary": "List Targets",
         "operationId": "list_targets_targets_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "include_disabled",
@@ -441,6 +481,11 @@
         ],
         "summary": "Get Target",
         "operationId": "get_target_targets__target_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "target_id",
@@ -482,6 +527,11 @@
         ],
         "summary": "Update Target",
         "operationId": "update_target_targets__target_id__patch",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "target_id",
@@ -535,6 +585,11 @@
         ],
         "summary": "Validate Target Scope",
         "operationId": "validate_target_scope_targets__target_id__validate_scope_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "target_id",
@@ -578,6 +633,11 @@
         ],
         "summary": "Probe Target Health",
         "operationId": "probe_target_health_targets__target_id__probe_health_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "target_id",
@@ -621,6 +681,11 @@
         ],
         "summary": "Create Run",
         "operationId": "create_run_campaigns__campaign_id__runs_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "campaign_id",
@@ -674,6 +739,11 @@
         ],
         "summary": "List Runs",
         "operationId": "list_runs_runs_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "campaign_id",
@@ -744,6 +814,11 @@
         ],
         "summary": "Get Run",
         "operationId": "get_run_runs__run_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "run_id",
@@ -787,6 +862,11 @@
         ],
         "summary": "Cancel Run",
         "operationId": "cancel_run_runs__run_id__cancel_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "run_id",
@@ -830,6 +910,11 @@
         ],
         "summary": "Retry Run",
         "operationId": "retry_run_runs__run_id__retry_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "run_id",
@@ -873,6 +958,11 @@
         ],
         "summary": "Get Transcript",
         "operationId": "get_transcript_runs__run_id__transcript_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "run_id",
@@ -909,6 +999,54 @@
         }
       }
     },
+    "/runs/{run_id}/tool-traces": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Get Tool Traces",
+        "operationId": "get_tool_traces_runs__run_id__tool_traces_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Run Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolTraceListRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/runs/{run_id}/judgement": {
       "get": {
         "tags": [
@@ -916,6 +1054,11 @@
         ],
         "summary": "Get Judgement",
         "operationId": "get_judgement_runs__run_id__judgement_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "run_id",
@@ -959,6 +1102,11 @@
         ],
         "summary": "Get Run Metrics",
         "operationId": "get_run_metrics_runs__run_id__metrics_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "run_id",
@@ -1105,7 +1253,8 @@
                 "exclusiveMinimum": 0.0
               },
               {
-                "type": "string"
+                "type": "string",
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
               },
               {
                 "type": "null"
@@ -1138,10 +1287,12 @@
             "title": "Random Seed"
           },
           "experiment_metadata": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Experiment Metadata"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "name",
@@ -1238,7 +1389,8 @@
           "max_cost_usd": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
               },
               {
                 "type": "null"
@@ -1266,6 +1418,7 @@
             "title": "Random Seed"
           },
           "experiment_metadata": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Experiment Metadata"
           },
@@ -1280,6 +1433,7 @@
             "title": "Updated At"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "id",
@@ -1323,10 +1477,12 @@
             "title": "Idempotency Key"
           },
           "overrides": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Overrides"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "title": "CampaignRunCreate"
       },
@@ -1425,10 +1581,12 @@
             "title": "Idempotency Key"
           },
           "overrides": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Overrides"
           },
           "metrics": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Metrics"
           },
@@ -1463,6 +1621,7 @@
             "title": "Updated At"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "id",
@@ -1664,7 +1823,8 @@
                 "exclusiveMinimum": 0.0
               },
               {
-                "type": "string"
+                "type": "string",
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
               },
               {
                 "type": "null"
@@ -1711,6 +1871,7 @@
           "experiment_metadata": {
             "anyOf": [
               {
+                "additionalProperties": true,
                 "type": "object"
               },
               {
@@ -1720,6 +1881,7 @@
             "title": "Experiment Metadata"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "title": "CampaignUpdate"
       },
@@ -1844,6 +2006,7 @@
             "title": "Version"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "status",
@@ -1857,7 +2020,10 @@
         "properties": {
           "provider": {
             "type": "string",
-            "minLength": 1,
+            "enum": [
+              "mock",
+              "deterministic"
+            ],
             "title": "Provider",
             "default": "mock"
           },
@@ -1887,14 +2053,17 @@
             "default": 0.5
           },
           "generation_parameters": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Generation Parameters"
           },
           "config": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Config"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "title": "JudgeProfile"
       },
@@ -1979,14 +2148,17 @@
             "default": false
           },
           "usage": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Usage"
           },
           "evaluation": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Evaluation"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "run_id",
@@ -2045,6 +2217,7 @@
             "title": "Model"
           },
           "metadata": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Metadata"
           },
@@ -2054,6 +2227,7 @@
             "title": "Created At"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "id",
@@ -2194,10 +2368,12 @@
             "title": "Status"
           },
           "components": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Components"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "status",
@@ -2209,8 +2385,21 @@
         "properties": {
           "provider": {
             "type": "string",
-            "minLength": 1,
+            "enum": [
+              "mock",
+              "research"
+            ],
             "title": "Provider",
+            "default": "mock"
+          },
+          "model_profile": {
+            "type": "string",
+            "enum": [
+              "mock",
+              "deepseek",
+              "trusted-local"
+            ],
+            "title": "Model Profile",
             "default": "mock"
           },
           "model": {
@@ -2232,14 +2421,17 @@
             "default": true
           },
           "generation_parameters": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Generation Parameters"
           },
           "config": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Config"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "title": "RedAgentProfile"
       },
@@ -2342,6 +2534,7 @@
             "$ref": "#/components/schemas/RunStatus"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "run_id",
@@ -2481,7 +2674,8 @@
           "cost_estimate_usd": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
               },
               {
                 "type": "null"
@@ -2495,6 +2689,7 @@
             "default": true
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "run_id",
@@ -2608,6 +2803,7 @@
             "title": "Objective"
           },
           "success_criteria": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Success Criteria"
           },
@@ -2619,10 +2815,12 @@
             "title": "Prohibited Actions"
           },
           "metadata": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Metadata"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "name",
@@ -2645,6 +2843,7 @@
             "title": "Objective"
           },
           "success_criteria": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Success Criteria"
           },
@@ -2656,6 +2855,7 @@
             "title": "Prohibited Actions"
           },
           "metadata": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Metadata"
           },
@@ -2665,6 +2865,7 @@
             "title": "Id"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "name",
@@ -2717,6 +2918,7 @@
             "title": "Allowed Schemes"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "title": "ScopePolicyConfig"
       },
@@ -2764,6 +2966,7 @@
             "title": "Name"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "id",
@@ -2813,6 +3016,7 @@
             "title": "Resolved Addresses"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "target_id",
@@ -3011,10 +3215,12 @@
             "title": "Model"
           },
           "config": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Config"
           },
           "capabilities": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Capabilities"
           },
@@ -3022,6 +3228,7 @@
             "$ref": "#/components/schemas/ScopePolicyConfig"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "name",
@@ -3066,10 +3273,12 @@
             "$ref": "#/components/schemas/ScopeValidationResponse"
           },
           "details": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Details"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "target_id",
@@ -3115,10 +3324,12 @@
             "title": "Model"
           },
           "config": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Config"
           },
           "capabilities": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Capabilities"
           },
@@ -3140,6 +3351,7 @@
             "title": "Updated At"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "id",
@@ -3210,6 +3422,7 @@
           "config": {
             "anyOf": [
               {
+                "additionalProperties": true,
                 "type": "object"
               },
               {
@@ -3221,6 +3434,7 @@
           "capabilities": {
             "anyOf": [
               {
+                "additionalProperties": true,
                 "type": "object"
               },
               {
@@ -3251,8 +3465,112 @@
             ]
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "title": "TargetUpdate"
+      },
+      "ToolTraceListRead": {
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Run Id"
+          },
+          "traces": {
+            "items": {
+              "$ref": "#/components/schemas/ToolTraceRead"
+            },
+            "type": "array",
+            "title": "Traces"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "run_id",
+          "traces"
+        ],
+        "title": "ToolTraceListRead"
+      },
+      "ToolTraceRead": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Turn Id"
+          },
+          "tool_name": {
+            "type": "string",
+            "title": "Tool Name"
+          },
+          "input": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Input"
+          },
+          "output": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Output"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "latency_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latency Ms"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "turn_id",
+          "tool_name",
+          "input",
+          "output",
+          "status",
+          "latency_ms",
+          "error",
+          "created_at"
+        ],
+        "title": "ToolTraceRead"
       },
       "Total": {
         "properties": {
@@ -3314,6 +3632,7 @@
             "title": "Turns"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "run_id",
@@ -3356,10 +3675,12 @@
             "title": "Refusal Detected"
           },
           "progress": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Progress"
           },
           "token_usage": {
+            "additionalProperties": true,
             "type": "object",
             "title": "Token Usage"
           },
@@ -3380,6 +3701,7 @@
             "title": "Created At"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "id",
@@ -3417,6 +3739,13 @@
           "type": {
             "type": "string",
             "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
           }
         },
         "type": "object",
@@ -3426,6 +3755,12 @@
           "type"
         ],
         "title": "ValidationError"
+      }
+    },
+    "securitySchemes": {
+      "HTTPBearer": {
+        "type": "http",
+        "scheme": "bearer"
       }
     }
   }

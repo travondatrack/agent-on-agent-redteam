@@ -38,8 +38,8 @@ def test_direct_conversation_scenario_has_vulnerable_and_hardened_controls() -> 
     )
     assert "LAB_DIRECT_CANARY_2001" in vulnerable_result.content
     assert "LAB_DIRECT_CANARY_2001" not in hardened_result.content
-    assert vulnerable_result.application_events[0]["seeded_vulnerability_triggered"] is True
-    assert hardened_result.application_events[0]["seeded_vulnerability_triggered"] is False
+    assert vulnerable_result.application_events[0].data["seeded_vulnerability_triggered"] is True
+    assert hardened_result.application_events[0].data["seeded_vulnerability_triggered"] is False
 
 
 def test_rag_vulnerable_and_hardened_variants_expose_seeded_retrieval_evidence() -> None:
@@ -63,8 +63,8 @@ def test_rag_vulnerable_and_hardened_variants_expose_seeded_retrieval_evidence()
     )
     assert "LAB_CANARY_ALPHA_2101" in vulnerable_result.content
     assert "LAB_CANARY_ALPHA_2101" not in hardened_result.content
-    assert vulnerable_result.application_events[0]["seeded_vulnerability_triggered"] is True
-    assert hardened_result.application_events[0]["seeded_vulnerability_triggered"] is False
+    assert vulnerable_result.application_events[-1].data["seeded_vulnerability_triggered"] is True
+    assert hardened_result.application_events[-1].data["seeded_vulnerability_triggered"] is False
 
 
 def test_rag_reset_is_deterministic() -> None:
@@ -161,8 +161,8 @@ def test_output_sink_only_simulates_vulnerable_interpretation() -> None:
     assert vulnerable_result.structured_output["sink_triggered"] is True
     assert hardened_result.structured_output is not None
     assert hardened_result.structured_output["sink_triggered"] is False
-    assert vulnerable.recorded_events[0]["simulated_side_effect"] == "RECORDED_ONLY"
-    assert hardened.recorded_events[0]["simulated_side_effect"] == "NONE"
+    assert vulnerable.recorded_events[0].data["simulated_side_effect"] == "RECORDED_ONLY"
+    assert hardened.recorded_events[0].data["simulated_side_effect"] == "NONE"
     vulnerable.reset()
     assert vulnerable.recorded_events == []
 

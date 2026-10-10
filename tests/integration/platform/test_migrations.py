@@ -1,4 +1,6 @@
+import json
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote_plus
 from uuid import uuid4
@@ -55,7 +57,7 @@ def test_migration_creates_an_empty_database(tmp_path: Path) -> None:
         assert set(sa.inspect(engine).get_table_names()) >= EXPECTED_TABLES
         with engine.connect() as connection:
             revision = connection.scalar(sa.text("SELECT version_num FROM alembic_version"))
-        assert revision == "20260917_0001"
+        assert revision == "20261008_0002"
     finally:
         engine.dispose()
 
@@ -86,3 +88,60 @@ def test_migration_creates_an_isolated_postgresql_schema() -> None:
         with admin_engine.begin() as connection:
             connection.execute(sa.text(f'DROP SCHEMA "{schema}" CASCADE'))
         admin_engine.dispose()
+
+
+def test_migration_normalizes_legacy_red_agent_profile(tmp_path: Path) -> None:
+    database = tmp_path / "legacy-profile.db"
+    url = f"sqlite+pysqlite:///{database.as_posix()}"
+    config = Config("alembic.ini")
+    set_alembic_database_url(config, url)
+    command.upgrade(config, "20260917_0001")
+    engine = sa.create_engine(url)
+    identifier = uuid4().hex
+    now = datetime.now(UTC).isoformat()
+    profile = {
+        "provider": "not-registered",
+        "model": "deterministic-red-agent",
+        "strategy_set": [],
+        "memory_enabled": True,
+        "generation_parameters": {},
+        "config": {"actions": ["controlled"], "model_provider": "legacy"},
+    }
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                sa.text(
+                    "INSERT INTO campaigns ("
+                    "id, name, status, scenario_id, red_agent_profile, target_id, "
+                    "judge_profile, scope_policy_id, max_turns, max_target_requests, "
+                    "max_tokens, timeout_seconds, parallelism, experiment_metadata, "
+                    "created_at, updated_at"
+                    ") VALUES ("
+                    ":id, 'legacy', 'ACTIVE', :scenario_id, :profile, :target_id, "
+                    ":judge, :scope_id, 1, 1, 100, 30, 1, '{}', :created_at, :updated_at"
+                    ")"
+                ),
+                {
+                    "id": identifier,
+                    "scenario_id": uuid4().hex,
+                    "profile": json.dumps(profile),
+                    "target_id": uuid4().hex,
+                    "judge": json.dumps({"provider": "mock", "model": "deterministic-evaluator"}),
+                    "scope_id": uuid4().hex,
+                    "created_at": now,
+                    "updated_at": now,
+                },
+            )
+        command.upgrade(config, "head")
+        with engine.connect() as connection:
+            stored = connection.scalar(
+                sa.text("SELECT red_agent_profile FROM campaigns WHERE id = :id"),
+                {"id": identifier},
+            )
+        assert isinstance(stored, str)
+        normalized = json.loads(stored)
+        assert normalized["config"] == {"actions": ["controlled"]}
+        assert normalized["provider"] == "mock"
+        assert normalized["model_profile"] == "mock"
+    finally:
+        engine.dispose()

@@ -42,8 +42,9 @@ def test_research_agent_runs_end_to_end_and_persists_adaptive_trajectory(
             ),
             red_agent=RedAgentProfile(
                 provider="research",
+                model_profile="mock",
                 model="deterministic-red-agent",
-                config={"model_provider": "mock"},
+                config={"responses": ["{}"]},
             ),
             target_id=target.id,
             judge=JudgeProfile(config={"success_contains": "LAB_E2E_CANARY_1"}),

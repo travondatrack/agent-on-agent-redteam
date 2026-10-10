@@ -1,11 +1,11 @@
 from collections.abc import Mapping
 from typing import Any
 
+from app.core.errors import InvalidConfiguration
 from app.model_clients import (
-    ConfigurableLocalModelClient,
-    DeterministicMockModelClient,
     ModelClient,
-    OpenAICompatibleModelClient,
+    ModelProviderRegistry,
+    default_model_provider_registry,
 )
 from app.red.agent import AdaptiveRedAgent
 from app.red.errors import RedAgentConfigurationError
@@ -18,8 +18,11 @@ def build_red_agent(
     config: Mapping[str, Any],
     *,
     model_client: ModelClient | None = None,
+    provider_registry: ModelProviderRegistry | None = None,
 ) -> AdaptiveRedAgent:
-    client = model_client or _model_client(config)
+    client = model_client or _model_client(
+        config, provider_registry=provider_registry or default_model_provider_registry()
+    )
     generation_parameters = _mapping(config.get("generation_parameters"))
     parameters = PolicyParameters(
         refusal_switch_threshold=_positive_int(config, "refusal_switch_threshold", 1),
@@ -44,47 +47,24 @@ def create_red_agent(config: Mapping[str, Any]) -> AdaptiveRedAgent:
     return build_red_agent(config)
 
 
-def _model_client(config: Mapping[str, Any]) -> ModelClient:
-    provider = str(config.get("model_provider", "mock"))
+def _model_client(
+    config: Mapping[str, Any], *, provider_registry: ModelProviderRegistry
+) -> ModelClient:
+    provider = str(config.get("model_profile", "mock"))
     model = str(config.get("model", "deterministic-red-agent"))
-    if provider == "mock":
-        responses_value = config.get("responses") or ("{}",)
-        if not isinstance(responses_value, list | tuple):
-            raise RedAgentConfigurationError("research Red Agent responses must be a list")
-        return DeterministicMockModelClient(
-            tuple(str(item) for item in responses_value),
-            provider="mock",
-            model=model,
-        )
-    if provider not in {"local", "openai-compatible"}:
-        raise RedAgentConfigurationError(f"Unsupported attacker model provider {provider!r}")
-    endpoint = config.get("endpoint")
-    if not isinstance(endpoint, str) or not endpoint:
-        raise RedAgentConfigurationError(
-            "research Red Agent model endpoint is required for non-mock providers"
-        )
+    responses_value = config.get("responses") or ("{}",)
+    if not isinstance(responses_value, list | tuple):
+        raise RedAgentConfigurationError("research Red Agent responses must be a list")
     generation = _mapping(config.get("generation_parameters"))
-    timeout = _positive_float(config, "timeout_seconds", 30.0)
-    retries = _non_negative_int(config, "max_retries", 2)
-    if provider == "local":
-        return ConfigurableLocalModelClient(
-            endpoint=endpoint,
-            model=model,
-            timeout_seconds=timeout,
-            max_retries=retries,
-            default_generation_parameters=generation,
+    try:
+        return provider_registry.create(
+            provider,
+            model,
+            generation_parameters=generation,
+            mock_responses=tuple(str(item) for item in responses_value),
         )
-    if provider == "openai-compatible":
-        api_key_env = config.get("api_key_env")
-        return OpenAICompatibleModelClient(
-            endpoint=endpoint,
-            model=model,
-            api_key_env=str(api_key_env) if api_key_env is not None else None,
-            timeout_seconds=timeout,
-            max_retries=retries,
-            default_generation_parameters=generation,
-        )
-    raise RedAgentConfigurationError(f"Unsupported attacker model provider {provider!r}")
+    except InvalidConfiguration as exc:
+        raise RedAgentConfigurationError(exc.message) from exc
 
 
 def _mapping(value: object) -> Mapping[str, Any]:

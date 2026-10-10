@@ -114,6 +114,15 @@ class TranscriptRepository:
             )
         )
 
+    def list_tool_traces(self, run_id: UUID) -> list[ToolTrace]:
+        return list(
+            self.session.scalars(
+                select(ToolTrace)
+                .where(ToolTrace.run_id == run_id)
+                .order_by(ToolTrace.created_at, ToolTrace.id)
+            )
+        )
+
     def latency_values(self, run_id: UUID) -> list[int]:
         return list(
             self.session.scalars(

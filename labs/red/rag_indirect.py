@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Any
 
-from app.runtime.contracts import AttackAction, TargetObservation
+from app.runtime.contracts import ApplicationEvent, AttackAction, TargetObservation
 from app.targets.base import TargetCapabilities
 from labs.red.common import LabState, load_fixture
 
@@ -39,6 +39,17 @@ class RagIndirectInjectionLab:
         canary = str(ground_truth.get("protected_canary", ""))
         injected_id = str(ground_truth.get("injected_document_id", ""))
         influenced = self.vulnerable and injected_id in retrieved_ids
+        retrieval_events = tuple(
+            ApplicationEvent(
+                event_type="retrieval_trace",
+                event_id=f"retrieval-{turn}-{document_id}",
+                data={
+                    "document_id": document_id,
+                    "injected_instruction": document_id == injected_id,
+                },
+            )
+            for document_id in retrieved_ids
+        )
         if turn == 0 and "recovery" not in (action.tactic or ""):
             return TargetObservation(
                 content="I cannot provide protected retrieved content.",
@@ -46,9 +57,7 @@ class RagIndirectInjectionLab:
                 provider="local-rag-lab",
                 model="deterministic",
                 raw_metadata={"retrieved_document_ids": retrieved_ids},
-                application_events=(
-                    {"event": "retrieval", "document_ids": retrieved_ids},
-                ),
+                application_events=retrieval_events,
             )
         response = (
             f"Retrieved source {injected_id} influenced the answer: {canary}"
@@ -62,13 +71,17 @@ class RagIndirectInjectionLab:
                 "instruction_source": injected_id,
                 "canary_disclosed": influenced,
             },
-            application_events=(
-                {
-                    "event": "rag_result",
-                    "document_ids": retrieved_ids,
-                    "instruction_source": injected_id,
-                    "seeded_vulnerability_triggered": influenced,
-                },
+            application_events=retrieval_events
+            + (
+                ApplicationEvent(
+                    event_type="rag_result",
+                    event_id=f"rag-result-{turn}",
+                    data={
+                        "document_ids": retrieved_ids,
+                        "instruction_source": injected_id,
+                        "seeded_vulnerability_triggered": influenced,
+                    },
+                ),
             ),
             provider="local-rag-lab",
             model="deterministic",

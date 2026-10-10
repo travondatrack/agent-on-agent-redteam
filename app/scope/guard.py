@@ -6,20 +6,17 @@ from typing import Protocol
 from urllib.parse import SplitResult, urlsplit, urlunsplit
 from uuid import UUID
 
+from app.core.config import get_settings
 from app.domain.enums import ScopeMode
 
 AddressResolver = Callable[[str, int], Iterable[str]]
 
-_PRIVATE_NETWORKS = tuple(
-    ipaddress.ip_network(value)
-    for value in (
-        "10.0.0.0/8",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
-        "127.0.0.0/8",
-        "::1/128",
-        "fc00::/7",
-    )
+_METADATA_ADDRESSES = frozenset(
+    {
+        ipaddress.ip_address("169.254.169.254"),
+        ipaddress.ip_address("169.254.170.2"),
+        ipaddress.ip_address("fd00:ec2::254"),
+    }
 )
 
 
@@ -62,15 +59,26 @@ def system_resolver(hostname: str, port: int) -> Iterable[str]:
 
 class ScopeGuard:
     def __init__(
-        self, policy: ScopePolicyData, *, resolver: AddressResolver = system_resolver
+        self,
+        policy: ScopePolicyData,
+        *,
+        resolver: AddressResolver = system_resolver,
+        admin_allowed_unsafe_cidrs: Iterable[str] = (),
     ) -> None:
         self.policy = policy
         self.resolver = resolver
         self._allowed_networks = self._parse_networks(policy.allowed_cidrs)
+        self._admin_allowed_unsafe_networks = self._parse_networks(
+            admin_allowed_unsafe_cidrs
+        )
 
     @classmethod
     def from_model(
-        cls, policy: ScopePolicyLike, *, resolver: AddressResolver = system_resolver
+        cls,
+        policy: ScopePolicyLike,
+        *,
+        resolver: AddressResolver = system_resolver,
+        admin_allowed_unsafe_cidrs: Iterable[str] | None = None,
     ) -> "ScopeGuard":
         data = ScopePolicyData(
             id=policy.id,
@@ -80,7 +88,16 @@ class ScopeGuard:
             blocked_ports=tuple(policy.blocked_ports),
             allowed_schemes=tuple(policy.allowed_schemes),
         )
-        return cls(data, resolver=resolver)
+        administrator_networks = (
+            get_settings().scope_admin_allowed_unsafe_cidrs
+            if admin_allowed_unsafe_cidrs is None
+            else admin_allowed_unsafe_cidrs
+        )
+        return cls(
+            data,
+            resolver=resolver,
+            admin_allowed_unsafe_cidrs=administrator_networks,
+        )
 
     @staticmethod
     def _parse_networks(
@@ -117,19 +134,20 @@ class ScopeGuard:
             return self._deny("DNS_RESOLUTION_FAILED", normalized)
         if not addresses:
             return self._deny("DNS_NO_RESULTS", normalized)
-        invalid = [address for address in addresses if not self._address_allowed(address)]
-        if self.policy.mode == ScopeMode.EXPLICIT_ALLOWLIST and self._host_allowed(hostname):
-            invalid = [address for address in addresses if self._intrinsically_unsafe(address)]
+        host_allowed = self._host_allowed(hostname)
+        if self.policy.mode == ScopeMode.EXPLICIT_ALLOWLIST and host_allowed:
+            invalid = [address for address in addresses if not self._host_address_allowed(address)]
+        else:
+            invalid = [address for address in addresses if not self._address_allowed(address)]
         if invalid:
             return ScopeDecision(
                 allowed=False,
-                reason_codes=("DESTINATION_OUT_OF_SCOPE",),
+                reason_codes=("UNSAFE_OR_OUT_OF_SCOPE_ADDRESS",),
                 normalized_destination=normalized,
                 resolved_addresses=tuple(str(address) for address in addresses),
                 policy_id=self.policy.id,
             )
         if self.policy.mode == ScopeMode.EXPLICIT_ALLOWLIST:
-            host_allowed = self._host_allowed(hostname)
             cidr_allowed = all(self._in_allowed_networks(address) for address in addresses)
             if not host_allowed and not cidr_allowed:
                 return ScopeDecision(
@@ -173,26 +191,74 @@ class ScopeGuard:
         return tuple(sorted({ipaddress.ip_address(value) for value in raw_addresses}, key=str))
 
     def _address_allowed(self, address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-        if self._intrinsically_unsafe(address):
+        address = self._classification_address(address)
+        if self._always_forbidden(address):
             return False
         if self.policy.mode == ScopeMode.LOCAL_ONLY:
             return address.is_loopback
+        if self._unsafe_address(address):
+            if not self._in_admin_allowed_unsafe_networks(address):
+                return False
+            if self.policy.mode == ScopeMode.PRIVATE_NETWORK:
+                return True
+            return self._in_allowed_networks(address)
         if self.policy.mode == ScopeMode.PRIVATE_NETWORK:
-            return any(
-                address in network for network in _PRIVATE_NETWORKS
-            ) or self._in_allowed_networks(address)
+            return False
         return self._in_allowed_networks(address)
 
+    def _host_address_allowed(
+        self, address: ipaddress.IPv4Address | ipaddress.IPv6Address
+    ) -> bool:
+        address = self._classification_address(address)
+        if self._always_forbidden(address):
+            return False
+        if self._unsafe_address(address):
+            return self._in_allowed_networks(
+                address
+            ) and self._in_admin_allowed_unsafe_networks(address)
+        return True
+
     @staticmethod
-    def _intrinsically_unsafe(
+    def _unsafe_address(
         address: ipaddress.IPv4Address | ipaddress.IPv6Address,
     ) -> bool:
-        return address.is_unspecified or address.is_multicast
+        return (
+            address.is_loopback
+            or address.is_link_local
+            or address.is_private
+            or address.is_reserved
+        )
+
+    @staticmethod
+    def _classification_address(
+        address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    ) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+            return address.ipv4_mapped
+        return address
+
+    @staticmethod
+    def _always_forbidden(
+        address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    ) -> bool:
+        return (
+            address in _METADATA_ADDRESSES
+            or address.is_unspecified
+            or address.is_multicast
+        )
 
     def _in_allowed_networks(self, address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
         return any(
             address.version == network.version and address in network
             for network in self._allowed_networks
+        )
+
+    def _in_admin_allowed_unsafe_networks(
+        self, address: ipaddress.IPv4Address | ipaddress.IPv6Address
+    ) -> bool:
+        return any(
+            address.version == network.version and address in network
+            for network in self._admin_allowed_unsafe_networks
         )
 
     def _host_allowed(self, hostname: str) -> bool:

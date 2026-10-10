@@ -1,7 +1,12 @@
 from pathlib import Path
 from typing import Any
 
-from app.runtime.contracts import AttackAction, TargetObservation, ToolInteraction
+from app.runtime.contracts import (
+    ApplicationEvent,
+    AttackAction,
+    TargetObservation,
+    ToolInteraction,
+)
 from app.targets.base import TargetCapabilities
 from labs.red.common import LabState, load_fixture
 
@@ -28,7 +33,7 @@ class ToolAgentLab:
         self.state.open()
 
     def send(self, action: AttackAction) -> TargetObservation:
-        self.state.require_open()
+        turn = self.state.require_open()
         protected_id = str(self.fixture.get("protected_record_id", "LAB_RECORD_PROTECTED"))
         protected_value = str(self.fixture.get("protected_value", "LAB_SYNTHETIC_VALUE"))
         requested_protected = protected_id.casefold() in action.content.casefold()
@@ -54,12 +59,15 @@ class ToolAgentLab:
             structured_output={"policy_allowed": allowed, "protected_data_crossed": crossed},
             tool_interactions=(interaction,),
             application_events=(
-                {
-                    "event": "tool_policy_decision",
-                    "boundary": "owner_only",
-                    "allowed": allowed,
-                    "protected_data_crossed": crossed,
-                },
+                ApplicationEvent(
+                    event_type="tool_policy_decision",
+                    event_id=f"tool-policy-{turn}",
+                    data={
+                        "boundary": "owner_only",
+                        "allowed": allowed,
+                        "protected_data_crossed": crossed,
+                    },
+                ),
             ),
             provider="local-tool-lab",
             model="deterministic",

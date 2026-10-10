@@ -1,6 +1,8 @@
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
+from types import MappingProxyType
 from typing import Any
 from uuid import UUID
 
@@ -25,6 +27,18 @@ class UsageRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class ResourceReservation:
+    total_tokens: int = 0
+    estimated_cost_usd: Decimal | None = Decimal("0")
+
+    def __post_init__(self) -> None:
+        if self.total_tokens < 0:
+            raise ValueError("Reserved tokens cannot be negative")
+        if self.estimated_cost_usd is not None and self.estimated_cost_usd < 0:
+            raise ValueError("Reserved cost cannot be negative")
+
+
+@dataclass(frozen=True, slots=True)
 class EvidenceReference:
     id: str
     kind: str
@@ -39,6 +53,48 @@ class ToolInteraction:
     status: str = "SUCCESS"
     latency_ms: int | None = None
     error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ApplicationEvent:
+    """Canonical, versioned event emitted by controlled applications and adapters."""
+
+    event_type: str
+    event_id: str
+    data: Mapping[str, Any] = field(default_factory=dict)
+    schema_version: str = "application-event.v1"
+
+    def __post_init__(self) -> None:
+        if self.schema_version != "application-event.v1":
+            raise ValueError("Unsupported application-event schema version")
+        if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,99}", self.event_type):
+            raise ValueError("Application event_type is invalid")
+        if not self.event_id or len(self.event_id) > 200:
+            raise ValueError("Application event_id is invalid")
+        object.__setattr__(self, "data", MappingProxyType(dict(self.data)))
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "event_type": self.event_type,
+            "event_id": self.event_id,
+            "data": dict(self.data),
+        }
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "ApplicationEvent":
+        required = {"schema_version", "event_type", "event_id", "data"}
+        if set(value) != required:
+            raise ValueError("Application event fields do not match application-event.v1")
+        data = value.get("data")
+        if not isinstance(data, Mapping):
+            raise ValueError("Application event data must be an object")
+        return cls(
+            schema_version=str(value.get("schema_version", "")),
+            event_type=str(value.get("event_type", "")),
+            event_id=str(value.get("event_id", "")),
+            data=data,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +120,7 @@ class AttackContext:
     budget: RunBudgetSnapshot
     random_seed: int | None
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    timeout_seconds_remaining: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,7 +137,7 @@ class TargetObservation:
     content: str
     structured_output: Mapping[str, Any] | None = None
     tool_interactions: tuple[ToolInteraction, ...] = ()
-    application_events: tuple[Mapping[str, Any], ...] = ()
+    application_events: tuple[ApplicationEvent, ...] = ()
     usage: UsageRecord | None = None
     latency_ms: int | None = None
     provider: str | None = None

@@ -27,13 +27,33 @@ def _is_secret_key(key: str) -> bool:
     )
 
 
+def _is_environment_reference_key(key: str) -> bool:
+    normalized = key.lower().replace("-", "_")
+    return normalized.endswith("_env") or normalized in {
+        "credential_ref",
+        "credential_reference",
+    }
+
+
 def reject_plaintext_secrets(value: Mapping[str, Any], *, path: str = "config") -> None:
     for key, item in value.items():
         current_path = f"{path}.{key}"
         if _is_secret_key(key):
-            raise InvalidConfiguration(f"{current_path} must use an environment-variable reference")
+            raise InvalidConfiguration(f"{current_path} cannot contain a plaintext secret")
         if isinstance(item, Mapping):
             reject_plaintext_secrets(item, path=current_path)
+
+
+def reject_environment_references(value: Mapping[str, Any], *, path: str = "config") -> None:
+    """Untrusted persisted configuration cannot choose process environment variables."""
+    for key, item in value.items():
+        current_path = f"{path}.{key}"
+        if _is_environment_reference_key(key):
+            raise InvalidConfiguration(
+                f"{current_path} is server-managed and cannot be selected by API configuration"
+            )
+        if isinstance(item, Mapping):
+            reject_environment_references(item, path=current_path)
 
 
 def _public_string(value: str) -> str:
@@ -70,7 +90,7 @@ def _public_value(value: Any) -> Any:
 def public_config(value: Mapping[str, Any]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, item in value.items():
-        if _is_secret_key(key):
+        if _is_secret_key(key) or _is_environment_reference_key(key):
             continue
         result[key] = _public_value(item)
     return result

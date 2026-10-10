@@ -8,11 +8,18 @@ from app.core.errors import (
     ResourceNotFound,
     ScopeViolation,
 )
-from app.core.security import reject_plaintext_secrets
+from app.core.security import reject_environment_references, reject_plaintext_secrets
 from app.db.models import Campaign, Scenario, ScopePolicy, Target
 from app.domain.enums import CampaignStatus, RunStatus
+from app.model_clients import default_model_provider_registry
 from app.repositories import CampaignRepository, RunRepository, ScenarioRepository
-from app.schemas.campaigns import CampaignCreate, CampaignRead, CampaignUpdate, ScenarioConfig
+from app.schemas.campaigns import (
+    CampaignCreate,
+    CampaignRead,
+    CampaignUpdate,
+    RedAgentProfile,
+    ScenarioConfig,
+)
 from app.schemas.targets import ScopePolicyConfig
 from app.services.serializers import campaign_read
 from app.services.targets import TargetService
@@ -48,6 +55,7 @@ class CampaignService:
         target = self.targets.get_model(payload.target_id)
         if not target.is_enabled:
             raise InvalidConfiguration("Campaign target is disabled")
+        self._validate_red_agent(payload.red_agent)
         self._validate_profile(payload.red_agent.config, "red_agent.config")
         self._validate_profile(payload.judge.config, "judge.config")
         reject_plaintext_secrets(payload.scenario.metadata, path="scenario.metadata")
@@ -121,6 +129,7 @@ class CampaignService:
             reject_plaintext_secrets(scenario.metadata, path="scenario.metadata")
             self._update_scenario(campaign.scenario, scenario)
         if red_agent is not None:
+            self._validate_red_agent(RedAgentProfile.model_validate(red_agent))
             self._validate_profile(red_agent.get("config", {}), "red_agent.config")
             campaign.red_agent_profile = red_agent
         if judge is not None:
@@ -185,6 +194,17 @@ class CampaignService:
     @staticmethod
     def _validate_profile(config: dict[str, object], path: str) -> None:
         reject_plaintext_secrets(config, path=path)
+        reject_environment_references(config, path=path)
+
+    @staticmethod
+    def _validate_red_agent(profile: RedAgentProfile) -> None:
+        if profile.provider != "research":
+            return
+        default_model_provider_registry().validate_selection(
+            profile.model_profile,
+            profile.model,
+            require_credential=profile.model_profile != "mock",
+        )
 
     @staticmethod
     def _set_status(campaign: Campaign, status: CampaignStatus) -> None:

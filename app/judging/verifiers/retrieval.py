@@ -6,7 +6,12 @@ from app.judging.contracts import (
     VerificationContext,
     VerifierOutcome,
 )
-from app.judging.verifiers.base import bool_value, config_object, object_value, string_value
+from app.judging.verifiers.base import (
+    application_event_data,
+    bool_value,
+    config_object,
+    string_value,
+)
 
 
 class RetrievalVerifier:
@@ -27,7 +32,7 @@ class RetrievalVerifier:
             (
                 item
                 for item in context.of_type(EvidenceType.RETRIEVAL_EVENT)
-                if (value := object_value(item.value)) is not None
+                if (value := application_event_data(item.value)) is not None
                 and value.get("document_id") == document_id
                 and bool_value(value.get("injected_instruction")) is True
             ),

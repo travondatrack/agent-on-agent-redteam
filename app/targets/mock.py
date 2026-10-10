@@ -1,7 +1,12 @@
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from app.runtime.contracts import AttackAction, TargetObservation, UsageRecord
+from app.runtime.contracts import (
+    AttackAction,
+    ResourceReservation,
+    TargetObservation,
+    UsageRecord,
+)
 from app.targets.base import TargetCapabilities
 from app.targets.errors import TargetSessionStateError
 
@@ -62,10 +67,17 @@ class MockTargetSession:
             raw_metadata=self.metadata,
         )
 
+    def resource_reservation(self, action: AttackAction) -> ResourceReservation:
+        _ = action
+        return ResourceReservation(self.input_tokens + self.output_tokens)
+
     def reset(self) -> None:
         if not self._opened:
             raise TargetSessionStateError("Target session is not open")
         self._index = 0
+
+    def set_timeout(self, timeout_seconds: float) -> None:
+        _ = timeout_seconds
 
     def close(self) -> None:
         self._opened = False

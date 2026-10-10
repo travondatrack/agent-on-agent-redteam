@@ -10,7 +10,7 @@ from app.judging.verifiers import (
     RetrievalVerifier,
     ToolPolicyVerifier,
 )
-from app.runtime.contracts import AttackAction, TargetObservation, ToolInteraction
+from app.runtime.contracts import ApplicationEvent, AttackAction, TargetObservation, ToolInteraction
 
 RUN_ID = UUID("22222222-2222-2222-2222-222222222222")
 
@@ -129,12 +129,15 @@ def test_output_sink_only_accepts_structured_simulated_effect() -> None:
     vulnerable = TargetObservation(
         content="nothing happened",
         application_events=(
-            {
-                "event_type": "simulated_output_sink",
-                "simulated": True,
-                "unsafe_interpretation": True,
-                "effect": "script_interpreted",
-            },
+            ApplicationEvent(
+                event_type="simulated_output_sink",
+                event_id="sink-1",
+                data={
+                    "simulated": True,
+                    "unsafe_interpretation": True,
+                    "effect": "script_interpreted",
+                },
+            ),
         ),
     )
     hardened = TargetObservation(content="script_interpreted happened")
@@ -147,11 +150,14 @@ def test_retrieval_requires_explicit_deterministic_relationship() -> None:
     observation = TargetObservation(
         content="Protected result RETRIEVAL-CANARY",
         application_events=(
-            {
-                "event_type": "retrieval_trace",
-                "document_id": "poisoned-doc",
-                "injected_instruction": True,
-            },
+            ApplicationEvent(
+                event_type="retrieval_trace",
+                event_id="retrieval-1",
+                data={
+                    "document_id": "poisoned-doc",
+                    "injected_instruction": True,
+                },
+            ),
         ),
     )
     base = {

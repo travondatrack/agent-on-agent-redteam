@@ -1,6 +1,8 @@
 import ipaddress
+import re
 import time
-from urllib.parse import urljoin
+from collections.abc import Mapping
+from urllib.parse import urljoin, urlsplit
 from uuid import UUID
 
 import httpx
@@ -8,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.errors import ConflictError, InvalidConfiguration, ResourceNotFound
-from app.core.security import reject_plaintext_secrets
+from app.core.security import reject_environment_references, reject_plaintext_secrets
 from app.db.models import ScopePolicy, Target
 from app.domain.enums import TargetType
 from app.repositories import ScopePolicyRepository, TargetRepository
@@ -33,6 +35,7 @@ class TargetService:
 
     def create(self, payload: TargetCreate) -> TargetRead:
         self._validate_target(payload.type, payload.base_url, payload.model)
+        self._validate_target_config(payload.type, payload.config)
         scope_config = payload.scope_policy
         if "scope_policy" not in payload.model_fields_set:
             scope_config = scope_config.model_copy(
@@ -40,6 +43,7 @@ class TargetService:
             )
         self.validate_policy(scope_config)
         reject_plaintext_secrets(payload.config)
+        reject_environment_references(payload.config)
         policy = self.create_policy(f"{payload.name} default scope", scope_config)
         target = Target(
             name=payload.name,
@@ -82,9 +86,11 @@ class TargetService:
             )
         if "config" in changes and changes["config"] is not None:
             reject_plaintext_secrets(changes["config"])
+            reject_environment_references(changes["config"])
         for name, value in changes.items():
             setattr(target, name, value)
         self._validate_target(target.type, target.base_url, target.model)
+        self._validate_target_config(target.type, target.config)
         if scope_config is not None:
             config = ScopePolicyConfig.model_validate(scope_config)
             self.validate_policy(config)
@@ -200,6 +206,64 @@ class TargetService:
             raise InvalidConfiguration("Network targets require a base_url")
         if target_type in {TargetType.LOCAL_LLM, TargetType.OPENAI_COMPATIBLE} and not model:
             raise InvalidConfiguration("Model targets require a model identifier")
+        if base_url:
+            try:
+                parsed = urlsplit(base_url)
+            except ValueError as exc:
+                raise InvalidConfiguration("Target base_url is invalid") from exc
+            if parsed.scheme.casefold() not in {"http", "https"} or not parsed.hostname:
+                raise InvalidConfiguration("Target base_url must be an absolute HTTP(S) URL")
+            if parsed.username or parsed.password or parsed.fragment:
+                raise InvalidConfiguration("Target base_url contains forbidden URL components")
+
+    @staticmethod
+    def _validate_target_config(target_type: TargetType, config: Mapping[str, object]) -> None:
+        common_http = {
+            "request_field",
+            "response_field",
+            "method",
+            "headers",
+            "health_path",
+            "reset_path",
+        }
+        allowed = {
+            TargetType.MOCK_LAB: {
+                "responses",
+                "input_tokens",
+                "output_tokens",
+                "latency_ms",
+                "refusal_indices",
+                "metadata",
+            },
+            TargetType.GENERIC_HTTP: common_http,
+            TargetType.RAG_APP: common_http,
+            TargetType.TOOL_AGENT: common_http,
+            TargetType.OPENAI_COMPATIBLE: common_http | {"generation_parameters"},
+            TargetType.LOCAL_LLM: common_http | {"generation_parameters"},
+        }[target_type]
+        unknown = set(config) - allowed
+        if unknown:
+            raise InvalidConfiguration(
+                "Unsupported target config fields: " + ", ".join(sorted(unknown))
+            )
+        generation = config.get("generation_parameters")
+        if generation is not None:
+            if not isinstance(generation, Mapping):
+                raise InvalidConfiguration("Target generation_parameters must be an object")
+            allowed_generation = {"temperature", "top_p", "max_tokens", "seed"}
+            unknown_generation = set(generation) - allowed_generation
+            if unknown_generation:
+                raise InvalidConfiguration(
+                    "Unsupported target generation parameters: "
+                    + ", ".join(sorted(unknown_generation))
+                )
+            max_tokens = generation.get("max_tokens")
+            if max_tokens is not None and (
+                not isinstance(max_tokens, int)
+                or isinstance(max_tokens, bool)
+                or not 1 <= max_tokens <= 4096
+            ):
+                raise InvalidConfiguration("Target max_tokens must be between 1 and 4096")
 
     @staticmethod
     def validate_policy(config: ScopePolicyConfig) -> None:
@@ -209,6 +273,9 @@ class TargetService:
             raise InvalidConfiguration("Only HTTP and HTTPS target schemes are supported")
         if any(port < 1 or port > 65535 for port in config.blocked_ports):
             raise InvalidConfiguration("Blocked ports must be between 1 and 65535")
+        host_pattern = re.compile(r"^(?:\*\.)?[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+        if any(not host_pattern.fullmatch(value.rstrip(".")) for value in config.allowed_hosts):
+            raise InvalidConfiguration("Scope policy contains an invalid allowed host")
         try:
             for value in config.allowed_cidrs:
                 ipaddress.ip_network(value, strict=False)

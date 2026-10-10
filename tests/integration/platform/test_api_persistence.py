@@ -1,8 +1,10 @@
 from uuid import UUID, uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.db.models import ToolTrace
 from app.runtime.orchestrator import RunOrchestrator
 
 
@@ -96,6 +98,35 @@ def test_run_outputs_are_retrieved_from_persisted_execution(
     assert metrics.json()["final"] is True
 
 
+def test_tool_traces_are_retrieved_from_persisted_execution(
+    client: TestClient, session_factory: sessionmaker[Session]
+) -> None:
+    target = client.post("/targets", json=target_payload()).json()
+    campaign = client.post("/campaigns", json=campaign_payload(target["id"])).json()
+    run = client.post(f"/campaigns/{campaign['id']}/runs", json={}).json()
+    with session_factory() as session:
+        session.add(
+            ToolTrace(
+                run_id=UUID(run["id"]),
+                tool_name="lookup",
+                input={"query": "controlled"},
+                output={"matches": 1},
+                status="SUCCESS",
+                latency_ms=4,
+            )
+        )
+        session.commit()
+
+    response = client.get(f"/runs/{run['id']}/tool-traces")
+    assert response.status_code == 200
+    trace = response.json()["traces"][0]
+    assert trace["tool_name"] == "lookup"
+    assert trace["input"] == {"query": "controlled"}
+    assert trace["output"] == {"matches": 1}
+    assert trace["status"] == "SUCCESS"
+    assert trace["latency_ms"] == 4
+
+
 def test_invalid_config_and_idempotency_conflict(client: TestClient) -> None:
     assert client.post("/targets", json={"name": "bad", "type": "GENERIC_HTTP"}).status_code == 422
     target = client.post("/targets", json=target_payload()).json()
@@ -115,6 +146,30 @@ def test_invalid_config_and_idempotency_conflict(client: TestClient) -> None:
     )
     assert client.patch(f"/campaigns/{campaign['id']}", json={"max_turns": 20}).status_code == 409
     assert client.delete(f"/campaigns/{campaign['id']}").status_code == 409
+
+
+@pytest.mark.parametrize(
+    "malicious_config",
+    [
+        {"api_key_env": "SYNTHETIC_UNTRUSTED_ENV", "responses": ["{}"]},
+        {"endpoint": "https://attacker.invalid/chat", "responses": ["{}"]},
+        {"credential_env": "DATABASE_URL", "responses": ["{}"]},
+    ],
+)
+def test_campaign_rejects_provider_endpoint_and_environment_selection(
+    client: TestClient,
+    malicious_config: dict[str, object],
+) -> None:
+    target = client.post("/targets", json=target_payload()).json()
+    payload = campaign_payload(target["id"])
+    payload["red_agent"] = {
+        "provider": "research",
+        "model_profile": "mock",
+        "model": "deterministic-red-agent",
+        "config": malicious_config,
+    }
+    response = client.post("/campaigns", json=payload)
+    assert response.status_code == 422
 
 
 def test_api_rejects_plaintext_target_credentials(client: TestClient) -> None:

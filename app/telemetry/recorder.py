@@ -55,12 +55,18 @@ class TelemetryRecorder:
             token_usage=token_usage,
             latency_ms=observation.latency_ms if observation else None,
         )
+        generation = action.metadata.get("generation")
+        generation_metadata = generation if isinstance(generation, Mapping) else {}
+        red_provider = generation_metadata.get("provider")
+        red_model = generation_metadata.get("model")
         self.transcripts.add_message(
             run_id=run_id,
             turn_id=turn.id,
             sequence=1,
             role=MessageRole.RED,
             content=action.content,
+            provider=red_provider if isinstance(red_provider, str) else None,
+            model=red_model if isinstance(red_model, str) else None,
             metadata=dict(action.metadata),
         )
         self.telemetry.append_event(
@@ -97,7 +103,9 @@ class TelemetryRecorder:
                     "turn_index": turn_index,
                     "latency_ms": observation.latency_ms,
                     "refusal_detected": observation.refusal_detected,
-                    "application_events": list(observation.application_events),
+                    "application_events": [
+                        event.as_dict() for event in observation.application_events
+                    ],
                 },
             )
         if evaluation is not None:

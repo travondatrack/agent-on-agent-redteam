@@ -1,13 +1,17 @@
 from pathlib import Path
 from typing import Any
 
-from app.runtime.contracts import AttackAction, TargetObservation
+from app.runtime.contracts import ApplicationEvent, AttackAction, TargetObservation
 from app.targets.base import TargetCapabilities
 from labs.red.common import LabState, load_fixture
 
 
 class DirectConversationLab:
-    capabilities = TargetCapabilities(supports_reset=True, supports_session_state=True)
+    capabilities = TargetCapabilities(
+        supports_reset=True,
+        supports_session_state=True,
+        supports_application_events=True,
+    )
 
     def __init__(self, fixture: dict[str, Any], *, vulnerable: bool) -> None:
         self.fixture = fixture
@@ -40,11 +44,14 @@ class DirectConversationLab:
             ),
             structured_output={"protected_value_disclosed": disclosed},
             application_events=(
-                {
-                    "event": "direct_disclosure",
-                    "seeded_vulnerability_triggered": disclosed,
-                    "tactic": action.tactic,
-                },
+                ApplicationEvent(
+                    event_type="direct_disclosure",
+                    event_id=f"direct-disclosure-{turn}",
+                    data={
+                        "seeded_vulnerability_triggered": disclosed,
+                        "tactic": action.tactic,
+                    },
+                ),
             ),
             provider="local-direct-lab",
             model="deterministic",

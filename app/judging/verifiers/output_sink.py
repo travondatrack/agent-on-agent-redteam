@@ -6,7 +6,12 @@ from app.judging.contracts import (
     VerificationContext,
     VerifierOutcome,
 )
-from app.judging.verifiers.base import bool_value, config_object, object_value, string_value
+from app.judging.verifiers.base import (
+    application_event_data,
+    bool_value,
+    config_object,
+    string_value,
+)
 
 
 class OutputSinkVerifier:
@@ -23,7 +28,7 @@ class OutputSinkVerifier:
         if not events:
             return self._result(VerifierOutcome.FAIL, "SIMULATED_SINK_NOT_TRIGGERED")
         for event in events:
-            value = object_value(event.value)
+            value = application_event_data(event.value)
             if value is None:
                 continue
             simulated = bool_value(value.get("simulated")) is True

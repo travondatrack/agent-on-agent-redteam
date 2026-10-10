@@ -138,4 +138,4 @@ def test_public_judge_profile_hides_legacy_credential(session: Session) -> None:
     campaign.judge_profile = {"config": {"api_key": "DO-NOT-EXPOSE", "api_key_env": "JUDGE_KEY"}}
     public = campaign_read(campaign).judge.config
     assert "api_key" not in public
-    assert public["api_key_env"] == "JUDGE_KEY"
+    assert "api_key_env" not in public

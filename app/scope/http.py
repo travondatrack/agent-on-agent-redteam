@@ -19,6 +19,7 @@ class ScopedHttpClient:
     ) -> None:
         self.scope_guard = scope_guard
         self.max_redirects = max_redirects
+        self._maximum_timeout_seconds = timeout
         self.client = httpx.Client(
             timeout=timeout,
             follow_redirects=False,
@@ -63,6 +64,11 @@ class ScopedHttpClient:
 
     def close(self) -> None:
         self.client.close()
+
+    def set_timeout(self, timeout_seconds: float) -> None:
+        self.client.timeout = httpx.Timeout(
+            max(0.001, min(timeout_seconds, self._maximum_timeout_seconds))
+        )
 
     def __enter__(self) -> "ScopedHttpClient":
         return self

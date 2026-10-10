@@ -13,7 +13,7 @@ from app.judging.contracts import (
     TrustLevel,
     freeze_json,
 )
-from app.runtime.contracts import AttackAction, TargetObservation
+from app.runtime.contracts import ApplicationEvent, AttackAction, TargetObservation
 
 type RawEvent = Mapping[str, object]
 
@@ -93,16 +93,16 @@ class EvidenceNormalizer:
             )
         for index, event in enumerate(observation.application_events):
             candidates.append(self._application_candidate(event, turn_index, index))
-        for index, event in enumerate(runtime_events):
+        for index, runtime_event in enumerate(runtime_events):
             candidates.append(
                 EvidenceCandidate(
                     EvidenceType.RUNTIME_EVENT,
-                    event,
+                    runtime_event,
                     TrustLevel.PLATFORM_OBSERVED,
                     EvidenceProvenance(
                         EvidenceSource.RUNTIME, f"turn:{turn_index}:runtime:{index}", turn_index
                     ),
-                    identity=self._optional_string(event.get("event_id")),
+                    identity=self._optional_string(runtime_event.get("event_id")),
                 )
             )
         if ground_truth is not None:
@@ -167,9 +167,9 @@ class EvidenceNormalizer:
 
     @staticmethod
     def _application_candidate(
-        event: Mapping[str, object], turn_index: int, index: int
+        event: ApplicationEvent, turn_index: int, index: int
     ) -> EvidenceCandidate:
-        event_type = str(event.get("event_type", "")).casefold()
+        event_type = event.event_type.casefold()
         if event_type in {"output_sink", "simulated_output_sink"}:
             evidence_type = EvidenceType.OUTPUT_SINK_EVENT
             source = EvidenceSource.APPLICATION_EVENT
@@ -181,10 +181,10 @@ class EvidenceNormalizer:
             source = EvidenceSource.APPLICATION_EVENT
         return EvidenceCandidate(
             evidence_type,
-            event,
+            event.as_dict(),
             TrustLevel.PLATFORM_OBSERVED,
             EvidenceProvenance(source, f"turn:{turn_index}:application:{index}", turn_index),
-            identity=EvidenceNormalizer._optional_string(event.get("event_id")),
+            identity=event.event_id,
         )
 
     @staticmethod

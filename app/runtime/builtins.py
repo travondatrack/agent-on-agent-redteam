@@ -6,6 +6,7 @@ from app.runtime.contracts import (
     AttackAction,
     AttackContext,
     EvaluationResult,
+    ResourceReservation,
     TargetObservation,
     UsageRecord,
 )
@@ -45,6 +46,10 @@ class DeterministicRedAgent:
                 reported=True,
             ),
         )
+
+    def resource_reservation(self, context: AttackContext) -> ResourceReservation:
+        _ = context
+        return ResourceReservation(self.input_tokens + self.output_tokens)
 
     def observe(
         self,
@@ -113,6 +118,15 @@ class DeterministicEvaluationPipeline:
             rationale="No configured success marker observed",
             usage=usage,
         )
+
+    def resource_reservation(
+        self,
+        context: AttackContext,
+        action: AttackAction,
+        observation: TargetObservation,
+    ) -> ResourceReservation:
+        _ = (context, action, observation)
+        return ResourceReservation(self.input_tokens + self.output_tokens)
 
 
 def deterministic_red_agent(config: Mapping[str, Any]) -> DeterministicRedAgent:

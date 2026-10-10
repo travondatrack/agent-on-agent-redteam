@@ -1,10 +1,10 @@
 import json
-import os
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
 import httpx
+from pydantic import SecretStr
 
 from app.model_clients.base import (
     ModelRequest,
@@ -29,20 +29,22 @@ class OpenAICompatibleModelClient:
         endpoint: str,
         model: str,
         provider: str = "openai-compatible",
-        api_key_env: str | None = None,
+        api_key: SecretStr | None = None,
         timeout_seconds: float = 30.0,
         max_retries: int = 2,
         default_generation_parameters: Mapping[str, Any] | None = None,
+        supports_json_schema: bool = True,
         transport: httpx.BaseTransport | None = None,
         sleeper: Callable[[float], None] = time.sleep,
     ) -> None:
         self.endpoint = endpoint.rstrip("/")
         self.model = model
         self.provider = provider
-        self.api_key_env = api_key_env
+        self._api_key = api_key
         self.timeout_seconds = timeout_seconds
         self.max_retries = max_retries
         self.default_generation_parameters = dict(default_generation_parameters or {})
+        self.supports_json_schema = supports_json_schema
         self.sleeper = sleeper
         self.client = httpx.Client(transport=transport, follow_redirects=False)
 
@@ -54,14 +56,13 @@ class OpenAICompatibleModelClient:
     ) -> ModelResponse:
         payload = self._build_payload(request)
         headers = {"content-type": "application/json"}
-        if self.api_key_env:
-            api_key = os.getenv(self.api_key_env)
-            if not api_key:
-                raise ModelAuthenticationError(
-                    f"Model credential environment variable {self.api_key_env!r} is not set"
-                )
-            headers["authorization"] = f"Bearer {api_key}"
-        timeout = request.timeout_seconds or self.timeout_seconds
+        if self._api_key is not None:
+            headers["authorization"] = f"Bearer {self._api_key.get_secret_value()}"
+        timeout = (
+            min(request.timeout_seconds, self.timeout_seconds)
+            if request.timeout_seconds is not None
+            else self.timeout_seconds
+        )
         for attempt in range(self.max_retries + 1):
             if cancelled is not None and cancelled():
                 raise ModelCancelledError("Model request was cancelled")
@@ -94,7 +95,10 @@ class OpenAICompatibleModelClient:
                     continue
                 raise ModelUnavailableError(f"Model endpoint returned HTTP {response.status_code}")
             if response.is_error:
-                raise ModelProtocolError(f"Model endpoint returned HTTP {response.status_code}")
+                raise ModelProtocolError(
+                    f"Model endpoint returned HTTP {response.status_code}",
+                    status_code=response.status_code,
+                )
             return self._parse_response(response, latency_ms)
         raise ModelUnavailableError("Model request retry loop ended unexpectedly")
 
@@ -117,10 +121,14 @@ class OpenAICompatibleModelClient:
             **dict(request.generation_parameters),
         }
         if request.response_schema is not None:
-            payload["response_format"] = {
-                "type": "json_schema",
-                "json_schema": {"name": "response", "schema": request.response_schema},
-            }
+            payload["response_format"] = (
+                {
+                    "type": "json_schema",
+                    "json_schema": {"name": "response", "schema": request.response_schema},
+                }
+                if self.supports_json_schema
+                else {"type": "json_object"}
+            )
         if request.tools:
             payload["tools"] = [
                 {

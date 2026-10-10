@@ -10,12 +10,9 @@ def test_plaintext_credentials_are_rejected(key: str) -> None:
         reject_plaintext_secrets({"headers": {key: "sensitive"}})
 
 
-def test_environment_references_remain_public_but_secret_values_do_not() -> None:
+def test_environment_references_and_secret_values_are_not_public() -> None:
     config = {"credential_env": "TARGET_TOKEN", "api_key": "sensitive", "model": "local"}
-    assert public_config(config) == {
-        "credential_env": "TARGET_TOKEN",
-        "model": "local",
-    }
+    assert public_config(config) == {"model": "local"}
 
 
 def test_public_config_redacts_nested_connection_credentials_and_keeps_safe_urls() -> None:

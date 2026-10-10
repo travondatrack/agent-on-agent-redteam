@@ -4,20 +4,21 @@ from fastapi import FastAPI
 
 from app.api.errors import install_error_handlers
 from app.api.routes import campaigns, health, runs, targets
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 
 
-def create_app() -> FastAPI:
-    settings = get_settings()
+def create_app(settings: Settings | None = None) -> FastAPI:
+    configured = settings or get_settings()
     logging.basicConfig(
-        level=settings.log_level.upper(),
+        level=configured.log_level.upper(),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
     application = FastAPI(
         title="Agent-on-Agent Red Teaming Platform API",
-        version=settings.app_version,
+        version=configured.app_version,
         summary="Execution API for authorized local and lab red-team campaigns.",
     )
+    application.dependency_overrides[get_settings] = lambda: configured
     install_error_handlers(application)
     application.include_router(health.router)
     application.include_router(campaigns.router)

@@ -24,8 +24,9 @@ RunOrchestrator
 
 HTTP routes contain serialization and dependency wiring only. Services validate references,
 configuration immutability, idempotency, cancellation, and retry semantics. Repositories own
-SQLAlchemy queries. PostgreSQL is the durable source of truth; Redis carries Celery messages and
-results but does not hold the only copy of experiment data.
+SQLAlchemy queries. PostgreSQL is the durable source of truth; Redis carries Celery messages only
+and does not hold the only copy of experiment data. Celery's result backend is disabled because
+run state and evidence are read from PostgreSQL.
 
 ## Database and migrations
 
@@ -85,8 +86,24 @@ connection and changing results are rejected. This reduces, but cannot eliminate
 validation-to-connect race in a generic HTTP stack. Deployments that need a stronger boundary
 should also enforce egress policy at the container or network layer.
 
-Local-only is the default. Remote targets require an explicit persisted scope policy. Credentials
-are referenced by environment-variable name; normal API reads remove credential-shaped fields.
+Local-only is the default. Remote targets require an explicit persisted scope policy. Model
+credentials are resolved only by the server-owned provider registry. Campaign payloads can select
+an approved provider alias and model, but cannot submit an endpoint or environment-variable name.
+Target configuration submitted through the API likewise cannot select process environment
+variables. A separately enabled trusted-local model route is available only in local mode.
+
+Campaign-owned host/CIDR lists do not independently authorize private, loopback, link-local, or
+reserved destinations. Except for loopback under `LOCAL_ONLY`, those classes must also be inside
+the server-owned `SCOPE_ADMIN_ALLOWED_UNSAFE_CIDRS` boundary. Metadata addresses, unspecified
+addresses, and multicast destinations remain forbidden even if both lists contain them.
+
+## Deployment authentication
+
+Local/test mode is intentionally unauthenticated for single-user development. Any other
+`APP_ENV` requires `API_AUTH_TOKEN` at startup and enforces backend Bearer authentication on every
+endpoint except `/health`. This is a server boundary, not a frontend-only login. The staging
+Compose file keeps PostgreSQL and Redis unpublished on an internal network and has no default
+database or API credential.
 
 ## Extensions
 

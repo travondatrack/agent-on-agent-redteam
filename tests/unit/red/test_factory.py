@@ -20,5 +20,5 @@ def test_factory_accepts_injected_provider_neutral_model_client() -> None:
 
 
 def test_factory_normalizes_invalid_configuration() -> None:
-    with pytest.raises(InvalidConfiguration, match="Unsupported attacker model provider"):
-        create_red_agent({"model_provider": "unknown"})
+    with pytest.raises(InvalidConfiguration, match="Unknown model provider profile"):
+        create_red_agent({"model_profile": "unknown"})

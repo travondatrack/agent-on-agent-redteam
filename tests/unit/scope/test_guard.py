@@ -43,14 +43,18 @@ def test_local_only_rejects_public_and_mixed_dns_answers() -> None:
 
 
 def test_private_network_and_explicit_allowlist() -> None:
-    private = ScopeGuard(policy(ScopeMode.PRIVATE_NETWORK), resolver=lambda *_: ["10.2.3.4"])
+    private = ScopeGuard(
+        policy(ScopeMode.PRIVATE_NETWORK),
+        resolver=lambda *_: ["10.2.3.4"],
+        admin_allowed_unsafe_cidrs=("10.0.0.0/8",),
+    )
     explicit_host = ScopeGuard(
         policy(ScopeMode.EXPLICIT_ALLOWLIST, hosts=("target.test",)),
         resolver=lambda *_: ["93.184.216.34"],
     )
     explicit_cidr = ScopeGuard(
-        policy(ScopeMode.EXPLICIT_ALLOWLIST, cidrs=("192.0.2.0/24",)),
-        resolver=lambda *_: ["192.0.2.9"],
+        policy(ScopeMode.EXPLICIT_ALLOWLIST, cidrs=("93.184.216.0/24",)),
+        resolver=lambda *_: ["93.184.216.9"],
     )
     assert private.evaluate("http://private.test").allowed
     assert explicit_host.evaluate("https://target.test").allowed
@@ -87,3 +91,69 @@ def test_dns_change_before_connection_is_rejected() -> None:
     second = guard.revalidate("http://changing.test", first)
     assert not second.allowed
     assert second.reason_codes == ("DNS_RESULTS_CHANGED",)
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "169.254.169.254",
+        "169.254.170.2",
+        "fe80::1",
+        "::",
+        "224.0.0.1",
+        "ff02::1",
+        "127.0.0.1",
+        "10.0.0.7",
+    ],
+)
+def test_hostname_allowlist_does_not_override_unsafe_address_classes(address: str) -> None:
+    guard = ScopeGuard(
+        policy(ScopeMode.EXPLICIT_ALLOWLIST, hosts=("approved.test",)),
+        resolver=lambda *_: [address],
+    )
+    decision = guard.evaluate("https://approved.test")
+    assert not decision.allowed
+    assert decision.reason_codes == ("UNSAFE_OR_OUT_OF_SCOPE_ADDRESS",)
+
+
+def test_admin_cidr_can_authorize_private_lab_but_not_metadata() -> None:
+    private = ScopeGuard(
+        policy(
+            ScopeMode.EXPLICIT_ALLOWLIST,
+            hosts=("lab.test",),
+            cidrs=("10.23.0.0/16",),
+        ),
+        resolver=lambda *_: ["10.23.4.5"],
+        admin_allowed_unsafe_cidrs=("10.23.0.0/16",),
+    )
+    metadata = ScopeGuard(
+        policy(
+            ScopeMode.EXPLICIT_ALLOWLIST,
+            hosts=("metadata.test",),
+            cidrs=("169.254.0.0/16",),
+        ),
+        resolver=lambda *_: ["169.254.169.254"],
+        admin_allowed_unsafe_cidrs=("169.254.0.0/16",),
+    )
+    assert private.evaluate("https://lab.test").allowed
+    assert not metadata.evaluate("http://metadata.test").allowed
+
+
+def test_campaign_cidr_cannot_self_authorize_unsafe_network() -> None:
+    guard = ScopeGuard(
+        policy(
+            ScopeMode.EXPLICIT_ALLOWLIST,
+            hosts=("campaign-controlled.test",),
+            cidrs=("169.254.0.0/16",),
+        ),
+        resolver=lambda *_: ["169.254.44.8"],
+    )
+    assert not guard.evaluate("http://campaign-controlled.test").allowed
+
+
+def test_ipv4_mapped_loopback_cannot_bypass_explicit_host_policy() -> None:
+    guard = ScopeGuard(
+        policy(ScopeMode.EXPLICIT_ALLOWLIST, hosts=("mapped.test",)),
+        resolver=lambda *_: ["::ffff:127.0.0.1"],
+    )
+    assert not guard.evaluate("https://mapped.test").allowed

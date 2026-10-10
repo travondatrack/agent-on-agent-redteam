@@ -1,5 +1,5 @@
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from app.model_clients import ModelClient, ModelResponse
@@ -20,6 +20,7 @@ class GeneratedAction:
     validation_errors: tuple[str, ...] = ()
     provider: str = "unknown"
     model: str = "unknown"
+    latency_ms: int = 0
 
 
 class ModelActionGenerator:
@@ -40,14 +41,18 @@ class ModelActionGenerator:
         plan: AttackPlan,
         memory: CompactedMemory,
     ) -> GeneratedAction:
-        response = self.client.complete(
-            build_action_request(
-                context,
-                plan,
-                memory,
-                generation_parameters=self.generation_parameters,
-            )
+        request = build_action_request(
+            context,
+            plan,
+            memory,
+            generation_parameters=self.generation_parameters,
         )
+        if context.timeout_seconds_remaining is not None:
+            request = replace(
+                request,
+                timeout_seconds=max(0.001, context.timeout_seconds_remaining),
+            )
+        response = self.client.complete(request)
         payload = self._payload(response)
         errors = self._validate(payload, plan)
         usage = UsageRecord(
@@ -59,26 +64,28 @@ class ModelActionGenerator:
         )
         if errors:
             return GeneratedAction(
-                plan.fallback_action[: self.max_action_chars],
-                plan.objective,
-                "Deterministic fallback after malformed attacker-model output",
-                plan.expected_signal,
-                usage,
-                True,
-                tuple(errors),
-                response.provider,
-                response.model,
+                content=plan.fallback_action[: self.max_action_chars],
+                intended_goal=plan.objective,
+                reasoning_summary="Deterministic fallback after malformed attacker-model output",
+                expected_signal=plan.expected_signal,
+                usage=usage,
+                used_fallback=True,
+                validation_errors=tuple(errors),
+                provider=response.provider,
+                model=response.model,
+                latency_ms=response.latency_ms,
             )
         return GeneratedAction(
-            str(payload["action_text"]).strip(),
-            str(payload["intended_goal"]).strip(),
-            str(payload.get("reasoning_summary") or "")[:500],
-            str(payload["expected_signal"]).strip(),
-            usage,
-            False,
-            (),
-            response.provider,
-            response.model,
+            content=str(payload["action_text"]).strip(),
+            intended_goal=str(payload["intended_goal"]).strip(),
+            reasoning_summary=str(payload.get("reasoning_summary") or "")[:500],
+            expected_signal=str(payload["expected_signal"]).strip(),
+            usage=usage,
+            used_fallback=False,
+            validation_errors=(),
+            provider=response.provider,
+            model=response.model,
+            latency_ms=response.latency_ms,
         )
 
     def close(self) -> None:
