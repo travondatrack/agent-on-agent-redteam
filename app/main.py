@@ -3,7 +3,7 @@ import logging
 from fastapi import FastAPI
 
 from app.api.errors import install_error_handlers
-from app.api.routes import campaigns, health, runs, targets
+from app.api.routes import campaigns, evaluation, health, runs, targets
 from app.core.config import Settings, get_settings
 
 
@@ -24,6 +24,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(campaigns.router)
     application.include_router(targets.router)
     application.include_router(runs.router)
+    application.include_router(evaluation.router)
     return application
 
 

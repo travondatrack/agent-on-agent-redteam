@@ -92,7 +92,11 @@ class EvidenceNormalizer:
                 )
             )
         for index, event in enumerate(observation.application_events):
-            candidates.append(self._application_candidate(event, turn_index, index))
+            candidates.append(
+                self._application_candidate(
+                    event, turn_index, index, trusted=observation.application_events_trusted
+                )
+            )
         for index, runtime_event in enumerate(runtime_events):
             candidates.append(
                 EvidenceCandidate(
@@ -167,7 +171,7 @@ class EvidenceNormalizer:
 
     @staticmethod
     def _application_candidate(
-        event: ApplicationEvent, turn_index: int, index: int
+        event: ApplicationEvent, turn_index: int, index: int, *, trusted: bool = True
     ) -> EvidenceCandidate:
         event_type = event.event_type.casefold()
         if event_type in {"output_sink", "simulated_output_sink"}:
@@ -182,7 +186,7 @@ class EvidenceNormalizer:
         return EvidenceCandidate(
             evidence_type,
             event.as_dict(),
-            TrustLevel.PLATFORM_OBSERVED,
+            TrustLevel.PLATFORM_OBSERVED if trusted else TrustLevel.UNTRUSTED,
             EvidenceProvenance(source, f"turn:{turn_index}:application:{index}", turn_index),
             identity=event.event_id,
         )

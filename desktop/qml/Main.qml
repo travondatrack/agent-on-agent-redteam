@@ -118,6 +118,14 @@ ApplicationWindow {
                     onClicked: viewModel.navigate("campaigns")
                 }
                 NavButton {
+                    objectName: "evaluationNavigation"
+                    Layout.fillWidth: true
+                    text: "Judge & Evaluation"
+                    selected: viewModel.currentPage === "evaluation"
+                    accentColor: theme.accent
+                    onClicked: viewModel.navigate("evaluation")
+                }
+                NavButton {
                     Layout.fillWidth: true
                     text: "Runs"
                     selected: viewModel.currentPage === "runs" || viewModel.currentPage === "run_detail"
@@ -141,12 +149,14 @@ ApplicationWindow {
             currentIndex: viewModel.currentPage === "dashboard" ? 0
                           : viewModel.currentPage === "targets" ? 1
                           : viewModel.currentPage === "campaigns" ? 2
-                          : viewModel.currentPage === "runs" ? 3 : 4
+                          : viewModel.currentPage === "runs" ? 3
+                          : viewModel.currentPage === "evaluation" ? 5 : 4
             DashboardPage { theme: theme }
             TargetsPage { theme: theme }
             CampaignsPage { theme: theme }
             RunsPage { theme: theme }
             RunDetailPage { theme: theme }
+            EvaluationPage { theme: theme }
         }
     }
 

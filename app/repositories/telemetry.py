@@ -222,3 +222,15 @@ class TelemetryRepository:
                 .order_by(VerifierResult.created_at, VerifierResult.id)
             )
         )
+
+    def list_target_events(self, run_id: UUID) -> list[TelemetryEvent]:
+        return list(
+            self.session.scalars(
+                select(TelemetryEvent)
+                .where(
+                    TelemetryEvent.run_id == run_id,
+                    TelemetryEvent.event_type == "TARGET_RESPONSE_RECEIVED",
+                )
+                .order_by(TelemetryEvent.sequence)
+            )
+        )

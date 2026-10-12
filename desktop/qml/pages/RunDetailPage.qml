@@ -109,16 +109,16 @@ Item {
                                 StatusPill { status: modelData.judge_verdict }
                             }
                             Label { text: "RED"; color: root.theme.accent; font.pixelSize: 10; font.weight: Font.DemiBold }
-                            Label { text: modelData.red_action || "—"; color: root.theme.text; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                            AuditText { text: modelData.red_action || "—"; color: root.theme.text }
                             Label { text: "TARGET"; color: "#9f8fe8"; font.pixelSize: 10; font.weight: Font.DemiBold; Layout.topMargin: 3 }
-                            Label { text: modelData.target_response || "—"; color: root.theme.text; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                            AuditText { objectName: "runTargetResponse"; text: modelData.target_response || "—"; color: root.theme.text }
                             RowLayout {
                                 Label { text: modelData.refusal_detected ? "Refusal detected" : "No refusal"; color: modelData.refusal_detected ? root.theme.danger : root.theme.muted; font.pixelSize: 10 }
                                 Label { text: "Progress: " + modelData.progress; color: root.theme.muted; font.pixelSize: 10 }
                                 Label { text: modelData.latency_ms === null || modelData.latency_ms === undefined ? "" : modelData.latency_ms + " ms"; color: root.theme.muted; font.pixelSize: 10 }
                             }
                             Label { text: "JUDGE"; color: "#d0a45c"; font.pixelSize: 10; font.weight: Font.DemiBold; Layout.topMargin: 3 }
-                            Label { text: modelData.judge_reason || "Pending"; color: root.theme.text; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                            AuditText { text: modelData.judge_reason || "Pending"; color: root.theme.text }
                             Label { text: modelData.verified_success ? "Verified success" : "Not verified"; color: modelData.verified_success ? "#8ad5ad" : root.theme.muted; font.pixelSize: 10 }
                         }
                     }
@@ -210,9 +210,9 @@ Item {
                                 StatusPill { status: modelData.status }
                                 Label { text: modelData.latency_ms === null ? "" : modelData.latency_ms + " ms"; color: root.theme.muted; font.pixelSize: 10 }
                             }
-                            Label { text: "Input  " + JSON.stringify(modelData.input); color: root.theme.muted; font.family: "Cascadia Mono"; font.pixelSize: 10; wrapMode: Text.Wrap; Layout.fillWidth: true }
-                            Label { text: "Output " + JSON.stringify(modelData.output); color: root.theme.muted; font.family: "Cascadia Mono"; font.pixelSize: 10; wrapMode: Text.Wrap; Layout.fillWidth: true }
-                            Label { text: modelData.error || ""; visible: text.length > 0; color: root.theme.danger; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                            AuditText { text: "Input  " + JSON.stringify(modelData.input); color: root.theme.muted; font.family: "Cascadia Mono"; font.pixelSize: 10 }
+                            AuditText { text: "Output " + JSON.stringify(modelData.output); color: root.theme.muted; font.family: "Cascadia Mono"; font.pixelSize: 10 }
+                            AuditText { text: modelData.error || ""; visible: text.length > 0; color: root.theme.danger }
                         }
                     }
                     Label { anchors.centerIn: parent; visible: parent.count === 0; text: "No tool traces"; color: root.theme.muted }

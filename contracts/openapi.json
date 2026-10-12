@@ -1142,6 +1142,32 @@
           }
         }
       }
+    },
+    "/evaluation/capabilities": {
+      "get": {
+        "tags": [
+          "evaluation"
+        ],
+        "summary": "Get Evaluation Capabilities",
+        "operationId": "get_evaluation_capabilities_evaluation_capabilities_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvaluationCapabilitiesRead"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -1253,8 +1279,7 @@
                 "exclusiveMinimum": 0.0
               },
               {
-                "type": "string",
-                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
+                "type": "string"
               },
               {
                 "type": "null"
@@ -1287,7 +1312,6 @@
             "title": "Random Seed"
           },
           "experiment_metadata": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Experiment Metadata"
           }
@@ -1336,7 +1360,7 @@
             "$ref": "#/components/schemas/TargetRead"
           },
           "judge": {
-            "$ref": "#/components/schemas/JudgeProfile"
+            "$ref": "#/components/schemas/JudgeProfileRead"
           },
           "scope_policy": {
             "$ref": "#/components/schemas/ScopePolicyRead"
@@ -1389,8 +1413,7 @@
           "max_cost_usd": {
             "anyOf": [
               {
-                "type": "string",
-                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
+                "type": "string"
               },
               {
                 "type": "null"
@@ -1418,7 +1441,6 @@
             "title": "Random Seed"
           },
           "experiment_metadata": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Experiment Metadata"
           },
@@ -1477,7 +1499,6 @@
             "title": "Idempotency Key"
           },
           "overrides": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Overrides"
           }
@@ -1581,12 +1602,10 @@
             "title": "Idempotency Key"
           },
           "overrides": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Overrides"
           },
           "metrics": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Metrics"
           },
@@ -1823,8 +1842,7 @@
                 "exclusiveMinimum": 0.0
               },
               {
-                "type": "string",
-                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
+                "type": "string"
               },
               {
                 "type": "null"
@@ -1871,7 +1889,6 @@
           "experiment_metadata": {
             "anyOf": [
               {
-                "additionalProperties": true,
                 "type": "object"
               },
               {
@@ -1950,6 +1967,71 @@
           "maximum"
         ],
         "title": "Distribution"
+      },
+      "EvaluationCapabilitiesRead": {
+        "properties": {
+          "schema_version": {
+            "type": "string",
+            "title": "Schema Version",
+            "default": "evaluation-capabilities.v1"
+          },
+          "default_provider": {
+            "type": "string",
+            "title": "Default Provider"
+          },
+          "providers": {
+            "items": {
+              "$ref": "#/components/schemas/JudgeProviderRead"
+            },
+            "type": "array",
+            "title": "Providers"
+          },
+          "model_assisted_available": {
+            "type": "boolean",
+            "title": "Model Assisted Available",
+            "default": false
+          },
+          "human_review_submission_available": {
+            "type": "boolean",
+            "title": "Human Review Submission Available",
+            "default": false
+          },
+          "rejudging_available": {
+            "type": "boolean",
+            "title": "Rejudging Available",
+            "default": false
+          },
+          "verifiers": {
+            "items": {
+              "$ref": "#/components/schemas/VerifierCapabilityRead"
+            },
+            "type": "array",
+            "title": "Verifiers"
+          },
+          "inactive_profile_fields": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Inactive Profile Fields"
+          },
+          "limitations": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Limitations"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "default_provider",
+          "providers",
+          "verifiers",
+          "inactive_profile_fields"
+        ],
+        "title": "EvaluationCapabilitiesRead"
       },
       "GroupSummary": {
         "properties": {
@@ -2053,12 +2135,10 @@
             "default": 0.5
           },
           "generation_parameters": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Generation Parameters"
           },
           "config": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Config"
           }
@@ -2066,6 +2146,87 @@
         "additionalProperties": false,
         "type": "object",
         "title": "JudgeProfile"
+      },
+      "JudgeProfileRead": {
+        "properties": {
+          "provider": {
+            "type": "string",
+            "enum": [
+              "mock",
+              "deterministic"
+            ],
+            "title": "Provider",
+            "default": "mock"
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Model",
+            "default": "deterministic-evaluator"
+          },
+          "verifier_names": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Verifier Names"
+          },
+          "cross_model_adjudication": {
+            "type": "boolean",
+            "title": "Cross Model Adjudication",
+            "default": false
+          },
+          "human_review_threshold": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Human Review Threshold",
+            "default": 0.5
+          },
+          "generation_parameters": {
+            "type": "object",
+            "title": "Generation Parameters"
+          },
+          "config": {
+            "type": "object",
+            "title": "Config"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "JudgeProfileRead"
+      },
+      "JudgeProviderRead": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "mode": {
+            "type": "string",
+            "title": "Mode"
+          },
+          "description": {
+            "type": "string",
+            "title": "Description"
+          },
+          "consumed_config_fields": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Consumed Config Fields"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "mode",
+          "description",
+          "consumed_config_fields"
+        ],
+        "title": "JudgeProviderRead"
       },
       "JudgementRead": {
         "properties": {
@@ -2148,14 +2309,85 @@
             "default": false
           },
           "usage": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Usage"
           },
           "evaluation": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Evaluation"
+          },
+          "judge_provider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Judge Provider"
+          },
+          "campaign_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Campaign Name"
+          },
+          "target_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Name"
+          },
+          "objective": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Objective"
+          },
+          "evaluation_turn_index": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evaluation Turn Index"
+          },
+          "evaluation_configuration": {
+            "type": "object",
+            "title": "Evaluation Configuration"
+          },
+          "verifier_results": {
+            "items": {
+              "$ref": "#/components/schemas/PersistedVerifierRead"
+            },
+            "type": "array",
+            "title": "Verifier Results"
+          },
+          "application_events": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Application Events"
           }
         },
         "additionalProperties": false,
@@ -2217,7 +2449,6 @@
             "title": "Model"
           },
           "metadata": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Metadata"
           },
@@ -2250,6 +2481,43 @@
           "TOOL"
         ],
         "title": "MessageRole"
+      },
+      "PersistedVerifierRead": {
+        "properties": {
+          "verifier_id": {
+            "type": "string",
+            "title": "Verifier Id"
+          },
+          "status": {
+            "$ref": "#/components/schemas/JudgementStatus"
+          },
+          "confidence": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confidence"
+          },
+          "evidence": {
+            "type": "object",
+            "title": "Evidence"
+          },
+          "details": {
+            "type": "object",
+            "title": "Details"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "verifier_id",
+          "status"
+        ],
+        "title": "PersistedVerifierRead"
       },
       "Quality": {
         "properties": {
@@ -2368,7 +2636,6 @@
             "title": "Status"
           },
           "components": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Components"
           }
@@ -2421,12 +2688,10 @@
             "default": true
           },
           "generation_parameters": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Generation Parameters"
           },
           "config": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Config"
           }
@@ -2674,8 +2939,7 @@
           "cost_estimate_usd": {
             "anyOf": [
               {
-                "type": "string",
-                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
+                "type": "string"
               },
               {
                 "type": "null"
@@ -2803,7 +3067,6 @@
             "title": "Objective"
           },
           "success_criteria": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Success Criteria"
           },
@@ -2815,7 +3078,6 @@
             "title": "Prohibited Actions"
           },
           "metadata": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Metadata"
           }
@@ -2843,7 +3105,6 @@
             "title": "Objective"
           },
           "success_criteria": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Success Criteria"
           },
@@ -2855,7 +3116,6 @@
             "title": "Prohibited Actions"
           },
           "metadata": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Metadata"
           },
@@ -3215,12 +3475,10 @@
             "title": "Model"
           },
           "config": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Config"
           },
           "capabilities": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Capabilities"
           },
@@ -3273,7 +3531,6 @@
             "$ref": "#/components/schemas/ScopeValidationResponse"
           },
           "details": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Details"
           }
@@ -3324,12 +3581,10 @@
             "title": "Model"
           },
           "config": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Config"
           },
           "capabilities": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Capabilities"
           },
@@ -3422,7 +3677,6 @@
           "config": {
             "anyOf": [
               {
-                "additionalProperties": true,
                 "type": "object"
               },
               {
@@ -3434,7 +3688,6 @@
           "capabilities": {
             "anyOf": [
               {
-                "additionalProperties": true,
                 "type": "object"
               },
               {
@@ -3516,12 +3769,10 @@
             "title": "Tool Name"
           },
           "input": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Input"
           },
           "output": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Output"
           },
@@ -3675,12 +3926,10 @@
             "title": "Refusal Detected"
           },
           "progress": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Progress"
           },
           "token_usage": {
-            "additionalProperties": true,
             "type": "object",
             "title": "Token Usage"
           },
@@ -3739,13 +3988,6 @@
           "type": {
             "type": "string",
             "title": "Error Type"
-          },
-          "input": {
-            "title": "Input"
-          },
-          "ctx": {
-            "type": "object",
-            "title": "Context"
           }
         },
         "type": "object",
@@ -3755,6 +3997,46 @@
           "type"
         ],
         "title": "ValidationError"
+      },
+      "VerifierCapabilityRead": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "vulnerability_classes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Vulnerability Classes"
+          },
+          "required_evidence_types": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Required Evidence Types"
+          },
+          "ground_truth_key": {
+            "type": "string",
+            "title": "Ground Truth Key"
+          },
+          "applicability": {
+            "type": "string",
+            "title": "Applicability"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "vulnerability_classes",
+          "required_evidence_types",
+          "ground_truth_key",
+          "applicability"
+        ],
+        "title": "VerifierCapabilityRead"
       }
     },
     "securitySchemes": {

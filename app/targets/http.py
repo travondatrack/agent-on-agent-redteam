@@ -105,6 +105,7 @@ class GenericHttpApplicationTargetSession:
             content=content,
             structured_output=body,
             application_events=application_events,
+            application_events_trusted=False,
             latency_ms=latency_ms,
             provider=str(body.get("provider")) if body.get("provider") else None,
             model=str(body.get("model")) if body.get("model") else None,

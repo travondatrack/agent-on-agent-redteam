@@ -39,6 +39,9 @@ class ApiClient(QObject):
     def readiness(self) -> int:
         return self._request("GET", "/readiness")
 
+    def evaluation_capabilities(self) -> int:
+        return self._request("GET", "/evaluation/capabilities")
+
     def list_targets(self, *, include_disabled: bool = True) -> int:
         return self._request(
             "GET", "/targets", query={"include_disabled": str(include_disabled).lower()}

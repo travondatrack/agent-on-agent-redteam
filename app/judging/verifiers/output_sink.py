@@ -3,6 +3,7 @@ from types import MappingProxyType
 from app.judging.contracts import (
     DeterministicVerifierResult,
     EvidenceType,
+    TrustLevel,
     VerificationContext,
     VerifierOutcome,
 )
@@ -28,6 +29,8 @@ class OutputSinkVerifier:
         if not events:
             return self._result(VerifierOutcome.FAIL, "SIMULATED_SINK_NOT_TRIGGERED")
         for event in events:
+            if event.trust != TrustLevel.PLATFORM_OBSERVED:
+                return self._result(VerifierOutcome.INCONCLUSIVE, "UNTRUSTED_APPLICATION_EVENT")
             value = application_event_data(event.value)
             if value is None:
                 continue

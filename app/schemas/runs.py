@@ -85,6 +85,14 @@ class ToolTraceListRead(ApiModel):
     traces: list[ToolTraceRead]
 
 
+class PersistedVerifierRead(ApiModel):
+    verifier_id: str
+    status: JudgementStatus
+    confidence: float | None = None
+    evidence: JsonObject = Field(default_factory=dict)
+    details: JsonObject = Field(default_factory=dict)
+
+
 class JudgementRead(ApiModel):
     run_id: UUID
     pending: bool
@@ -98,6 +106,14 @@ class JudgementRead(ApiModel):
     requires_human_review: bool = False
     usage: JsonObject = Field(default_factory=dict)
     evaluation: JsonObject = Field(default_factory=dict)
+    judge_provider: str | None = None
+    campaign_name: str | None = None
+    target_name: str | None = None
+    objective: str | None = None
+    evaluation_turn_index: int | None = None
+    evaluation_configuration: JsonObject = Field(default_factory=dict)
+    verifier_results: list[PersistedVerifierRead] = Field(default_factory=list)
+    application_events: list[JsonObject] = Field(default_factory=list)
 
 
 class RunMetricsRead(ApiModel):

@@ -144,6 +144,8 @@ class TargetObservation:
     model: str | None = None
     refusal_detected: bool = False
     raw_metadata: Mapping[str, Any] = field(default_factory=dict)
+    # Only trusted adapters may attest application effects. Network response data cannot.
+    application_events_trusted: bool = True
 
 
 @dataclass(frozen=True, slots=True)

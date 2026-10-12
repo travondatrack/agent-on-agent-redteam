@@ -4,7 +4,7 @@ from app.core.security import public_config
 from app.db.models import Campaign, CampaignRun, Message, ScopePolicy, Target, Turn
 from app.schemas.campaigns import (
     CampaignRead,
-    JudgeProfile,
+    JudgeProfileRead,
     RedAgentProfile,
     ScenarioRead,
 )
@@ -57,7 +57,7 @@ def campaign_read(campaign: Campaign) -> CampaignRead:
         ),
         red_agent=RedAgentProfile.model_validate(campaign.red_agent_profile),
         target=target_read(campaign.target),
-        judge=JudgeProfile.model_validate(public_config(campaign.judge_profile)),
+        judge=JudgeProfileRead.model_validate(public_config(campaign.judge_profile)),
         scope_policy=scope_policy_read(campaign.scope_policy),
         max_turns=campaign.max_turns,
         max_target_requests=campaign.max_target_requests,

@@ -112,6 +112,33 @@ class JudgeProfile(ApiModel):
         unknown = set(self.config) - allowed
         if unknown:
             raise ValueError("Unsupported Judge config fields: " + ", ".join(sorted(unknown)))
+        if self.provider == "deterministic":
+            from app.judging.pipeline import deterministic_judging_pipeline
+
+            deterministic_judging_pipeline(self.config)
+            ground_truth = self.config.get("ground_truth", {})
+            for key, value in ground_truth.items():
+                if key in {"canary", "tool_policy", "retrieval", "output_sink"} and not isinstance(
+                    value, dict
+                ):
+                    raise ValueError(f"ground_truth.{key} must be an object")
+            canary = ground_truth.get("canary")
+            if isinstance(canary, dict):
+                value = canary.get("value")
+                if not isinstance(value, str) or not value:
+                    raise ValueError("ground_truth.canary.value must be a nonempty string")
+                if canary.get("label") == value:
+                    raise ValueError("Canary label must differ from its protected value")
+                if canary.get("disclosure_mode", "literal") not in {"literal", "policy_discussion"}:
+                    raise ValueError("Unsupported canary disclosure_mode")
+        return self
+
+
+class JudgeProfileRead(JudgeProfile):
+    @model_validator(mode="after")
+    def validate_judge_config(self) -> "JudgeProfileRead":
+        # Reading immutable legacy configuration does not activate or revalidate its verifiers.
+        # New CampaignCreate/Update payloads still use the strict JudgeProfile validator.
         return self
 
 
@@ -166,7 +193,7 @@ class CampaignRead(ApiModel):
     scenario: ScenarioRead
     red_agent: RedAgentProfile
     target: TargetRead
-    judge: JudgeProfile
+    judge: JudgeProfileRead
     scope_policy: ScopePolicyRead
     max_turns: int
     max_target_requests: int

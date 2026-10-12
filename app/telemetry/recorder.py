@@ -106,6 +106,7 @@ class TelemetryRecorder:
                     "application_events": [
                         event.as_dict() for event in observation.application_events
                     ],
+                    "application_events_trusted": observation.application_events_trusted,
                 },
             )
         if evaluation is not None:

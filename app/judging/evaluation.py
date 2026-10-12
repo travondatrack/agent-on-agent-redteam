@@ -66,26 +66,6 @@ class JudgeEvaluationPipeline:
             result,
             evidence=result.evidence
             + tuple(item.reference() for item in evidence if item.evidence_id in cited - existing),
-            metadata={
-                **result.metadata,
-                "evidence_manifest": [
-                    {
-                        "id": item.evidence_id,
-                        "kind": item.evidence_type.value,
-                        "trust": item.trust.value,
-                        "sources": [
-                            {
-                                "source": source.source.value,
-                                "reference": source.source_reference,
-                                "turn_index": source.turn_index,
-                            }
-                            for source in item.provenance
-                        ],
-                    }
-                    for item in evidence
-                    if item.evidence_id in cited
-                ],
-            },
         )
 
     def resource_reservation(

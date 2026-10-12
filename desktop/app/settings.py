@@ -40,6 +40,14 @@ class DesktopSettings:
         height = int(str(self._settings.value("window/height", 820)))
         return max(width, 960), max(height, 640)
 
+    @property
+    def last_evaluation_run(self) -> str:
+        return str(self._settings.value("navigation/evaluationRun", ""))
+
+    @last_evaluation_run.setter
+    def last_evaluation_run(self, value: str) -> None:
+        self._settings.setValue("navigation/evaluationRun", value)
+
     def save_window_size(self, width: int, height: int) -> None:
         self._settings.setValue("window/width", max(width, 960))
         self._settings.setValue("window/height", max(height, 640))

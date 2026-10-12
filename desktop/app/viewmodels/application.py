@@ -19,6 +19,11 @@ from desktop.app.models.domain import (
     build_timeline,
     safe_structured_json,
 )
+from desktop.app.models.evaluation import (
+    evaluation_summary,
+    evidence_inspector,
+    verifier_availability,
+)
 from desktop.app.settings import DesktopSettings
 
 SuccessCallback = Callable[[Any, int], None]
@@ -43,6 +48,7 @@ class ApplicationViewModel(QObject):
         self._message = ""
         self._message_kind = "info"
         self._busy_count = 0
+        self._connection_generation = 0
         self._pending: dict[int, tuple[SuccessCallback, FailureCallback | None, str]] = {}
 
         self._api_status = "Checking"
@@ -69,8 +75,16 @@ class ApplicationViewModel(QObject):
         self._tool_trace_response: dict[str, Any] = {}
         self._timeline: list[dict[str, Any]] = []
         self._evidence: list[dict[str, Any]] = []
+        self._evaluation_evidence: list[dict[str, Any]] = []
         self._tool_traces: list[dict[str, Any]] = []
         self._raw_structured_data = "{}"
+        self._evaluation_capabilities: dict[str, Any] = {}
+        self._capabilities_error = ""
+        self._capabilities_generation = 0
+        self._run_generation = 0
+        self._run_requests: dict[str, int] = {}
+        self._run_pending: set[str] = set()
+        self._run_errors: dict[str, str] = {}
 
         self._poll_count = 0
         self._poll_inflight = False
@@ -204,16 +218,63 @@ class ApplicationViewModel(QObject):
     def rawStructuredData(self) -> str:
         return self._raw_structured_data
 
+    @Property(dict, notify=stateChanged)
+    def evaluationCapabilities(self) -> dict[str, Any]:
+        return self._evaluation_capabilities
+
+    @Property(str, notify=stateChanged)
+    def capabilitiesError(self) -> str:
+        return self._capabilities_error
+
+    @Property(dict, notify=stateChanged)
+    def evaluationSummary(self) -> dict[str, Any]:
+        summary = evaluation_summary(self._judgement)
+        if not self._judgement and self._current_run_id:
+            summary["verdict"] = "LOADING" if "judgement" in self._run_pending else "UNAVAILABLE"
+            summary["explanation"] = (
+                "Loading persisted evaluation."
+                if ("judgement" in self._run_pending)
+                else "Evaluation response unavailable; inspect errors and refresh."
+            )
+        return summary
+
+    @Property(list, notify=stateChanged)
+    def evaluationEvidence(self) -> list[dict[str, Any]]:
+        return self._evaluation_evidence
+
+    @Property(list, notify=stateChanged)
+    def evaluationVerifiers(self) -> list[dict[str, Any]]:
+        return self._judgement.get("verifier_results", [])  # type: ignore[no-any-return]
+
+    @Property(list, notify=stateChanged)
+    def evaluationVerifierAvailability(self) -> list[dict[str, Any]]:
+        return verifier_availability(self._evaluation_capabilities, self._judgement)
+
+    @Property(str, notify=stateChanged)
+    def selectedEvaluationRun(self) -> str:
+        return self._current_run_id
+
+    @Property(bool, notify=stateChanged)
+    def evaluationLoading(self) -> bool:
+        return bool(self._run_pending)
+
+    @Property(str, notify=stateChanged)
+    def evaluationError(self) -> str:
+        return "\n".join(f"{key}: {value}" for key, value in self._run_errors.items())
+
     @Slot()
     def initialize(self) -> None:
         self.refreshDashboard()
         self.refreshTargets()
         self.refreshCampaigns()
         self.refreshRuns()
+        self.refreshEvaluationCapabilities()
+        if self._current_page == "evaluation" and self.settings.last_evaluation_run:
+            self.selectEvaluationRun(self.settings.last_evaluation_run)
 
     @Slot(str)
     def navigate(self, page: str) -> None:
-        if page not in {"dashboard", "targets", "campaigns", "runs", "run_detail"}:
+        if page not in {"dashboard", "targets", "campaigns", "runs", "run_detail", "evaluation"}:
             return
         if page != "run_detail":
             self._poll_timer.stop()
@@ -228,6 +289,8 @@ class ApplicationViewModel(QObject):
             self.refreshCampaigns()
         elif page == "runs":
             self.refreshRuns()
+        elif page == "evaluation":
+            self.refreshEvaluation()
 
     @Slot(str)
     def setApiBaseUrl(self, value: str) -> None:
@@ -237,6 +300,11 @@ class ApplicationViewModel(QObject):
             self._show_message(str(exc), "error")
             return
         self.client.set_base_url(self.settings.api_base_url)
+        self._connection_generation += 1
+        self._current_run_id = ""
+        self._run_generation += 1
+        self._clear_run_artifacts()
+        self._evaluation_capabilities = {}
         self.apiBaseUrlChanged.emit()
         self._show_message("API URL saved", "success")
         self.initialize()
@@ -375,10 +443,69 @@ class ApplicationViewModel(QObject):
 
     @Slot(str)
     def openRun(self, run_id: str) -> None:
+        self._select_run(run_id, "run_detail")
+
+    @Slot(str)
+    def selectEvaluationRun(self, run_id: str) -> None:
+        self.settings.last_evaluation_run = run_id
+        self._select_run(run_id, "evaluation")
+
+    @Slot()
+    def openEvaluationCampaign(self) -> None:
+        campaign_id = str(self._current_run.get("campaign_id") or "")
+        if campaign_id:
+            self.selectCampaign(campaign_id)
+            self.navigate("campaigns")
+
+    @Slot()
+    def refreshEvaluationCapabilities(self) -> None:
+        self._capabilities_generation += 1
+        generation = self._capabilities_generation
+        self._capabilities_error = ""
+
+        def loaded(payload: Any, _: int) -> None:
+            if generation != self._capabilities_generation:
+                return
+            if not isinstance(payload, dict) or payload.get("schema_version") != (
+                "evaluation-capabilities.v1"
+            ):
+                failed("invalid_response", "Unsupported capabilities response", {})
+                return
+            self._evaluation_capabilities = payload
+            self.stateChanged.emit()
+
+        def failed(_: str, message: str, __: object) -> None:
+            if generation == self._capabilities_generation:
+                self._capabilities_error = message
+                self.stateChanged.emit()
+
+        self._track(
+            self.client.evaluation_capabilities(), loaded, "evaluation capabilities", failed
+        )
+        self.stateChanged.emit()
+
+    @Slot()
+    def refreshEvaluation(self) -> None:
+        self.refreshEvaluationCapabilities()
+        self.refreshRuns()
+        if self._current_run_id:
+            self.refreshRunDetail()
+        elif self.settings.last_evaluation_run:
+            self.selectEvaluationRun(self.settings.last_evaluation_run)
+
+    def _select_run(self, run_id: str, page: str) -> None:
         self._current_run_id = run_id
-        self._current_page = "run_detail"
-        self.settings.last_page = "run_detail"
+        self._current_page = page
+        self.settings.last_page = page
         self.currentPageChanged.emit()
+        self._clear_run_artifacts()
+        self._poll_count = 0
+        self._poll_inflight = False
+        self._poll_timer.stop()
+        self.stateChanged.emit()
+        self.refreshRunDetail()
+
+    def _clear_run_artifacts(self) -> None:
         self._current_run = {}
         self._current_run_response = {}
         self._transcript = {}
@@ -387,19 +514,58 @@ class ApplicationViewModel(QObject):
         self._tool_trace_response = {}
         self._timeline = []
         self._evidence = []
+        self._evaluation_evidence = []
         self._tool_traces = []
-        self._poll_count = 0
-        self._poll_timer.stop()
-        self.stateChanged.emit()
-        self.refreshRunDetail()
+        self._raw_structured_data = "{}"
+        self._run_pending.clear()
+        self._run_errors.clear()
 
     @Slot()
     def refreshRunDetail(self) -> None:
         if not self._current_run_id:
             return
+        self._run_generation += 1
+        self._clear_run_artifacts()
+        self._poll_inflight = False
         run_id = self._current_run_id
-        self._track(self.client.get_run(run_id), self._run_detail_loaded, "run detail")
+        self._track_run(self.client.get_run(run_id), self._run_detail_loaded, "run detail")
         self._load_run_artifacts(run_id)
+
+    def _track_run(self, request_id: int, callback: SuccessCallback, operation: str) -> None:
+        generation = self._run_generation
+        self._run_requests[operation] = request_id
+        self._run_pending.add(operation)
+
+        def current() -> bool:
+            return generation == self._run_generation and (
+                self._run_requests.get(operation) == request_id
+            )
+
+        def loaded(payload: Any, status: int) -> None:
+            if not current():
+                return
+            self._run_pending.discard(operation)
+            if not isinstance(payload, dict) or str(payload.get("run_id", payload.get("id"))) != (
+                self._current_run_id
+            ):
+                failed("invalid_response", "Response does not match selected Run", {})
+                return
+            self._run_errors.pop(operation, None)
+            callback(payload, status)
+            self.stateChanged.emit()
+
+        def failed(_: str, message: str, __: object) -> None:
+            if current():
+                self._run_pending.discard(operation)
+                self._run_errors[operation] = message
+                self._poll_inflight = False
+                self._poll_timer.stop()
+                self.stateChanged.emit()
+                if self._current_page != "evaluation":
+                    self._show_message(message, "error")
+
+        self._track(request_id, loaded, operation, failed)
+        self.stateChanged.emit()
 
     @Slot(str)
     def cancelRun(self, run_id: str) -> None:
@@ -453,7 +619,24 @@ class ApplicationViewModel(QObject):
         operation: str,
         failure: FailureCallback | None = None,
     ) -> None:
-        self._pending[request_id] = (success, failure, operation)
+        generation = self._connection_generation
+
+        def connected_success(payload: Any, status: int) -> None:
+            if generation == self._connection_generation:
+                success(payload, status)
+
+        def connected_failure(code: str, message: str, details: object) -> None:
+            if generation != self._connection_generation:
+                return
+            if failure is not None:
+                failure(code, message, details)
+            else:
+                operator_message = message
+                if code == "internal_error" and self._postgres_status == "Unavailable":
+                    operator_message = "PostgreSQL unavailable"
+                self._show_message(operator_message, "error")
+
+        self._pending[request_id] = (connected_success, connected_failure, operation)
         self._set_busy(1)
 
     def _set_busy(self, change: int) -> None:
@@ -552,7 +735,7 @@ class ApplicationViewModel(QObject):
         self.stateChanged.emit()
         if previous_updated_at and previous_updated_at != record.updated_at:
             self._load_run_artifacts(record.id)
-        if record.active:
+        if record.active and self._current_page in {"run_detail", "evaluation"}:
             if self._poll_count < 200 and not self._poll_timer.isActive():
                 self._poll_timer.start()
         else:
@@ -560,10 +743,10 @@ class ApplicationViewModel(QObject):
             self.refreshRuns()
 
     def _load_run_artifacts(self, run_id: str) -> None:
-        self._track(self.client.transcript(run_id), self._transcript_loaded, "transcript")
-        self._track(self.client.judgement(run_id), self._judgement_loaded, "judgement")
-        self._track(self.client.metrics(run_id), self._metrics_loaded, "metrics")
-        self._track(self.client.tool_traces(run_id), self._tool_traces_loaded, "tool traces")
+        self._track_run(self.client.transcript(run_id), self._transcript_loaded, "transcript")
+        self._track_run(self.client.judgement(run_id), self._judgement_loaded, "judgement")
+        self._track_run(self.client.metrics(run_id), self._metrics_loaded, "metrics")
+        self._track_run(self.client.tool_traces(run_id), self._tool_traces_loaded, "tool traces")
 
     def _transcript_loaded(self, payload: Any, _: int) -> None:
         self._transcript = payload if isinstance(payload, dict) else {}
@@ -592,6 +775,9 @@ class ApplicationViewModel(QObject):
         self.stateChanged.emit()
 
     def _update_raw(self) -> None:
+        self._evaluation_evidence = evidence_inspector(
+            self._transcript, self._judgement, self._tool_traces
+        )
         self._raw_structured_data = safe_structured_json(
             {
                 "run": self._current_run_response,
@@ -617,9 +803,4 @@ class ApplicationViewModel(QObject):
             self._poll_inflight = False
             self._run_detail_loaded(payload, status)
 
-        def failed(_: str, message: str, __: object) -> None:
-            self._poll_inflight = False
-            self._poll_timer.stop()
-            self._show_message(message, "error")
-
-        self._track(self.client.get_run(self._current_run_id), loaded, "run poll", failed)
+        self._track_run(self.client.get_run(self._current_run_id), loaded, "run poll")

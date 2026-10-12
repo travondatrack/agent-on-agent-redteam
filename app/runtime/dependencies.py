@@ -4,6 +4,7 @@ from typing import Any
 
 from app.core.errors import InvalidConfiguration
 from app.db.models import Campaign
+from app.judging.configuration import validate_fixture_evaluator_target
 from app.judging.pipeline import deterministic_judging_pipeline
 from app.red.factory import create_red_agent
 from app.runtime.builtins import deterministic_evaluator, deterministic_red_agent
@@ -56,6 +57,7 @@ class RuntimeDependencyFactory:
 
         red_profile = campaign.red_agent_profile
         judge_profile = campaign.judge_profile
+        validate_fixture_evaluator_target(judge_profile, campaign.target.type)
 
         red_provider = str(red_profile.get("provider", "mock"))
         judge_provider = str(judge_profile.get("provider", "mock"))

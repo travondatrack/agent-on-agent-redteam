@@ -190,6 +190,24 @@ class DeterministicJudgingPipeline:
             metadata={
                 "evidence_schema": self.normalizer.schema_version,
                 "verifier_results": tuple(self._result_summary(item) for item in results),
+                # Persist identities/provenance, never configured protected values.
+                "evidence_manifest": [
+                    {
+                        "id": item.evidence_id,
+                        "kind": item.evidence_type.value,
+                        "trust": item.trust.value,
+                        "derived_from": list(item.derived_from),
+                        "sources": [
+                            {
+                                "source": source.source.value,
+                                "reference": source.source_reference,
+                                "turn_index": source.turn_index,
+                            }
+                            for source in item.provenance
+                        ],
+                    }
+                    for item in evidence
+                ],
             },
         )
 
@@ -230,6 +248,14 @@ def deterministic_judging_pipeline(config: Mapping[str, object]) -> Deterministi
     verifier_ids = tuple(item for item in verifier_ids_value if isinstance(item, str))
     if len(verifier_ids) != len(verifier_ids_value):
         raise ValueError("Judge verifier_ids entries must be strings")
+    registry = default_verifier_registry()
+    if len(set(verifier_ids)) != len(verifier_ids):
+        raise ValueError("Judge verifier_ids must be unique")
+    for verifier_id in verifier_ids:
+        try:
+            registry.get(verifier_id)
+        except KeyError as exc:
+            raise ValueError("Unknown deterministic verifier ID") from exc
     vulnerability = config.get("vulnerability_class")
     if vulnerability is not None and not isinstance(vulnerability, str):
         raise ValueError("Judge vulnerability_class must be a string")

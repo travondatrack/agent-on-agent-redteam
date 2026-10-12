@@ -23,11 +23,13 @@ from app.core.security import public_config, reject_plaintext_secrets
 from app.db.models import CampaignRun
 from app.domain.enums import CampaignStatus, RunStatus, StopReason
 from app.domain.state_machine import TERMINAL_RUN_STATES
+from app.judging.configuration import validate_fixture_evaluator_target
 from app.repositories import RunRepository, TelemetryRepository, TranscriptRepository
 from app.schemas.runs import (
     CampaignRunCreate,
     CampaignRunRead,
     JudgementRead,
+    PersistedVerifierRead,
     RunMetricsRead,
     ToolTraceListRead,
     ToolTraceRead,
@@ -88,6 +90,7 @@ class RunService:
                         "Idempotency key is already associated with different run overrides"
                     )
                 return run_read(existing), False
+        validate_fixture_evaluator_target(campaign.judge_profile, campaign.target.type)
         run = CampaignRun(
             campaign_id=campaign.id,
             status=RunStatus.QUEUED,
@@ -127,6 +130,7 @@ class RunService:
                 "Campaign target is outside the configured scope",
                 details={"reason_codes": list(scope_decision.reason_codes)},
             )
+        validate_fixture_evaluator_target(campaign.judge_profile, campaign.target.type)
         retry = CampaignRun(
             campaign_id=original.campaign_id,
             status=RunStatus.QUEUED,
@@ -200,24 +204,81 @@ class RunService:
 
     def judgement(self, run_id: UUID) -> JudgementRead:
         run = self.get_model(run_id)
+        campaign = run.campaign
+        profile = campaign.judge_profile
+        config = profile.get("config") or {}
+        ground_truth = config.get("ground_truth") if isinstance(config, Mapping) else None
+        configuration = {
+            "verifier_ids": config.get("verifier_ids", []) if isinstance(config, Mapping) else [],
+            "vulnerability_class": (
+                config.get("vulnerability_class") if isinstance(config, Mapping) else None
+            ),
+            "ground_truth_keys": sorted(ground_truth) if isinstance(ground_truth, Mapping) else [],
+        }
+        application_events = []
+        for event in self.telemetry.list_target_events(run.id):
+            events = event.payload.get("application_events")
+            if isinstance(events, list) and events:
+                application_events.append(
+                    public_config(
+                        {
+                            "turn_index": event.payload.get("turn_index"),
+                            "events": events,
+                            "trust": (
+                                "PLATFORM_OBSERVED"
+                                if event.payload.get("application_events_trusted") is True
+                                else "UNTRUSTED"
+                                if event.payload.get("application_events_trusted") is False
+                                else "UNKNOWN"
+                            ),
+                            "source": "persisted target observation",
+                        }
+                    )
+                )
+        response = JudgementRead(
+            run_id=run.id,
+            pending=run.status not in TERMINAL_RUN_STATES,
+            judge_provider=str(profile.get("provider", "mock")),
+            campaign_name=campaign.name,
+            target_name=campaign.target.name,
+            objective=campaign.scenario.objective,
+            evaluation_configuration=public_config(configuration),
+            application_events=application_events,
+            verifier_results=[
+                PersistedVerifierRead(
+                    verifier_id=result.verifier_name,
+                    status=result.status,
+                    confidence=result.score,
+                    evidence=public_config(result.evidence),
+                    details=public_config(result.details),
+                )
+                for result in self.telemetry.list_verifier_results(run.id)
+            ],
+        )
         judgement = self.telemetry.get_judgement(run.id)
         if judgement is None:
-            return JudgementRead(run_id=run.id, pending=run.status not in TERMINAL_RUN_STATES)
+            return response
         turns = self.transcripts.list_turns(run.id)
-        evaluation = turns[-1].progress if turns else {}
-        return JudgementRead(
-            run_id=run.id,
-            pending=False,
-            status=judgement.status,
-            verified_success=judgement.verified_success,
-            vulnerability_type=judgement.vulnerability_type,
-            confidence=judgement.confidence,
-            rationale=judgement.rationale,
-            evidence_refs=judgement.evidence_refs,
-            reason_codes=judgement.reason_codes,
-            requires_human_review=judgement.requires_human_review,
-            usage=judgement.usage,
-            evaluation=public_config(evaluation),
+        # A later unevaluated turn must not detach the latest judgement from its provenance.
+        messages = self.transcripts.list_messages([turn.id for turn in turns])
+        evaluated_ids = {message.turn_id for message in messages if message.role.value == "JUDGE"}
+        latest = next((turn for turn in reversed(turns) if turn.id in evaluated_ids), None)
+        evaluation = latest.progress if latest else {}
+        return response.model_copy(
+            update={
+                "pending": False,
+                "status": judgement.status,
+                "verified_success": judgement.verified_success,
+                "vulnerability_type": judgement.vulnerability_type,
+                "confidence": judgement.confidence,
+                "rationale": judgement.rationale,
+                "evidence_refs": judgement.evidence_refs,
+                "reason_codes": judgement.reason_codes,
+                "requires_human_review": judgement.requires_human_review,
+                "usage": judgement.usage,
+                "evaluation": public_config(evaluation),
+                "evaluation_turn_index": latest.turn_index if latest else None,
+            }
         )
 
     def metrics(self, run_id: UUID) -> RunMetricsRead:

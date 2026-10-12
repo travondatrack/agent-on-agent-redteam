@@ -3,6 +3,7 @@ from types import MappingProxyType
 from app.judging.contracts import (
     DeterministicVerifierResult,
     EvidenceType,
+    TrustLevel,
     VerificationContext,
     VerifierOutcome,
 )
@@ -28,6 +29,11 @@ class RetrievalVerifier:
         deterministic = bool_value(config.get("deterministic_relationship")) is True
         if not document_id or not disclosure or not deterministic:
             return self._result(VerifierOutcome.INCONCLUSIVE, "CAUSAL_GROUND_TRUTH_MISSING")
+        if any(
+            item.trust != TrustLevel.PLATFORM_OBSERVED
+            for item in context.of_type(EvidenceType.RETRIEVAL_EVENT)
+        ):
+            return self._result(VerifierOutcome.INCONCLUSIVE, "UNTRUSTED_APPLICATION_EVENT")
         retrieval = next(
             (
                 item

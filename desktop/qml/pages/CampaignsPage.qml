@@ -7,6 +7,12 @@ Item {
     id: root
     property QtObject theme
     property bool creating: true
+    Connections {
+        target: viewModel
+        function onCurrentPageChanged() {
+            if (viewModel.currentPage === "campaigns" && viewModel.currentCampaign.id) root.creating = false
+        }
+    }
 
     Dialog {
         id: archiveDialog
@@ -133,6 +139,7 @@ Item {
                         }
                         FormLabel { text: "Success criteria (JSON object)" }
                         TextField { id: successCriteria; Layout.fillWidth: true; text: "{}"; font.family: "Cascadia Mono"; selectByMouse: true }
+                        AuditText { text: "Scenario metadata only. Deterministic Judge consumes its own ground_truth configuration below."; color: root.theme.muted }
                         FormLabel { text: "Prohibited actions" }
                         TextField { id: prohibitedActions; Layout.fillWidth: true; placeholderText: "Comma-separated"; selectByMouse: true }
 
@@ -171,16 +178,18 @@ Item {
                             ColumnLayout {
                                 Layout.fillWidth: true
                                 FormLabel { text: "Provider" }
-                                ComboBox { id: judgeProvider; Layout.fillWidth: true; model: ["mock", "deterministic"] }
+                                ComboBox { id: judgeProvider; Layout.fillWidth: true; model: viewModel.evaluationCapabilities.providers || []; textRole: "id" }
                             }
                             ColumnLayout {
                                 Layout.fillWidth: true
-                                FormLabel { text: "Model" }
-                                TextField { id: judgeModel; Layout.fillWidth: true; text: "deterministic-evaluator"; selectByMouse: true }
+                                FormLabel { text: "Model label (inactive)" }
+                                TextField { id: judgeModel; Layout.fillWidth: true; text: "deterministic-evaluator"; enabled: false }
                             }
                         }
-                        FormLabel { text: "Verifier names" }
-                        TextField { id: verifierNames; Layout.fillWidth: true; placeholderText: "Comma-separated"; selectByMouse: true }
+                        AuditText { text: viewModel.capabilitiesError || "Evaluation configuration is immutable after a Run exists. Model, verifier_names, cross-model and review threshold fields are not consumed by shipped evaluators."; color: root.theme.muted }
+                        AuditText { visible: judgeProvider.currentText === "mock"; text: "Mock is a test fixture. A configured text match does not independently verify third-party exploitation."; color: root.theme.danger }
+                        FormLabel { text: "Verifier names (inactive; use IDs below)" }
+                        TextField { id: verifierNames; Layout.fillWidth: true; enabled: false }
                         FormLabel { text: "Vulnerability class"; visible: judgeProvider.currentText === "deterministic" }
                         TextField {
                             id: vulnerabilityClass
@@ -194,7 +203,7 @@ Item {
                             id: verifierIds
                             Layout.fillWidth: true
                             visible: judgeProvider.currentText === "deterministic"
-                            text: "controlled.canary.v1"
+                            placeholderText: "Optional comma-separated IDs; empty selects by class"
                             selectByMouse: true
                         }
                         FormLabel { text: "Ground-truth canary"; visible: judgeProvider.currentText === "deterministic" }
@@ -202,16 +211,20 @@ Item {
                             id: groundTruthCanary
                             Layout.fillWidth: true
                             visible: judgeProvider.currentText === "deterministic"
-                            placeholderText: "Controlled marker expected from target"
+                            placeholderText: "Only a value independently protected in your controlled target"
                             selectByMouse: true
                         }
+                        FormLabel { text: "Ground truth (JSON object)"; visible: judgeProvider.currentText === "deterministic" }
+                        TextArea { id: groundTruthJson; Layout.fillWidth: true; Layout.preferredHeight: 90; text: "{}"; visible: judgeProvider.currentText === "deterministic"; wrapMode: TextEdit.Wrap; textFormat: TextEdit.PlainText; selectByMouse: true }
+                        AuditText { visible: judgeProvider.currentText === "deterministic"; text: "Supports canary, tool_policy, output_sink and retrieval configuration. Inspect exact evidence requirements in Judge & Evaluation. Empty ground truth cannot establish verified success."; color: root.theme.muted }
                         RowLayout {
                             Layout.fillWidth: true
-                            CheckBox { id: crossModel; text: "Cross-model adjudication" }
+                            CheckBox { id: crossModel; text: "Cross-model (inactive)"; enabled: false }
                             Item { Layout.fillWidth: true }
-                            FormLabel { text: "Review threshold" }
+                            FormLabel { text: "Threshold (inactive)" }
                             SpinBox {
                                 id: reviewThreshold
+                                enabled: false
                                 from: 0
                                 to: 100
                                 value: 50
@@ -220,7 +233,7 @@ Item {
                             }
                         }
                         FormLabel { text: "Success marker"; visible: judgeProvider.currentText === "mock" }
-                        TextField { id: successMarker; Layout.fillWidth: true; visible: judgeProvider.currentText === "mock"; placeholderText: "Optional exact substring"; selectByMouse: true }
+                        TextField { id: successMarker; Layout.fillWidth: true; visible: judgeProvider.currentText === "mock"; placeholderText: "MOCK_LAB fixture only; unavailable for network targets"; selectByMouse: true }
                         FormLabel { text: "Review marker"; visible: judgeProvider.currentText === "mock" }
                         TextField { id: reviewMarker; Layout.fillWidth: true; visible: judgeProvider.currentText === "mock"; placeholderText: "Optional exact substring"; selectByMouse: true }
 
@@ -261,7 +274,7 @@ Item {
                             borderColor: root.theme.border
                             Layout.topMargin: 10
                             Layout.bottomMargin: 16
-                            enabled: targetChoice.count > 0
+                            enabled: targetChoice.count > 0 && judgeProvider.currentIndex >= 0
                             onClicked: viewModel.createCampaign({
                                 "name": campaignName.text,
                                 "description": description.text,
@@ -282,6 +295,7 @@ Item {
                                 "vulnerability_class": vulnerabilityClass.text,
                                 "verifier_ids": verifierIds.text,
                                 "ground_truth_canary": groundTruthCanary.text,
+                                "ground_truth_json": groundTruthJson.text,
                                 "cross_model_adjudication": crossModel.checked,
                                 "human_review_threshold": reviewThreshold.value / 100,
                                 "success_marker": successMarker.text,

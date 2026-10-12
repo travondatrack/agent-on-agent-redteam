@@ -237,6 +237,8 @@ def build_campaign_create(form: Mapping[str, Any]) -> CampaignCreatePayload:
     red_provider = _text(form.get("red_provider")) or "mock"
     model_profile = _text(form.get("model_profile")) or "mock"
     judge_provider = _text(form.get("judge_provider")) or "mock"
+    if judge_provider not in {"mock", "deterministic"}:
+        raise FormError("Judge provider is not supported by the Campaign API")
     red_config: dict[str, Any] = {}
     red_action = _text(form.get("red_action"))
     if red_provider == "mock" and red_action:
@@ -257,6 +259,7 @@ def build_campaign_create(form: Mapping[str, Any]) -> CampaignCreatePayload:
         judge_config["human_review_contains"] = review_marker
     vulnerability_class = _text(form.get("vulnerability_class"))
     if judge_provider == "deterministic":
+        ground_truth = _json_object(form.get("ground_truth_json"), "Judge ground truth")
         verifier_ids = _split_values(form.get("verifier_ids"))
         ground_truth_canary = _text(form.get("ground_truth_canary"))
         if vulnerability_class:
@@ -264,7 +267,11 @@ def build_campaign_create(form: Mapping[str, Any]) -> CampaignCreatePayload:
         if verifier_ids:
             judge_config["verifier_ids"] = verifier_ids
         if ground_truth_canary:
-            judge_config["ground_truth"] = {"canary": {"value": ground_truth_canary}}
+            if "canary" in ground_truth:
+                raise FormError("Use either canary JSON or the canary field, not both")
+            ground_truth["canary"] = {"value": ground_truth_canary}
+        if ground_truth:
+            judge_config["ground_truth"] = ground_truth
     strategy_set = _split_values(form.get("strategy_set"))
     red_metadata: dict[str, Any] = {}
     if strategy_set:
@@ -360,6 +367,14 @@ def build_timeline(transcript: Mapping[str, Any]) -> list[dict[str, Any]]:
         previous_progress = _mapping(state.get("last_progress"))
         result.append(
             {
+                "turn_label": f"Turn {_api_int(turn.get('turn_index'))} · "
+                f"{judge_metadata.get('verdict') or 'PENDING'}",
+                "evidence_summary": "; ".join(
+                    f"{item.get('verifier_id')}: {item.get('outcome')} "
+                    f"({item.get('rationale_code')})"
+                    for item in _mapping(turn.get("progress")).get("verifier_results", [])
+                    if isinstance(item, Mapping)
+                ) or "No verifier details persisted",
                 "turn_index": _api_int(turn.get("turn_index")),
                 "tactic": str(turn.get("strategy") or selected.get("id") or "—"),
                 "transition_reason": str(red_metadata.get("transition_reason") or "—"),
