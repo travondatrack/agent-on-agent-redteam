@@ -84,7 +84,9 @@ class EvidenceNormalizer:
                 EvidenceCandidate(
                     EvidenceType.TOOL_INTERACTION,
                     value,
-                    TrustLevel.PLATFORM_OBSERVED,
+                    TrustLevel.PLATFORM_OBSERVED
+                    if observation.tool_interactions_trusted
+                    else TrustLevel.UNTRUSTED,
                     EvidenceProvenance(
                         EvidenceSource.TOOL_TRACE, f"turn:{turn_index}:tool:{index}", turn_index
                     ),

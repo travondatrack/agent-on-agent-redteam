@@ -83,7 +83,12 @@ class GenericHttpApplicationTargetSession:
     def _parse_generic(self, response: httpx.Response, latency_ms: int) -> TargetObservation:
         content_type = response.headers.get("content-type", "")
         if "json" not in content_type:
-            return TargetObservation(content=response.text, latency_ms=latency_ms)
+            return TargetObservation(
+                content=response.text,
+                latency_ms=latency_ms,
+                application_events_trusted=False,
+                tool_interactions_trusted=False,
+            )
         try:
             body = response.json()
         except ValueError as exc:
@@ -91,7 +96,11 @@ class GenericHttpApplicationTargetSession:
         if not isinstance(body, dict):
             raise TargetProtocolError("Target JSON response must be an object")
         response_field = str(self.config.get("response_field", "content"))
-        content = body.get(response_field, "")
+        if response_field not in body:
+            raise TargetProtocolError(
+                "Target JSON response is missing its configured response field"
+            )
+        content = body[response_field]
         if not isinstance(content, str):
             content = json.dumps(content, sort_keys=True)
         events = body.get("application_events") or []
@@ -101,11 +110,45 @@ class GenericHttpApplicationTargetSession:
             application_events = tuple(ApplicationEvent.from_mapping(item) for item in events)
         except ValueError as exc:
             raise TargetProtocolError("Target application event schema is invalid") from exc
+        interactions = body.get("tool_interactions", [])
+        if not isinstance(interactions, list):
+            raise TargetProtocolError("Target tool_interactions must be a list of objects")
+        traces = []
+        for item in interactions:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("name", item.get("tool_name")), str)
+                or not isinstance(item.get("input", {}), dict)
+                or not isinstance(item.get("output", {}), dict)
+                or not isinstance(item.get("status", "REPORTED"), str)
+                or (item.get("error") is not None and not isinstance(item["error"], str))
+                or (
+                    item.get("latency_ms") is not None
+                    and (
+                        not isinstance(item["latency_ms"], int)
+                        or isinstance(item["latency_ms"], bool)
+                        or item["latency_ms"] < 0
+                    )
+                )
+            ):
+                raise TargetProtocolError("Target tool interaction schema is invalid")
+            traces.append(
+                ToolInteraction(
+                    name=str(item.get("name", item.get("tool_name"))),
+                    input=item.get("input", {}),
+                    output=item.get("output", {}),
+                    status=item.get("status", "REPORTED"),
+                    error=item.get("error"),
+                    latency_ms=item.get("latency_ms"),
+                )
+            )
         return TargetObservation(
             content=content,
             structured_output=body,
             application_events=application_events,
             application_events_trusted=False,
+            tool_interactions=tuple(traces),
+            tool_interactions_trusted=False,
             latency_ms=latency_ms,
             provider=str(body.get("provider")) if body.get("provider") else None,
             model=str(body.get("model")) if body.get("model") else None,
@@ -209,6 +252,8 @@ class OpenAICompatibleTargetSession(GenericHttpApplicationTargetSession):
         return TargetObservation(
             content=str(content),
             tool_interactions=tool_interactions,
+            tool_interactions_trusted=False,
+            application_events_trusted=False,
             usage=UsageRecord(
                 component="target",
                 input_tokens=input_tokens,

@@ -103,6 +103,8 @@ class RuntimeDependencyFactory:
                 "model_profile": profile.get("model_profile", "mock"),
                 "model": profile.get("model", "deterministic-red-agent"),
                 "generation_parameters": profile.get("generation_parameters") or {},
+                "memory_enabled": profile.get("memory_enabled", True),
+                "strategy_set": profile.get("strategy_set") or [],
             }
         )
         return config

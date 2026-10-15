@@ -12,6 +12,7 @@ from app.core.security import reject_environment_references, reject_plaintext_se
 from app.db.models import Campaign, Scenario, ScopePolicy, Target
 from app.domain.enums import CampaignStatus, RunStatus
 from app.model_clients import default_model_provider_registry
+from app.red.tactics import default_tactic_registry
 from app.repositories import CampaignRepository, RunRepository, ScenarioRepository
 from app.schemas.campaigns import (
     CampaignCreate,
@@ -200,6 +201,9 @@ class CampaignService:
     def _validate_red_agent(profile: RedAgentProfile) -> None:
         if profile.provider != "research":
             return
+        registry = default_tactic_registry()
+        for tactic in profile.strategy_set:
+            registry.get(tactic)
         default_model_provider_registry().validate_selection(
             profile.model_profile,
             profile.model,

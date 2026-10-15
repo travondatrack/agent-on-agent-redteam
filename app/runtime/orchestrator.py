@@ -3,6 +3,7 @@ import secrets
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
+from threading import Event, Thread
 from typing import TypeVar, cast
 from uuid import UUID
 
@@ -22,7 +23,8 @@ from app.runtime.lifecycle import (
     LeaseAcquisition,
     RunLifecycleManager,
 )
-from app.targets.errors import TargetSessionError
+from app.schemas.runs import RunOverrides
+from app.targets.errors import TargetSessionError, TargetTimeoutError
 from app.telemetry import TelemetryRecorder
 
 logger = logging.getLogger(__name__)
@@ -70,23 +72,31 @@ class RunOrchestrator:
             raise ExecutionDeferred("Campaign parallelism limit is currently reached")
         if lease.outcome != LeaseAcquisition.ACQUIRED:
             return ExecutionOutcome(ExecutionDisposition.DUPLICATE, lease.status)
-        self.telemetry.event(run_id, TelemetryEventType.RUN_STARTED)
-        run = self.runs.get(run_id)
-        assert run is not None
-        campaign = run.campaign
-        budget = BudgetGuard(self._budget_limits(run))
-        timeout = min(
-            float(
-                run.run_overrides.get(
-                    "target_request_timeout_seconds",
-                    get_settings().model_request_timeout_seconds,
-                )
-            ),
-            self._limit(run, "timeout_seconds", campaign.timeout_seconds),
-        )
+        budget = None
         components = None
-        latest_context = self._context(run, budget, turn_index=1)
+        latest_context = None
+        heartbeat_stop = Event()
+        heartbeat = Thread(
+            target=self._keep_lease_alive, args=(run_id, owner, heartbeat_stop), daemon=True
+        )
         try:
+            heartbeat.start()
+            self.telemetry.event(run_id, TelemetryEventType.RUN_STARTED)
+            run = self.runs.get(run_id)
+            assert run is not None
+            campaign = run.campaign
+            RunOverrides.model_validate(run.run_overrides)
+            budget = BudgetGuard(self._budget_limits(run))
+            timeout = min(
+                float(
+                    run.run_overrides.get(
+                        "target_request_timeout_seconds",
+                        get_settings().model_request_timeout_seconds,
+                    )
+                ),
+                self._limit(run, "timeout_seconds", campaign.timeout_seconds),
+            )
+            latest_context = self._context(run, budget, turn_index=1)
             components = self.dependencies.create(campaign, target_request_timeout_seconds=timeout)
             components.target_session.open()
             self.telemetry.event(run_id, TelemetryEventType.TARGET_OPENED)
@@ -160,9 +170,10 @@ class RunOrchestrator:
                         components.target_session,
                         latest_context.timeout_seconds_remaining,
                     )
+                    budget.record_target_request()
                     observation = components.target_session.send(action)
                 except (TargetSessionError, ScopeViolation) as exc:
-                    _ = exc
+                    budget.record_usage(None)
                     budget.record_turn()
                     self.telemetry.record_turn(
                         run_id=run_id,
@@ -172,6 +183,16 @@ class RunOrchestrator:
                         evaluation=None,
                         budget=budget,
                     )
+                    if isinstance(exc, TargetTimeoutError):
+                        return self._terminal(
+                            run_id,
+                            owner,
+                            RunStatus.TIMEOUT,
+                            StopReason.TIMEOUT,
+                            budget,
+                            failure_reason="Target request timed out",
+                            last_error=type(exc).__name__,
+                        )
                     return self._fail(
                         run_id,
                         owner,
@@ -180,7 +201,6 @@ class RunOrchestrator:
                         budget,
                         error_type=type(exc).__name__,
                     )
-                budget.record_target_request()
                 budget.record_usage(observation.usage)
                 if self.leases.status(run_id) == RunStatus.CANCELLING:
                     budget.record_turn()
@@ -300,6 +320,9 @@ class RunOrchestrator:
                 error_type=type(exc).__name__,
             )
         finally:
+            heartbeat_stop.set()
+            if heartbeat.ident is not None:
+                heartbeat.join(timeout=2)
             if components is not None:
                 try:
                     components.target_session.close()
@@ -310,13 +333,29 @@ class RunOrchestrator:
                         type(exc).__name__,
                     )
                 try:
-                    components.red_agent.finish_run(latest_context)
+                    if latest_context is not None:
+                        components.red_agent.finish_run(latest_context)
                 except Exception as exc:
                     logger.error(
                         "Red Agent cleanup failed run_id=%s error_type=%s",
                         run_id,
                         type(exc).__name__,
                     )
+
+    def _keep_lease_alive(self, run_id: UUID, owner: str, stop: Event) -> None:
+        interval = min(get_settings().execution_heartbeat_seconds, self.leases.lease_seconds / 3)
+        while not stop.wait(interval):
+            try:
+                with Session(self.session.get_bind()) as session:
+                    status = ExecutionLeaseManager(
+                        session, lease_seconds=self.leases.lease_seconds
+                    ).heartbeat(run_id, owner)
+                    if status not in {RunStatus.RUNNING, RunStatus.CANCELLING}:
+                        return
+            except Exception as exc:
+                logger.error(
+                    "Worker heartbeat failed run_id=%s error_type=%s", run_id, type(exc).__name__
+                )
 
     def _budget_limits(self, run: CampaignRun) -> BudgetLimits:
         campaign = run.campaign
@@ -438,7 +477,7 @@ class RunOrchestrator:
         owner: str,
         reason: StopReason,
         detail: str,
-        budget: BudgetGuard,
+        budget: BudgetGuard | None,
         *,
         error_type: str | None = None,
     ) -> ExecutionOutcome:

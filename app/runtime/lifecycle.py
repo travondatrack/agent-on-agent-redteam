@@ -127,7 +127,18 @@ class ExecutionLeaseManager:
         now = datetime.now(UTC)
         count = 0
         lifecycle = RunLifecycleManager(self.session)
-        for run in self.runs.list_expired(now):
+        expired_ids = [run.id for run in self.runs.list_expired(now)]
+        self.session.commit()
+        for run_id in expired_ids:
+            run = self.runs.get(run_id, for_update=True)
+            if (
+                run is None
+                or run.status not in {RunStatus.RUNNING, RunStatus.CANCELLING}
+                or run.lease_expires_at is None
+                or run.lease_expires_at >= now
+            ):
+                self.session.rollback()
+                continue
             lifecycle.transition(
                 run.id,
                 RunStatus.ERROR,

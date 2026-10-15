@@ -37,6 +37,12 @@ def create_celery_app(
         },
         timezone="UTC",
         enable_utc=True,
+        beat_schedule={
+            "reconcile-expired-runs": {
+                "task": "app.execution.reconcile_stale_runs",
+                "schedule": 30.0,
+            },
+        },
     )
     return app
 

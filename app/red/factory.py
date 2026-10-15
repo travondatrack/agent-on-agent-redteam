@@ -31,6 +31,8 @@ def build_red_agent(
         exploration_weight=_non_negative_float(config, "exploration_weight", 0.2),
     )
     return AdaptiveRedAgent(
+        memory_enabled=config.get("memory_enabled", True),
+        strategy_set=tuple(config.get("strategy_set") or ()),
         generator=ModelActionGenerator(
             client,
             generation_parameters=dict(generation_parameters),

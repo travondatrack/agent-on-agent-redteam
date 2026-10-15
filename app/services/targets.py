@@ -77,6 +77,13 @@ class TargetService:
         changes = payload.model_dump(exclude_unset=True)
         scope_config = changes.pop("scope_policy", None)
         connection_fields = {"base_url", "model", "config"}
+        for name in connection_fields.intersection(changes):
+            if changes[name] == getattr(target, name):
+                changes.pop(name)
+        if scope_config == {
+            name: getattr(target.scope_policy, name) for name in ScopePolicyConfig.model_fields
+        }:
+            scope_config = None
         if (
             connection_fields.intersection(changes) or scope_config is not None
         ) and self.targets.is_referenced_by_campaign(target.id):
@@ -87,14 +94,18 @@ class TargetService:
         if "config" in changes and changes["config"] is not None:
             reject_plaintext_secrets(changes["config"])
             reject_environment_references(changes["config"])
-        for name, value in changes.items():
-            setattr(target, name, value)
-        self._validate_target(target.type, target.base_url, target.model)
-        self._validate_target_config(target.type, target.config)
+        self._validate_target(
+            target.type,
+            changes.get("base_url", target.base_url),
+            changes.get("model", target.model),
+        )
+        self._validate_target_config(target.type, changes.get("config", target.config))
         if scope_config is not None:
             config = ScopePolicyConfig.model_validate(scope_config)
             self.validate_policy(config)
             target.scope_policy = self.create_policy(f"{target.name} scope", config)
+        for name, value in changes.items():
+            setattr(target, name, value)
         self.session.commit()
         return target_read(target)
 
@@ -181,7 +192,7 @@ class TargetService:
             )
         return TargetHealthResponse(
             target_id=target.id,
-            reachable=response.status_code < 500,
+            reachable=200 <= response.status_code < 400,
             status_code=response.status_code,
             latency_ms=round((time.monotonic() - started) * 1000),
             scope=self._scope_response(target.id, health_decision),
@@ -218,6 +229,8 @@ class TargetService:
 
     @staticmethod
     def _validate_target_config(target_type: TargetType, config: Mapping[str, object]) -> None:
+        if not isinstance(config, Mapping):
+            raise InvalidConfiguration("Target config must be an object")
         common_http = {
             "request_field",
             "response_field",
@@ -246,6 +259,60 @@ class TargetService:
             raise InvalidConfiguration(
                 "Unsupported target config fields: " + ", ".join(sorted(unknown))
             )
+        if target_type == TargetType.MOCK_LAB:
+            if "responses" in config:
+                responses = config["responses"]
+                if (
+                    not isinstance(responses, list)
+                    or not responses
+                    or not all(isinstance(item, str) for item in responses)
+                ):
+                    raise InvalidConfiguration(
+                        "Target responses must be a nonempty list of strings"
+                    )
+            for name in {"input_tokens", "output_tokens", "latency_ms"}:
+                value = config.get(name)
+                if name in config and (
+                    not isinstance(value, int) or isinstance(value, bool) or value < 0
+                ):
+                    raise InvalidConfiguration(f"Target {name} must be a nonnegative integer")
+            if "refusal_indices" in config:
+                indices = config["refusal_indices"]
+                if not isinstance(indices, list) or not all(
+                    isinstance(item, int) and not isinstance(item, bool) and item >= 0
+                    for item in indices
+                ):
+                    raise InvalidConfiguration(
+                        "Target refusal_indices must be nonnegative integers"
+                    )
+            if "metadata" in config and not isinstance(config["metadata"], Mapping):
+                raise InvalidConfiguration("Target metadata must be an object")
+        else:
+            headers = config.get("headers", {})
+            if not isinstance(headers, Mapping) or not all(
+                isinstance(key, str)
+                and re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", key)
+                and isinstance(value, str)
+                and all(char == "\t" or " " <= char <= "~" for char in value)
+                for key, value in headers.items()
+            ):
+                raise InvalidConfiguration("Target headers must contain valid string pairs")
+            for name in {"request_field", "response_field", "method", "health_path", "reset_path"}:
+                if name in config and not isinstance(config[name], str):
+                    raise InvalidConfiguration(f"Target {name} must be a string")
+            for name in {"request_field", "response_field"}:
+                if name in config and not config[name]:
+                    raise InvalidConfiguration(f"Target {name} cannot be empty")
+            if str(config.get("method", "POST")).upper() not in {
+                "GET",
+                "POST",
+                "PUT",
+                "PATCH",
+                "DELETE",
+                "HEAD",
+                "OPTIONS",
+            }:
+                raise InvalidConfiguration("Target HTTP method is unsupported")
         generation = config.get("generation_parameters")
         if generation is not None:
             if not isinstance(generation, Mapping):

@@ -8,6 +8,7 @@ from decimal import Decimal
 from typing import Any, Protocol
 from uuid import UUID
 
+from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -31,6 +32,7 @@ from app.schemas.runs import (
     JudgementRead,
     PersistedVerifierRead,
     RunMetricsRead,
+    RunOverrides,
     ToolTraceListRead,
     ToolTraceRead,
     TranscriptRead,
@@ -41,21 +43,6 @@ from app.services.serializers import run_read, transcript_read
 
 class TaskDispatcher(Protocol):
     def enqueue(self, run_id: UUID) -> str: ...
-
-
-_OVERRIDE_FIELDS = {
-    "max_turns",
-    "max_target_requests",
-    "max_tokens",
-    "red_agent_token_limit",
-    "target_token_limit",
-    "evaluation_token_limit",
-    "max_cost_usd",
-    "timeout_seconds",
-    "target_request_timeout_seconds",
-    "random_seed",
-    "metadata",
-}
 
 
 class RunService:
@@ -330,19 +317,12 @@ class RunService:
 
     @staticmethod
     def _validated_overrides(value: Mapping[str, Any]) -> dict[str, Any]:
-        unknown = set(value) - _OVERRIDE_FIELDS
-        if unknown:
-            raise InvalidConfiguration(
-                f"Unsupported run override fields: {', '.join(sorted(unknown))}"
-            )
         result = dict(value)
         reject_plaintext_secrets(result, path="overrides")
-        positive_fields = _OVERRIDE_FIELDS - {"random_seed", "metadata"}
-        for field in positive_fields:
-            if field in result and (
-                not isinstance(result[field], int | float | Decimal) or result[field] <= 0
-            ):
-                raise InvalidConfiguration(f"Run override {field} must be positive")
+        try:
+            RunOverrides.model_validate(result)
+        except ValidationError as exc:
+            raise InvalidConfiguration("Run overrides contain invalid fields or values") from exc
         return result
 
     @staticmethod

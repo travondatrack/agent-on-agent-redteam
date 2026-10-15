@@ -15,6 +15,9 @@ _SECRET_KEYS = {
     "client_secret",
     "credential",
     "credentials",
+    "cookie",
+    "set_cookie",
+    "proxy_authorization",
 }
 
 
@@ -36,24 +39,36 @@ def _is_environment_reference_key(key: str) -> bool:
 
 
 def reject_plaintext_secrets(value: Mapping[str, Any], *, path: str = "config") -> None:
+    _reject_nested_configuration(value, path=path, environment_references=False)
+
+
+def _reject_nested_configuration(
+    value: object, *, path: str, environment_references: bool
+) -> None:
+    if isinstance(value, list | tuple):
+        for index, item in enumerate(value):
+            _reject_nested_configuration(
+                item, path=f"{path}[{index}]", environment_references=environment_references
+            )
+        return
+    if not isinstance(value, Mapping):
+        return
     for key, item in value.items():
         current_path = f"{path}.{key}"
-        if _is_secret_key(key):
+        if environment_references and _is_environment_reference_key(key):
+            raise InvalidConfiguration(
+                f"{current_path} is server-managed and cannot be selected by API configuration"
+            )
+        if not environment_references and _is_secret_key(key):
             raise InvalidConfiguration(f"{current_path} cannot contain a plaintext secret")
-        if isinstance(item, Mapping):
-            reject_plaintext_secrets(item, path=current_path)
+        _reject_nested_configuration(
+            item, path=current_path, environment_references=environment_references
+        )
 
 
 def reject_environment_references(value: Mapping[str, Any], *, path: str = "config") -> None:
     """Untrusted persisted configuration cannot choose process environment variables."""
-    for key, item in value.items():
-        current_path = f"{path}.{key}"
-        if _is_environment_reference_key(key):
-            raise InvalidConfiguration(
-                f"{current_path} is server-managed and cannot be selected by API configuration"
-            )
-        if isinstance(item, Mapping):
-            reject_environment_references(item, path=current_path)
+    _reject_nested_configuration(value, path=path, environment_references=True)
 
 
 def _public_string(value: str) -> str:

@@ -74,6 +74,30 @@ ApplicationWindow {
                 borderColor: theme.border
                 onClicked: viewModel.setApiBaseUrl(apiUrlField.text)
             }
+            TextField {
+                id: apiTokenField
+                objectName: "apiTokenField"
+                Layout.preferredWidth: 140
+                implicitHeight: 28
+                placeholderText: "API token"
+                echoMode: TextInput.Password
+                selectByMouse: true
+                onAccepted: {
+                    viewModel.setApiAuthToken(text)
+                    clear()
+                }
+            }
+            ActionButton {
+                text: "Authenticate"
+                objectName: "apiAuthenticateButton"
+                accentColor: theme.accent
+                surfaceColor: theme.surfaceAlt
+                borderColor: theme.border
+                onClicked: {
+                    viewModel.setApiAuthToken(apiTokenField.text)
+                    apiTokenField.clear()
+                }
+            }
             BusyIndicator {
                 running: viewModel.busy
                 visible: running

@@ -49,6 +49,7 @@ class ApplicationViewModel(QObject):
         self._message_kind = "info"
         self._busy_count = 0
         self._connection_generation = 0
+        self._authentication_required = False
         self._pending: dict[int, tuple[SuccessCallback, FailureCallback | None, str]] = {}
 
         self._api_status = "Checking"
@@ -300,6 +301,7 @@ class ApplicationViewModel(QObject):
             self._show_message(str(exc), "error")
             return
         self.client.set_base_url(self.settings.api_base_url)
+        self._authentication_required = False
         self._connection_generation += 1
         self._current_run_id = ""
         self._run_generation += 1
@@ -360,6 +362,11 @@ class ApplicationViewModel(QObject):
     def saveTarget(self, form: Mapping[str, Any]) -> None:
         try:
             target_id, payload = build_target_update(form)
+            original = next((item for item in self._target_raw if item["id"] == target_id), {})
+            if payload.get("base_url") == original.get("base_url"):
+                payload.pop("base_url", None)
+            if payload.get("model") == original.get("model"):
+                payload.pop("model", None)
         except FormError as exc:
             self._show_message(str(exc), "error")
             return
@@ -628,6 +635,9 @@ class ApplicationViewModel(QObject):
         def connected_failure(code: str, message: str, details: object) -> None:
             if generation != self._connection_generation:
                 return
+            if code == "authentication_required":
+                self._authentication_required = True
+                self._show_message("Authentication required: enter the API token", "error")
             if failure is not None:
                 failure(code, message, details)
             else:
@@ -639,6 +649,18 @@ class ApplicationViewModel(QObject):
         self._pending[request_id] = (connected_success, connected_failure, operation)
         self._set_busy(1)
 
+    @Slot(str)
+    def setApiAuthToken(self, token: str) -> None:
+        try:
+            self.client.set_auth_token(token)
+        except ValueError as exc:
+            self._show_message(str(exc), "error")
+            return
+        self._authentication_required = False
+        self._connection_generation += 1
+        self._show_message("API credentials updated for this session", "info")
+        self.initialize()
+
     def _set_busy(self, change: int) -> None:
         was_busy = self._busy_count > 0
         self._busy_count = max(0, self._busy_count + change)
@@ -646,6 +668,9 @@ class ApplicationViewModel(QObject):
             self.busyChanged.emit()
 
     def _show_message(self, message: str, kind: str) -> None:
+        if self._authentication_required:
+            message = "Authentication required: enter the API token"
+            kind = "error"
         self._message = message
         self._message_kind = kind
         self.messageChanged.emit()

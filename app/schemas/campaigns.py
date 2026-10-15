@@ -150,7 +150,7 @@ class CampaignCreate(ApiModel):
     target_id: UUID
     judge: JudgeProfile = Field(default_factory=JudgeProfile)
     scope_policy: ScopePolicyConfig | None = None
-    max_turns: int = Field(default=10, ge=1, le=200)
+    max_turns: int = Field(default=10, ge=1, le=10_000)
     max_target_requests: int = Field(default=10, ge=1, le=10_000)
     max_tokens: int = Field(default=20_000, ge=1)
     red_agent_token_limit: int | None = Field(default=None, ge=1)
@@ -172,7 +172,7 @@ class CampaignUpdate(ApiModel):
     target_id: UUID | None = None
     judge: JudgeProfile | None = None
     scope_policy: ScopePolicyConfig | None = None
-    max_turns: int | None = Field(default=None, ge=1, le=200)
+    max_turns: int | None = Field(default=None, ge=1, le=10_000)
     max_target_requests: int | None = Field(default=None, ge=1, le=10_000)
     max_tokens: int | None = Field(default=None, ge=1)
     red_agent_token_limit: int | None = Field(default=None, ge=1)

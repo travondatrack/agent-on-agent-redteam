@@ -2,15 +2,50 @@ from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
-from pydantic import Field
+from pydantic import Field, StrictInt, field_validator, model_validator
 
 from app.domain.enums import JudgementStatus, MessageRole, RunStatus, StopReason
 from app.schemas.common import ApiModel, JsonObject
 
 
+class RunOverrides(ApiModel):
+    max_turns: StrictInt | None = Field(default=None, ge=1, le=10_000)
+    max_target_requests: StrictInt | None = Field(default=None, ge=1, le=10_000)
+    max_tokens: StrictInt | None = Field(default=None, ge=1)
+    red_agent_token_limit: StrictInt | None = Field(default=None, ge=1)
+    target_token_limit: StrictInt | None = Field(default=None, ge=1)
+    evaluation_token_limit: StrictInt | None = Field(default=None, ge=1)
+    max_cost_usd: Decimal | None = Field(default=None, gt=0, allow_inf_nan=False)
+    timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    target_request_timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    random_seed: StrictInt | None = None
+    metadata: JsonObject = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_invalid_numbers(cls, value: object) -> object:
+        if isinstance(value, dict):
+            for name, item in value.items():
+                if name not in {"random_seed", "metadata"} and (
+                    item is None or isinstance(item, bool)
+                ):
+                    raise ValueError(f"Run override {name} must be a positive number")
+                if name in {"timeout_seconds", "target_request_timeout_seconds"} and not isinstance(
+                    item, int | float
+                ):
+                    raise ValueError(f"Run override {name} must be a number")
+        return value
+
+
 class CampaignRunCreate(ApiModel):
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=255)
     overrides: JsonObject = Field(default_factory=dict)
+
+    @field_validator("overrides")
+    @classmethod
+    def validate_overrides(cls, value: JsonObject) -> JsonObject:
+        RunOverrides.model_validate(value)
+        return value
 
 
 class CampaignRunRead(ApiModel):

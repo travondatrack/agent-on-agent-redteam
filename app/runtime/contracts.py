@@ -146,6 +146,7 @@ class TargetObservation:
     raw_metadata: Mapping[str, Any] = field(default_factory=dict)
     # Only trusted adapters may attest application effects. Network response data cannot.
     application_events_trusted: bool = True
+    tool_interactions_trusted: bool = True
 
 
 @dataclass(frozen=True, slots=True)

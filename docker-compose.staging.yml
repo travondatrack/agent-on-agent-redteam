@@ -67,6 +67,28 @@ services:
         condition: service_healthy
     networks: [backend, edge]
 
+  beat:
+    build: .
+    command: celery -A app.execution.celery_app:celery_app beat --loglevel=INFO --schedule=/tmp/redteam-celerybeat
+    environment: *staging-environment
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    networks: [backend]
+
+  beat:
+    build: .
+    command: celery -A app.execution.celery_app:celery_app beat --loglevel=INFO --schedule=/tmp/redteam-celerybeat
+    environment: *staging-environment
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    networks: [backend]
+
 networks:
   backend:
     internal: true

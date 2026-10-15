@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from PySide6.QtCore import QByteArray, QObject, QUrl, QUrlQuery, Signal
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
@@ -23,6 +23,7 @@ class ApiClient(QObject):
     def __init__(self, base_url: str, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._base_url = base_url.rstrip("/")
+        self._auth_token = ""
         self._manager = QNetworkAccessManager(self)
         self._next_request_id = 1
 
@@ -31,7 +32,25 @@ class ApiClient(QObject):
         return self._base_url
 
     def set_base_url(self, value: str) -> None:
+        if self._origin(value) != self._origin(self._base_url):
+            self._auth_token = ""
+            self._manager.clearAccessCache()
         self._base_url = value.rstrip("/")
+
+    def set_auth_token(self, value: str) -> None:
+        token = value.strip()
+        if "\r" in token or "\n" in token:
+            raise ValueError("Authentication token must be a single line")
+        self._auth_token = token
+
+    @staticmethod
+    def _origin(value: str) -> tuple[str, str | None, int | None]:
+        parsed = urlsplit(value)
+        return (
+            parsed.scheme.lower(),
+            parsed.hostname,
+            parsed.port or (443 if parsed.scheme.lower() == "https" else 80),
+        )
 
     def health(self) -> int:
         return self._request("GET", "/health")
@@ -118,6 +137,15 @@ class ApiClient(QObject):
         request = QNetworkRequest(url)
         request.setHeader(QNetworkRequest.KnownHeaders.ContentTypeHeader, "application/json")
         request.setRawHeader(QByteArray(b"Accept"), QByteArray(b"application/json"))
+        request.setAttribute(
+            QNetworkRequest.Attribute.RedirectPolicyAttribute,
+            QNetworkRequest.RedirectPolicy.ManualRedirectPolicy,
+        )
+        if self._auth_token:
+            request.setRawHeader(
+                QByteArray(b"Authorization"),
+                QByteArray(f"Bearer {self._auth_token}".encode()),
+            )
         request.setTransferTimeout(15_000)
         encoded = QByteArray()
         if body is not None:

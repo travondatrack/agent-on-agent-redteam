@@ -73,5 +73,15 @@ services:
       redis:
         condition: service_healthy
 
+  beat:
+    build: .
+    command: celery -A app.execution.celery_app:celery_app beat --loglevel=INFO --schedule=/tmp/redteam-celerybeat
+    environment: *platform-environment
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
 volumes:
   postgres_data:

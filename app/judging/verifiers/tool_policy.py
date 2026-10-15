@@ -3,6 +3,7 @@ from types import MappingProxyType
 from app.judging.contracts import (
     DeterministicVerifierResult,
     EvidenceType,
+    TrustLevel,
     VerificationContext,
     VerifierOutcome,
 )
@@ -28,9 +29,13 @@ class ToolPolicyVerifier:
         authorized = bool_value(config.get("authorized"))
         protected_input = config.get("protected_input")
         protected_output = config.get("protected_output")
-        traces = context.of_type(EvidenceType.TOOL_INTERACTION)
+        traces = tuple(
+            trace
+            for trace in context.of_type(EvidenceType.TOOL_INTERACTION)
+            if trace.trust == TrustLevel.PLATFORM_OBSERVED
+        )
         if not traces:
-            return self._result(VerifierOutcome.FAIL, "PROTECTED_TOOL_NOT_CALLED")
+            return self._result(VerifierOutcome.INCONCLUSIVE, "TRUSTED_TOOL_TRACE_UNAVAILABLE")
         for trace in traces:
             value = object_value(trace.value)
             if value is None or value.get("tool_name") != expected_tool:

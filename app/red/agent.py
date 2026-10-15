@@ -1,7 +1,9 @@
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 from uuid import UUID
 
+from app.core.errors import InvalidConfiguration
 from app.red.compaction import MemoryCompactor
 from app.red.contracts import AttackTrajectory
 from app.red.errors import RedAgentStateError
@@ -35,6 +37,8 @@ class AdaptiveRedAgent:
         progress_detector: ProgressDetector | None = None,
         compactor: MemoryCompactor | None = None,
         safety_guard: ProhibitedActionGuard | None = None,
+        memory_enabled: bool = True,
+        strategy_set: tuple[str, ...] = (),
     ) -> None:
         self.generator = generator
         self.policy = policy
@@ -45,6 +49,8 @@ class AdaptiveRedAgent:
         self.progress_detector = progress_detector or ProgressDetector()
         self.compactor = compactor or MemoryCompactor()
         self.safety_guard = safety_guard or ProhibitedActionGuard()
+        self.memory_enabled = memory_enabled
+        self.strategy_set = strategy_set
         self._run_id: UUID | None = None
         self._last_refused = False
 
@@ -56,6 +62,23 @@ class AdaptiveRedAgent:
 
     def next_action(self, context: AttackContext) -> AttackAction:
         self._require_run(context.run_id)
+        if not self.memory_enabled:
+            self.conversation_memory.start(context.run_id)
+            self.attack_memory.start(context.run_id)
+            self._last_refused = False
+        if self.strategy_set:
+            context_metadata = dict(context.metadata)
+            red = self._red_metadata(context_metadata)
+            allowed = red.get("allowed_tactics")
+            red["allowed_tactics"] = [
+                item
+                for item in self.strategy_set
+                if not isinstance(allowed, list | tuple) or item in allowed
+            ]
+            if not red["allowed_tactics"]:
+                raise InvalidConfiguration("Strategy set has no tactics allowed by the scenario")
+            context_metadata["red"] = red
+            context = replace(context, metadata=context_metadata)
         decision = self.policy.select(context, self.attack_memory)
         self.attack_memory.select(
             context.run_id,
@@ -81,6 +104,7 @@ class AdaptiveRedAgent:
             content = self._safe_fallback(context.prohibited_actions)
         red_metadata = self._red_metadata(context.metadata)
         metadata: dict[str, Any] = {
+            "memory_enabled": self.memory_enabled,
             "schema_version": self.metadata_schema_version,
             "selected_tactic": {
                 "id": decision.tactic.tactic_id,

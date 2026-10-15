@@ -31,7 +31,7 @@ def require_api_auth(
     if (
         credentials is None
         or credentials.scheme.casefold() != "bearer"
-        or not secrets.compare_digest(credentials.credentials, expected)
+        or not secrets.compare_digest(credentials.credentials.encode(), expected.encode())
     ):
         raise AuthenticationRequired("Valid server authentication is required")
 

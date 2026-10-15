@@ -164,6 +164,14 @@ Item {
                             Layout.fillWidth: true
                             model: redProvider.currentText === "mock"
                                    ? ["mock"] : ["deepseek", "trusted-local", "mock"]
+                            onCurrentTextChanged: {
+                                if (currentText === "deepseek")
+                                    redModel.text = "deepseek-flash"
+                                else if (currentText === "mock")
+                                    redModel.text = "deterministic-red-agent"
+                                else if (currentText === "trusted-local")
+                                    redModel.text = "local-research-model"
+                            }
                         }
                         FormLabel { text: "Strategy set" }
                         TextField { id: strategySet; Layout.fillWidth: true; placeholderText: "Comma-separated"; selectByMouse: true }
@@ -245,7 +253,7 @@ Item {
                             columnSpacing: 8
                             rowSpacing: 6
                             FormLabel { text: "Max turns" }
-                            SpinBox { id: maxTurns; from: 1; to: 200; value: 10; editable: true; Layout.fillWidth: true }
+                            SpinBox { id: maxTurns; from: 1; to: 10000; value: 10; editable: true; Layout.fillWidth: true }
                             FormLabel { text: "Target requests" }
                             SpinBox { id: maxRequests; from: 1; to: 10000; value: 10; editable: true; Layout.fillWidth: true }
                             FormLabel { text: "Max tokens" }

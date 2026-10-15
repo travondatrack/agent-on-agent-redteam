@@ -6,8 +6,10 @@ from uuid import UUID
 from alembic.config import Config
 
 from alembic import command
+from app.core.config import get_settings
 from app.db.session import SessionLocal
 from app.execution.dispatcher import CeleryTaskDispatcher
+from app.runtime.lifecycle import ExecutionLeaseManager
 from app.schemas.runs import CampaignRunCreate
 from app.services import CampaignService, RunService, TargetService
 
@@ -26,6 +28,7 @@ def _parser() -> argparse.ArgumentParser:
     database = commands.add_parser("db")
     database.add_argument("action", choices=["upgrade", "current"])
     commands.add_parser("list-targets")
+    commands.add_parser("reconcile-runs")
     validate = commands.add_parser("validate-target")
     validate.add_argument("target_id", type=UUID)
     commands.add_parser("list-campaigns")
@@ -49,7 +52,12 @@ def main() -> None:
             command.current(config, verbose=True)
         return
     with SessionLocal() as session:
-        if arguments.command == "list-targets":
+        if arguments.command == "reconcile-runs":
+            count = ExecutionLeaseManager(
+                session, lease_seconds=get_settings().execution_lease_seconds
+            ).reconcile_expired()
+            _json({"reconciled_runs": count})
+        elif arguments.command == "list-targets":
             _json(TargetService(session).list(include_disabled=True))
         elif arguments.command == "validate-target":
             _json(TargetService(session).validate_scope(arguments.target_id))
