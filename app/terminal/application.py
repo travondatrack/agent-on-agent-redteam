@@ -19,6 +19,7 @@ from app.model_clients.errors import ModelCancelledError
 from app.red.skills import default_skill_library
 from app.red.tactics import default_tactic_registry
 from app.terminal.interface import TerminalUI
+from app.terminal.judging import JudgeSettings
 from app.terminal.models import Preferences, SessionState, TargetAuthentication, TestSpecification
 from app.terminal.planning import plan_request
 from app.terminal.presentation import (
@@ -55,6 +56,7 @@ COMMANDS = {
     "/status": "Model, scope, ngân sách và usage tại checkpoint gần nhất",
     "/dashboard": "Bảng theo dõi; q/Esc để quay lại hội thoại",
     "/model": "Liệt kê model hoặc /model PROFILE:MODEL cho run tiếp theo",
+    "/judge": "Xem Judge; llm | deterministic | model PROFILE:MODEL",
     "/scope": "Endpoint được phép trong phiên",
     "/skills": "Danh sách; /skills show ID; /skills use ID,ID hoặc all",
     "/budget": "Xem hoặc đặt: /budget turns 5 requests 5 tokens 20000 timeout 300",
@@ -117,6 +119,14 @@ class TerminalApp:
             self._load_profile(args.profile)
         if args.model:
             self._set_model(args.model)
+        if args.judge_model:
+            self._set_judge_model(args.judge_model)
+        if args.judge_mode:
+            self._set_judge(
+                JudgeSettings.model_validate(
+                    {**self.state.preferences.judge.model_dump(), "mode": args.judge_mode}
+                )
+            )
         overrides = {
             name: getattr(args, name)
             for name in ("max_turns", "max_requests", "max_tokens", "timeout_seconds")
@@ -280,6 +290,35 @@ class TerminalApp:
             }
         )
 
+    def _set_judge(self, settings: JudgeSettings) -> None:
+        self.state.preferences = Preferences.model_validate(
+            {**self.state.preferences.model_dump(), "judge": settings.model_dump()}
+        )
+        if self.state.specification is not None:
+            self.state.specification = TestSpecification.model_validate(
+                {**self.state.specification.model_dump(), "judge": settings.model_dump()}
+            )
+
+    def _set_judge_model(self, selection: str) -> None:
+        profile, model = (
+            selection.split(":", 1)
+            if ":" in selection
+            else (self.state.preferences.model_profile, selection)
+        )
+        if profile == "mock":
+            raise ValueError("Judge của CLI sử dụng model thật")
+        default_model_provider_registry().validate_selection(profile, model)
+        self._set_judge(
+            JudgeSettings.model_validate(
+                {
+                    **self.state.preferences.judge.model_dump(),
+                    "mode": "llm",
+                    "model_profile": profile,
+                    "model": model,
+                }
+            )
+        )
+
     def snapshot(self) -> dict[str, Any] | None:
         identity = self.state.current_run_id
         return self.runner.snapshot(identity) if identity else None
@@ -430,6 +469,12 @@ class TerminalApp:
                 ground_truth=specification.ground_truth, verifier_ids=specification.verifier_ids
             )
             self.say("Kiểm chứng: " + ", ".join(verification.selected_ids))
+        judge = specification.judge.public(specification.model_profile, specification.model)
+        self.say(
+            f"Judge: {judge['mode']}"
+            + (f" · {judge['model_profile']}:{judge['model']}" if judge["model"] else "")
+            + "; token chấm được tính trong ngân sách run."
+        )
         identity = self.runner.start(
             specification,
             usage,
@@ -638,6 +683,30 @@ class TerminalApp:
             )
         elif command == "/verify":
             await self.verify(arguments)
+        elif command == "/judge":
+            if arguments:
+                if self.runner.running:
+                    raise ValueError("Dừng run trước khi thay đổi Judge")
+                if len(arguments) == 1 and arguments[0] in {"llm", "deterministic"}:
+                    self._set_judge(
+                        JudgeSettings.model_validate(
+                            {**self.state.preferences.judge.model_dump(), "mode": arguments[0]}
+                        )
+                    )
+                elif len(arguments) == 2 and arguments[0] == "model":
+                    self._set_judge_model(arguments[1])
+                else:
+                    raise ValueError(COMMANDS["/judge"])
+            prefs = self.state.preferences
+            judge = prefs.judge.public(prefs.model_profile, prefs.model)
+            self._last_reply = json.dumps(judge, ensure_ascii=False)
+            self.say(
+                "Judge: "
+                + judge["mode"]
+                + (f" · {judge['model_profile']}:{judge['model']}" if judge["model"] else "")
+                + "\n/judge model PROFILE:MODEL để chọn model riêng. "
+                "Bằng chứng kiểm chứng độc lập được ưu tiên khi kết luận."
+            )
         elif command == "/profile":
             action = arguments[0] if arguments else "list"
             if action == "save":
@@ -835,6 +904,8 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--new", action="store_true", help="Bắt đầu phiên mới")
     result.add_argument("--profile", help="Nạp profile target đã lưu")
     result.add_argument("--model", help="PROFILE:MODEL cho agent kiểm thử")
+    result.add_argument("--judge-model", help="PROFILE:MODEL riêng cho Judge; mặc định theo Red")
+    result.add_argument("--judge-mode", choices=["llm", "deterministic"], help="Mặc định: llm")
     result.add_argument("--theme", choices=["aegis", "light", "mono"], help="Theme giao diện")
     result.add_argument("--name", help="Tên Aegis dùng để gọi bạn")
     for name in ("max-turns", "max-requests", "max-tokens", "timeout-seconds"):

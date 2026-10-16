@@ -341,6 +341,21 @@ def status_view(
         state.specification.target_url if state.specification else "Chưa chọn · /connect URL"
     )
     details.add_row("Endpoint", clean(target))
+    judge_configuration = (
+        config.get("judge") if snapshot else prefs.judge.public(prefs.model_profile, prefs.model)
+    )
+    if judge_configuration:
+        details.add_row(
+            "Judge",
+            clean(
+                judge_configuration["mode"]
+                + (
+                    " · " + str(judge_configuration.get("model"))
+                    if judge_configuration.get("model")
+                    else ""
+                )
+            ),
+        )
     if snapshot:
         details.add_row("Run", str(run["id"]))
         details.add_row(
@@ -348,6 +363,13 @@ def status_view(
         )
         observed = metrics.get("observed_total_tokens", known)
         details.add_row("Token run đã báo cáo", str(observed or 0))
+        details.add_row(
+            "Token Judge đã báo cáo",
+            str(
+                (metrics.get("evaluation_input_tokens") or 0)
+                + (metrics.get("evaluation_output_tokens") or 0)
+            ),
+        )
         details.add_row(
             "Usage",
             "Theo checkpoint; lời gọi đang diễn ra chưa được tổng hợp"
@@ -494,6 +516,8 @@ def verification_results_view(result: dict[str, Any], appearance: Appearance) ->
             Text(clean(detail.get("rationale_code", "")) + f"\n{len(ids)} bằng chứng"),
         )
     latest = result.get("evaluation_turn_index")
+    judge = result.get("judge") or {}
+    opinion = judge.get("opinion") or {}
     return Panel(
         Group(
             Text("Run " + result["run_id"], style=colors.muted),
@@ -511,6 +535,15 @@ def verification_results_view(result: dict[str, Any], appearance: Appearance) ->
             if result.get("run_status") not in ACTIVE_STATES and stop_label(result)
             else Text(""),
             Text("; ".join(result.get("reason_codes", []))),
+            Text(
+                "LLM Judge: "
+                + clean(judge.get("status", ""))
+                + (" · " + clean(judge["model"]) if judge.get("model") else "")
+                + (" · " + clean(opinion["verdict"]) if opinion.get("verdict") else "")
+            )
+            if judge
+            else Text(""),
+            Text(clean(opinion.get("rationale_summary", ""))) if opinion else Text(""),
             table if result.get("results") else Text("Chưa có kết quả bộ kiểm chứng được lưu."),
             Text(
                 (f"Kết luận gần nhất thuộc lượt {latest}. " if latest is not None else "")

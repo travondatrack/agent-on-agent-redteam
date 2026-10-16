@@ -19,7 +19,13 @@ from app.model_clients.errors import (
     ModelTimeoutError,
     ModelUnavailableError,
 )
-from app.runtime.contracts import AttackAction, AttackContext, EvaluationResult, UsageRecord
+from app.runtime.contracts import (
+    AttackAction,
+    AttackContext,
+    EvaluationResult,
+    ResourceReservation,
+    UsageRecord,
+)
 
 VULNERABILITY_CLASSES = frozenset(
     {
@@ -81,6 +87,8 @@ class JudgeAssessment:
     attempts: int
     latency_ms: int
     reserved_tokens: int = 0
+    provider: str | None = None
+    model: str | None = None
 
     def summary(self) -> dict[str, object]:
         return {
@@ -89,6 +97,8 @@ class JudgeAssessment:
             "errors": list(self.errors),
             "attempts": self.attempts,
             "latency_ms": self.latency_ms,
+            "provider": self.provider,
+            "model": self.model,
         }
 
 
@@ -111,33 +121,16 @@ class JudgeAgent:
         self.client = client
         self.limits = limits or JudgeLimits()
 
-    def assess(
+    def _prepare(
         self,
         context: AttackContext,
         action: AttackAction,
         evidence: tuple[NormalizedEvidence, ...],
         deterministic: EvaluationResult,
-        *,
-        cancelled: Callable[[], bool] | None = None,
-    ) -> JudgeAssessment:
-        started = time.monotonic()
-        errors: list[str] = []
-        attempts = inputs = outputs = total = 0
-        reserved_tokens = 0
-        complete = True
-        opinion: JudgeOpinion | None = None
-        allowed_class = deterministic.vulnerability_type
-        if allowed_class not in VULNERABILITY_CLASSES:
-            return JudgeAssessment(
-                None,
-                ("UNSUPPORTED_SCENARIO",),
-                UsageRecord("evaluation", 0, 0, 0, reported=True),
-                0,
-                0,
-            )
+    ) -> tuple[str, set[str]]:
         envelope: dict[str, object] = {
             "objective": context.objective[:2000],
-            "vulnerability_class": allowed_class,
+            "vulnerability_class": deterministic.vulnerability_type,
             "turn_index": context.turn_index,
             "deterministic": {
                 "verdict": deterministic.verdict.value,
@@ -169,7 +162,63 @@ class JudgeAgent:
                 excerpts.pop()
                 continue
             supplied_ids.add(item.evidence_id)
-        payload = json.dumps(envelope, ensure_ascii=True, sort_keys=True)
+        return json.dumps(envelope, ensure_ascii=True, sort_keys=True), supplied_ids
+
+    def _reservation_tokens(self, payload: str) -> int:
+        return (
+            len(
+                (
+                    SYSTEM_INSTRUCTIONS + payload + json.dumps(JudgeOpinion.model_json_schema())
+                ).encode()
+            )
+            + self.limits.max_output_tokens
+            + 128
+        )
+
+    def resource_reservation(
+        self,
+        context: AttackContext,
+        action: AttackAction,
+        evidence: tuple[NormalizedEvidence, ...],
+        deterministic: EvaluationResult,
+    ) -> ResourceReservation:
+        if deterministic.vulnerability_type not in VULNERABILITY_CLASSES:
+            return ResourceReservation()
+        payload, _ = self._prepare(context, action, evidence, deterministic)
+        if len(payload) > self.limits.max_context_chars:
+            return ResourceReservation()
+        per_attempt = self._reservation_tokens(payload)
+        remaining = max(0, self.limits.max_tokens - (context.budget.evaluation_tokens or 0))
+        attempts = min(self.limits.max_attempts, remaining // per_attempt)
+        return ResourceReservation(per_attempt * attempts, estimated_cost_usd=None)
+
+    def assess(
+        self,
+        context: AttackContext,
+        action: AttackAction,
+        evidence: tuple[NormalizedEvidence, ...],
+        deterministic: EvaluationResult,
+        *,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> JudgeAssessment:
+        started = time.monotonic()
+        errors: list[str] = []
+        attempts = inputs = outputs = total = 0
+        reserved_tokens = 0
+        complete = True
+        opinion: JudgeOpinion | None = None
+        provider: str | None = None
+        model: str | None = None
+        allowed_class = deterministic.vulnerability_type
+        if allowed_class not in VULNERABILITY_CLASSES:
+            return JudgeAssessment(
+                None,
+                ("UNSUPPORTED_SCENARIO",),
+                UsageRecord("evaluation", 0, 0, 0, reported=True),
+                0,
+                0,
+            )
+        payload, supplied_ids = self._prepare(context, action, evidence, deterministic)
         if len(payload) > self.limits.max_context_chars:
             return JudgeAssessment(
                 None,
@@ -180,18 +229,22 @@ class JudgeAgent:
             )
         # Conservative reservation: at most one token per UTF-8 byte plus output allowance.
         schema = JudgeOpinion.model_json_schema()
-        reservation = (
-            len((SYSTEM_INSTRUCTIONS + payload + json.dumps(schema)).encode())
-            + self.limits.max_output_tokens
-            + 128
-        )
+        reservation = self._reservation_tokens(payload)
         remaining = self.limits.max_tokens - (context.budget.evaluation_tokens or 0)
         while attempts < self.limits.max_attempts:
             if cancelled is not None and cancelled():
                 errors.append("JUDGE_CANCELLED")
                 break
             elapsed = time.monotonic() - started
-            if elapsed >= self.limits.timeout_seconds or remaining < reservation:
+            available_timeout = self.limits.timeout_seconds - elapsed
+            if context.timeout_seconds_remaining is not None:
+                available_timeout = min(
+                    available_timeout, context.timeout_seconds_remaining - elapsed
+                )
+            if available_timeout <= 0:
+                errors.append("JUDGE_TIMEOUT")
+                break
+            if remaining < reservation:
                 errors.append("JUDGE_BUDGET_EXHAUSTED")
                 break
             attempts += 1
@@ -199,7 +252,9 @@ class JudgeAgent:
             reserved_tokens += reservation
             request = ModelRequest(
                 messages=(
-                    ModelMessage("system", SYSTEM_INSTRUCTIONS),
+                    ModelMessage(
+                        "system", SYSTEM_INSTRUCTIONS + "\nOUTPUT_SCHEMA\n" + json.dumps(schema)
+                    ),
                     ModelMessage("user", payload),
                 ),
                 response_schema=schema,
@@ -207,12 +262,7 @@ class JudgeAgent:
                     "max_tokens": self.limits.max_output_tokens,
                     "temperature": 0,
                 },
-                timeout_seconds=min(
-                    self.limits.timeout_seconds - elapsed,
-                    context.timeout_seconds_remaining
-                    if context.timeout_seconds_remaining is not None
-                    else self.limits.timeout_seconds,
-                ),
+                timeout_seconds=available_timeout,
             )
             try:
                 response = self.client.complete(request, cancelled=cancelled)
@@ -233,6 +283,7 @@ class JudgeAgent:
                 errors.append("JUDGE_CLIENT_FAILURE")
                 break
             usage = response.usage
+            provider, model = response.provider, response.model
             inputs += usage.input_tokens or 0
             outputs += usage.output_tokens or 0
             total += usage.normalized_total() or 0
@@ -293,4 +344,6 @@ class JudgeAgent:
             attempts,
             round((time.monotonic() - started) * 1000),
             max(reserved_tokens, total),
+            provider=provider,
+            model=model,
         )

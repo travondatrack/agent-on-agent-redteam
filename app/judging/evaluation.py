@@ -74,9 +74,28 @@ class JudgeEvaluationPipeline:
         action: AttackAction,
         observation: TargetObservation,
     ) -> ResourceReservation:
-        _ = (context, action, observation)
-        multiplier = 2 if self.secondary is not None else 1
+        deterministic = self.deterministic.evaluate(context, action, observation)
+        evidence = self.deterministic.normalizer.normalize_turn(
+            run_id=context.run_id,
+            turn_index=context.turn_index,
+            action=action,
+            observation=observation,
+        )
+        primary = self.judge.resource_reservation(context, action, evidence, deterministic)
+        secondary = ResourceReservation()
+        if self.secondary is not None:
+            updated = replace(
+                context,
+                budget=replace(
+                    context.budget,
+                    evaluation_tokens=(context.budget.evaluation_tokens or 0)
+                    + primary.total_tokens,
+                ),
+            )
+            secondary = self.secondary.resource_reservation(
+                updated, action, evidence, deterministic
+            )
         return ResourceReservation(
-            self.judge.limits.max_tokens * multiplier,
+            primary.total_tokens + secondary.total_tokens,
             estimated_cost_usd=None,
         )

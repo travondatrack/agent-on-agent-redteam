@@ -74,7 +74,12 @@ class ModelProviderRegistry:
         generation_parameters: Mapping[str, Any] | None = None,
         mock_responses: tuple[str, ...] = ("{}",),
         transport: httpx.BaseTransport | None = None,
+        max_retries: int | None = None,
     ) -> ModelClient:
+        if max_retries is not None and (
+            not isinstance(max_retries, int) or isinstance(max_retries, bool) or max_retries < 0
+        ):
+            raise ValueError("max_retries must be a nonnegative integer")
         profile = self._get(alias)
         self.validate_selection(alias, model)
         if alias == "mock":
@@ -98,7 +103,7 @@ class ModelProviderRegistry:
             provider=alias,
             api_key=credential,
             timeout_seconds=profile.timeout_seconds,
-            max_retries=profile.max_retries,
+            max_retries=profile.max_retries if max_retries is None else max_retries,
             default_generation_parameters={
                 **dict(profile.default_generation_parameters),
                 **dict(generation_parameters or {}),

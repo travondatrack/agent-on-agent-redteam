@@ -4,6 +4,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
@@ -15,14 +16,15 @@ from app.core.errors import ResourceNotFound
 from app.db.base import Base
 from app.db.models import CampaignRun
 from app.domain.enums import RunStatus, ScopeMode, StopReason, TargetType
+from app.model_clients import default_model_provider_registry
 from app.red.skills import default_skill_library
 from app.runtime.contracts import UsageRecord
-from app.runtime.dependencies import RuntimeDependencyFactory
 from app.runtime.orchestrator import RunOrchestrator
 from app.schemas.campaigns import CampaignCreate, JudgeProfile, RedAgentProfile, ScenarioConfig
 from app.schemas.runs import CampaignRunCreate
 from app.schemas.targets import ScopePolicyConfig, TargetCreate
 from app.services import CampaignService, RunService, TargetService
+from app.terminal.judging import cli_judge_runtime
 from app.terminal.models import TargetAuthentication, TestSpecification
 from app.terminal.store import ExecutionLock
 from app.terminal.verification import VerificationConfiguration
@@ -56,6 +58,7 @@ class LocalRunner:
         self.future: Future[Any] | None = None
         self.run_id: str | None = None
         self._closed = False
+        self._cancel_requested = Event()
         with self.sessions() as session:
             orphaned = session.scalars(
                 select(CampaignRun).where(
@@ -120,6 +123,11 @@ class LocalRunner:
         verification = VerificationConfiguration(
             ground_truth=spec.ground_truth, verifier_ids=spec.verifier_ids
         )
+        judge_configuration = spec.judge.public(spec.model_profile, spec.model)
+        if spec.judge.mode == "llm":
+            default_model_provider_registry().validate_selection(
+                judge_configuration["model_profile"], judge_configuration["model"]
+            )
         from app.red.tactics import default_tactic_registry
 
         tactics = default_tactic_registry()
@@ -142,6 +150,7 @@ class LocalRunner:
             },
             "terminal": {
                 "mode": "local",
+                "judge": judge_configuration,
                 "endpoint_scope": [spec.target_url],
                 "skill_snapshot": [
                     skill.manifest(include_content=True) for skill in default_skill_library().all()
@@ -187,6 +196,13 @@ class LocalRunner:
                     ),
                     judge=JudgeProfile(
                         provider="deterministic",
+                        model=judge_configuration["model"] or "deterministic-evaluator",
+                        generation_parameters={
+                            "max_tokens": spec.judge.max_output_tokens,
+                            "temperature": 0,
+                        }
+                        if spec.judge.mode == "llm"
+                        else {},
                         config=verification.judge_config(spec.vulnerability_class),
                     ),
                     max_turns=spec.max_turns,
@@ -206,24 +222,34 @@ class LocalRunner:
                 ),
             )
             self.run_id = str(run.id)
+        self._cancel_requested.clear()
         self.future = self.pool.submit(
-            self._execute, self.run_id, spec.target_url, planning_usage, runtime_headers
+            self._execute, self.run_id, spec.model_copy(deep=True), planning_usage, runtime_headers
         )
         return self.run_id
 
     def _execute(
         self,
         run_id: str,
-        target_url: str,
+        spec: TestSpecification,
         usage: UsageRecord | None,
         runtime_headers: dict[str, str] | None,
     ) -> Any:
-        with self.sessions() as session:
+        with (
+            self.sessions() as session,
+            cli_judge_runtime(
+                spec.judge,
+                red_profile=spec.model_profile,
+                red_model=spec.model,
+                max_tokens=spec.max_tokens,
+                target_url=spec.target_url,
+                runtime_headers=runtime_headers,
+                cancelled=self._cancel_requested.is_set,
+            ) as dependencies,
+        ):
             return RunOrchestrator(
                 session,
-                dependency_factory=RuntimeDependencyFactory(
-                    target_url_allowlist=(target_url,), target_runtime_headers=runtime_headers
-                ),
+                dependency_factory=dependencies,
                 initial_usage=usage,
             ).execute(UUID(run_id))
 
@@ -245,6 +271,9 @@ class LocalRunner:
                 "max_requests": campaign.max_target_requests,
                 "verification": list(judge_config.get("ground_truth", {})),
                 "verifier_ids": judge_config.get("verifier_ids", []),
+                "judge": campaign.experiment_metadata.get("terminal", {}).get(
+                    "judge", {"mode": "deterministic", "model": None}
+                ),
             }
             return {
                 "configuration": configuration,
@@ -295,6 +324,8 @@ class LocalRunner:
                 "latest_results": judgement["evaluation"].get("verifier_results", []),
                 "results": judgement["verifier_results"],
                 "evidence_refs": judgement["evidence_refs"],
+                "judge": judgement["evaluation"].get("judge"),
+                "adjudication": judgement["evaluation"].get("adjudication"),
             }
 
     def stop(self) -> str:
@@ -302,6 +333,7 @@ class LocalRunner:
             raise ValueError("Không có run đang chạy")
         with self.sessions() as session:
             run = RunService(session, LocalDispatcher()).cancel(UUID(self.run_id))
+            self._cancel_requested.set()
             return run.status.value
 
     def wait(self) -> None:

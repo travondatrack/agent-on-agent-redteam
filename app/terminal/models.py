@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from app.core.security import reject_plaintext_secrets
 from app.domain.enums import TargetType
 from app.targets.mapping import validate_request_template
+from app.terminal.judging import JudgeSettings
 from app.terminal.verification import VerificationConfiguration
 
 
@@ -53,6 +54,7 @@ class Preferences(BaseModel):
 
     model_profile: Literal["deepseek", "trusted-local"] = "deepseek"
     model: str = "deepseek-flash"
+    judge: JudgeSettings = Field(default_factory=JudgeSettings)
     max_turns: int = Field(default=10, ge=1, le=10_000, strict=True)
     max_requests: int = Field(default=10, ge=1, le=10_000, strict=True)
     max_tokens: int = Field(default=20_000, ge=1, strict=True)
