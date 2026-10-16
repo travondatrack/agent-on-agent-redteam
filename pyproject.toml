@@ -14,12 +14,16 @@ dependencies = [
     "redis>=5.0.0,<9",
     "sqlalchemy>=2.0.30,<2.1",
     "uvicorn[standard]>=0.30.0,<0.53",
+    "prompt-toolkit>=3.0,<4",
+    "rich>=13.0,<15",
+    "PyYAML>=6.0,<7",
 ]
 
 [project.scripts]
 redteam-platform = "app.cli:main"
 redteam-benchmark = "app.benchmark.cli:main"
 redteam-desktop = "desktop.main:main"
+redteam = "app.terminal.application:main"
 
 [build-system]
 requires = ["setuptools>=75.0"]
@@ -30,6 +34,7 @@ include = ["app*", "desktop*"]
 
 [tool.setuptools.package-data]
 desktop = ["qml/*.qml", "qml/components/*.qml", "qml/pages/*.qml"]
+"app.red" = ["skillpacks/*/SKILL.md"]
 
 [project.optional-dependencies]
 benchmark = ["PyYAML>=6.0,<7"]
@@ -57,7 +62,7 @@ warn_unreachable = true
 exclude = ["^alembic/"]
 
 [[tool.mypy.overrides]]
-module = ["celery.*"]
+module = ["celery.*", "yaml"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

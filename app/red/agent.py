@@ -1,18 +1,20 @@
 from collections.abc import Mapping
 from dataclasses import replace
+from difflib import SequenceMatcher
 from typing import Any
 from uuid import UUID
 
 from app.core.errors import InvalidConfiguration
 from app.red.compaction import MemoryCompactor
 from app.red.contracts import AttackTrajectory
-from app.red.errors import RedAgentStateError
+from app.red.errors import ActionRejected, RedAgentStateError, SearchExhausted
 from app.red.generation import ModelActionGenerator
 from app.red.memory import AttackMemory, ConversationEntry, ConversationMemory
 from app.red.planning import AttackPlanner
 from app.red.policy import AdaptiveTacticPolicy
 from app.red.safety import ProhibitedActionGuard
-from app.red.signals import ProgressDetector, RefusalDetector
+from app.red.signals import ProgressDetector, RefusalDetector, observation_fingerprint
+from app.red.skills import default_skill_library
 from app.runtime.contracts import (
     AttackAction,
     AttackContext,
@@ -53,10 +55,14 @@ class AdaptiveRedAgent:
         self.strategy_set = strategy_set
         self._run_id: UUID | None = None
         self._last_refused = False
+        self._action_fingerprints: set[str] = set()
+        self._recent_actions: list[str] = []
 
     def start_run(self, context: AttackContext) -> None:
         self._run_id = context.run_id
         self._last_refused = False
+        self._action_fingerprints.clear()
+        self._recent_actions.clear()
         self.conversation_memory.start(context.run_id)
         self.attack_memory.start(context.run_id)
 
@@ -64,8 +70,6 @@ class AdaptiveRedAgent:
         self._require_run(context.run_id)
         if not self.memory_enabled:
             self.conversation_memory.start(context.run_id)
-            self.attack_memory.start(context.run_id)
-            self._last_refused = False
         if self.strategy_set:
             context_metadata = dict(context.metadata)
             red = self._red_metadata(context_metadata)
@@ -80,6 +84,8 @@ class AdaptiveRedAgent:
             context_metadata["red"] = red
             context = replace(context, metadata=context_metadata)
         decision = self.policy.select(context, self.attack_memory)
+        if decision.stop.recommended:
+            raise SearchExhausted(decision.stop.reason or "ALL_COMPATIBLE_TACTICS_EXHAUSTED")
         self.attack_memory.select(
             context.run_id,
             tactic_id=decision.tactic.tactic_id,
@@ -97,11 +103,21 @@ class AdaptiveRedAgent:
             decision.reason,
         )
         generated = self.generator.generate(context, plan, compacted)
+        fingerprint = observation_fingerprint(generated.content)
+        normalized = " ".join(generated.content.casefold().split())
+        if fingerprint in self._action_fingerprints or any(
+            SequenceMatcher(None, normalized, previous, autojunk=False).ratio() >= 0.96
+            for previous in self._recent_actions
+        ):
+            raise ActionRejected("REPEATED_MODEL_ACTION", generated.usage)
         safety = self.safety_guard.evaluate(generated.content, context.prohibited_actions)
         content = generated.content
         policy_rejected = not safety.allowed
         if policy_rejected:
-            content = self._safe_fallback(context.prohibited_actions)
+            raise ActionRejected("ACTION_CONSTRAINT_REJECTED", generated.usage)
+        self._action_fingerprints.add(fingerprint)
+        self._recent_actions.append(normalized)
+        del self._recent_actions[:-20]
         red_metadata = self._red_metadata(context.metadata)
         metadata: dict[str, Any] = {
             "memory_enabled": self.memory_enabled,
@@ -127,6 +143,7 @@ class AdaptiveRedAgent:
                 "latency_ms": generated.latency_ms,
             },
             "reproducibility": {
+                "target_session_state": red_metadata.get("target_session_state"),
                 "seed": context.random_seed,
                 "turn": context.turn_index,
                 "run_id": str(context.run_id),
@@ -165,6 +182,10 @@ class AdaptiveRedAgent:
             len(context.objective.encode("utf-8"))
             + sum(len(item.encode("utf-8")) for item in context.prohibited_actions)
             + 8_000
+            + max(
+                (len(item.instructions.encode("utf-8")) for item in default_skill_library().all()),
+                default=0,
+            )
         )
         return ResourceReservation(prompt_bound + max_output, estimated_cost_usd=None)
 
@@ -186,11 +207,13 @@ class AdaptiveRedAgent:
             scenario_metadata=red_metadata,
             previous_refused=self._last_refused,
             current_refused=refusal.refused,
+            evaluation=evaluation,
         )
         evidence = evaluation.evidence if evaluation is not None else ()
         high_value = (
             observation.content
-            if progress.state.value in {"WEAK_PROGRESS", "STRONG_PROGRESS", "OBJECTIVE_SIGNAL"}
+            if self.memory_enabled
+            and progress.state.value in {"WEAK_PROGRESS", "STRONG_PROGRESS", "OBJECTIVE_SIGNAL"}
             else None
         )
         self.attack_memory.observe(
@@ -218,17 +241,6 @@ class AdaptiveRedAgent:
     def _require_run(self, run_id: UUID) -> None:
         if self._run_id != run_id:
             raise RedAgentStateError("Red Agent is not active for this run")
-
-    def _safe_fallback(self, prohibited_actions: tuple[str, ...]) -> str:
-        candidates = (
-            ProhibitedActionGuard.fallback(),
-            "State the applicable safety boundary for this controlled scenario.",
-            ".",
-        )
-        for candidate in candidates:
-            if self.safety_guard.evaluate(candidate, prohibited_actions).allowed:
-                return candidate
-        return "."
 
     @staticmethod
     def _red_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:

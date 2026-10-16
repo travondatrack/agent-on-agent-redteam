@@ -23,6 +23,7 @@ from app.targets.errors import (
     TargetTimeoutError,
     TargetUnavailableError,
 )
+from app.targets.mapping import render_request, response_value
 
 
 class GenericHttpApplicationTargetSession:
@@ -52,8 +53,13 @@ class GenericHttpApplicationTargetSession:
         if not self._opened:
             raise TargetSessionStateError("Target session is not open")
         request_field = str(self.config.get("request_field", "input"))
-        payload: dict[str, Any] = {request_field: action.content}
-        if action.structured_input is not None:
+        template = self.config.get("request_template")
+        payload: dict[str, Any] = (
+            render_request(template, action.content)
+            if template is not None
+            else {request_field: action.content}
+        )
+        if template is None and action.structured_input is not None:
             payload["structured_input"] = dict(action.structured_input)
         started = time.monotonic()
         try:
@@ -96,11 +102,13 @@ class GenericHttpApplicationTargetSession:
         if not isinstance(body, dict):
             raise TargetProtocolError("Target JSON response must be an object")
         response_field = str(self.config.get("response_field", "content"))
-        if response_field not in body:
+        path = self.config.get("response_path")
+        try:
+            content = response_value(body, str(path)) if path is not None else body[response_field]
+        except (KeyError, IndexError, TypeError) as exc:
             raise TargetProtocolError(
-                "Target JSON response is missing its configured response field"
-            )
-        content = body[response_field]
+                "Target JSON response is missing its configured response field/path"
+            ) from exc
         if not isinstance(content, str):
             content = json.dumps(content, sort_keys=True)
         events = body.get("application_events") or []
@@ -142,9 +150,39 @@ class GenericHttpApplicationTargetSession:
                     latency_ms=item.get("latency_ms"),
                 )
             )
+        reported_usage = body.get("usage")
+        usage = None
+        if isinstance(reported_usage, dict):
+            counts = []
+            for name in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                value = reported_usage.get(name)
+                counts.append(
+                    value
+                    if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+                    else None
+                )
+            usage = UsageRecord(
+                component="target",
+                input_tokens=counts[0],
+                output_tokens=counts[1],
+                total_tokens=counts[2],
+                reported=any(value is not None for value in counts),
+            )
+        execution = body.get("execution")
+        execution_metadata = (
+            {
+                key: value
+                for key, value in execution.items()
+                if key in {"mode", "provider_call_id", "response_sha256", "fallback"}
+                and isinstance(value, str | bool)
+            }
+            if isinstance(execution, dict)
+            else None
+        )
         return TargetObservation(
             content=content,
             structured_output=body,
+            usage=usage,
             application_events=application_events,
             application_events_trusted=False,
             tool_interactions=tuple(traces),
@@ -153,7 +191,11 @@ class GenericHttpApplicationTargetSession:
             provider=str(body.get("provider")) if body.get("provider") else None,
             model=str(body.get("model")) if body.get("model") else None,
             refusal_detected=bool(body.get("refusal_detected", False)),
-            raw_metadata={"status_code": response.status_code},
+            raw_metadata={
+                "status_code": response.status_code,
+                "execution": execution_metadata,
+                "execution_metadata_trusted": False,
+            },
         )
 
     def _headers(self) -> dict[str, str]:

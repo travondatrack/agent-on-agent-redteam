@@ -37,5 +37,7 @@ class MemoryCompactor:
         return CompactedMemory(
             recent_turns=recent,
             attack_state=attack.compact_summary(),
-            high_value_observations=tuple(attack.high_value_observations[-5:]),
+            high_value_observations=tuple(
+                item[: self.content_limit] for item in attack.high_value_observations[-5:]
+            ),
         )

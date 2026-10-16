@@ -21,6 +21,11 @@ class RunRepository:
         return run
 
     def get(self, run_id: UUID, *, for_update: bool = False) -> CampaignRun | None:
+        if for_update and self.session.get_bind().dialect.name == "sqlite":
+            connection = self.session.connection()
+            # SQLite omits FOR UPDATE; acquire its writer lock before reading state.
+            if not getattr(connection.connection.driver_connection, "in_transaction", False):
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
         statement: Select[tuple[CampaignRun]] = select(CampaignRun).where(CampaignRun.id == run_id)
         statement = statement.execution_options(populate_existing=True)
         if for_update:

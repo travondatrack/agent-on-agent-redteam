@@ -135,7 +135,7 @@ class ExecutionLeaseManager:
                 run is None
                 or run.status not in {RunStatus.RUNNING, RunStatus.CANCELLING}
                 or run.lease_expires_at is None
-                or run.lease_expires_at >= now
+                or run.lease_expires_at.replace(tzinfo=UTC) >= now
             ):
                 self.session.rollback()
                 continue

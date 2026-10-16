@@ -1,5 +1,6 @@
 import argparse
 import json
+import sys
 from typing import Any
 from uuid import UUID
 
@@ -43,6 +44,24 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    legacy_commands = {
+        "db",
+        "list-targets",
+        "reconcile-runs",
+        "validate-target",
+        "list-campaigns",
+        "create-run",
+        "cancel-run",
+        "inspect-run",
+    }
+    arguments_list = sys.argv[1:]
+    if not arguments_list or arguments_list[0] not in legacy_commands:
+        from app.terminal.application import main as terminal_main
+
+        terminal_main(
+            arguments_list[1:] if arguments_list and arguments_list[0] == "chat" else arguments_list
+        )
+        return
     arguments = _parser().parse_args()
     if arguments.command == "db":
         config = Config("alembic.ini")
@@ -77,6 +96,7 @@ def main() -> None:
                     "status": cancelled_run.status.value,
                 }
             )
+
         elif arguments.command == "inspect-run":
             service = RunService(session, CeleryTaskDispatcher())
             _json(
@@ -85,3 +105,7 @@ def main() -> None:
                     "metrics": service.metrics(arguments.run_id).model_dump(mode="json"),
                 }
             )
+
+
+if __name__ == "__main__":
+    main()

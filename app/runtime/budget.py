@@ -127,10 +127,7 @@ class BudgetGuard:
                     StopReason.COST_LIMIT,
                     f"{component} cost is unknown under a hard cost limit",
                 )
-            if (
-                self.estimated_cost_usd + reservation.estimated_cost_usd
-                > self.limits.max_cost_usd
-            ):
+            if self.estimated_cost_usd + reservation.estimated_cost_usd > self.limits.max_cost_usd:
                 return BudgetExhaustion(
                     StopReason.COST_LIMIT,
                     f"{component} reservation would exceed the cost limit",
@@ -170,12 +167,8 @@ class BudgetGuard:
             return BudgetExhaustion(StopReason.TOKEN_LIMIT, "Evaluation token limit reached")
         if self.total_tokens >= self.limits.max_total_tokens:
             return BudgetExhaustion(StopReason.TOKEN_LIMIT, "Total token limit reached")
-        if (
-            self.limits.max_cost_usd is not None
-            and (
-                self.estimated_cost_usd is None
-                or self.estimated_cost_usd >= self.limits.max_cost_usd
-            )
+        if self.limits.max_cost_usd is not None and (
+            self.estimated_cost_usd is None or self.estimated_cost_usd >= self.limits.max_cost_usd
         ):
             return BudgetExhaustion(StopReason.COST_LIMIT, "Cost limit reached")
         return None
@@ -234,6 +227,7 @@ class BudgetGuard:
             "evaluation_input_tokens": self.evaluation_input_tokens,
             "evaluation_output_tokens": self.evaluation_output_tokens,
             "total_tokens": self.total_tokens if self.usage_complete else None,
+            "observed_total_tokens": self.total_tokens,
             "cost_estimate_usd": (
                 str(self.estimated_cost_usd) if self.estimated_cost_usd is not None else None
             ),

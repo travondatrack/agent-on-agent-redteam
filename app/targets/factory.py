@@ -34,6 +34,8 @@ class TargetSessionRegistry:
         timeout_seconds: float,
         resolver: AddressResolver = system_resolver,
         transport: httpx.BaseTransport | None = None,
+        allowed_urls: tuple[str, ...] | None = None,
+        runtime_headers: dict[str, str] | None = None,
     ) -> TargetSession:
         try:
             builder = self._builders[target.type]
@@ -47,6 +49,8 @@ class TargetSessionRegistry:
             timeout_seconds=timeout_seconds,
             resolver=resolver,
             transport=transport,
+            **({"runtime_headers": runtime_headers} if runtime_headers is not None else {}),
+            **({"allowed_urls": allowed_urls} if allowed_urls is not None else {}),
         )
 
 
@@ -68,6 +72,7 @@ def _scoped_client(kwargs: dict[str, Any]) -> ScopedHttpClient:
         guard,
         timeout=kwargs["timeout_seconds"],
         transport=kwargs["transport"],
+        allowed_urls=kwargs.get("allowed_urls"),
     )
 
 
@@ -79,7 +84,7 @@ def _openai_builder(**kwargs: Any) -> TargetSession:
         base_url=target.base_url,
         model=target.model,
         client=_scoped_client(kwargs),
-        config=target.config,
+        config=_runtime_config(kwargs),
     )
 
 
@@ -91,7 +96,7 @@ def _local_builder(**kwargs: Any) -> TargetSession:
         base_url=target.base_url,
         model=target.model,
         client=_scoped_client(kwargs),
-        config=target.config,
+        config=_runtime_config(kwargs),
     )
 
 
@@ -102,8 +107,15 @@ def _generic_builder(**kwargs: Any) -> TargetSession:
     return GenericHttpApplicationTargetSession(
         base_url=target.base_url,
         client=_scoped_client(kwargs),
-        config=target.config,
+        config=_runtime_config(kwargs),
     )
+
+
+def _runtime_config(kwargs: dict[str, Any]) -> dict[str, Any]:
+    config = dict(kwargs["target"].config)
+    if kwargs.get("runtime_headers"):
+        config["headers"] = {**config.get("headers", {}), **kwargs["runtime_headers"]}
+    return config
 
 
 def default_target_registry() -> TargetSessionRegistry:

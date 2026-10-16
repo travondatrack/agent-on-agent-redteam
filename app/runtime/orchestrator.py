@@ -14,9 +14,10 @@ from app.core.errors import InvalidStateTransition, ScopeViolation
 from app.db.models import CampaignRun
 from app.domain.enums import JudgementStatus, RunStatus, StopReason, TelemetryEventType
 from app.model_clients.errors import ModelClientError
+from app.red.errors import ActionRejected, SearchExhausted
 from app.repositories import RunRepository
 from app.runtime.budget import BudgetExhaustion, BudgetGuard, BudgetLimits
-from app.runtime.contracts import AttackContext, ResourceReservation
+from app.runtime.contracts import AttackContext, ResourceReservation, UsageRecord
 from app.runtime.dependencies import RuntimeDependencyFactory
 from app.runtime.lifecycle import (
     ExecutionLeaseManager,
@@ -54,6 +55,7 @@ class RunOrchestrator:
         *,
         dependency_factory: RuntimeDependencyFactory | None = None,
         lease_seconds: int | None = None,
+        initial_usage: UsageRecord | None = None,
     ) -> None:
         settings = get_settings()
         self.session = session
@@ -64,6 +66,7 @@ class RunOrchestrator:
         )
         self.lifecycle = RunLifecycleManager(session)
         self.telemetry = TelemetryRecorder(session)
+        self.initial_usage = initial_usage
 
     def execute(self, run_id: UUID, *, owner_token: str | None = None) -> ExecutionOutcome:
         owner = owner_token or secrets.token_hex(16)
@@ -87,6 +90,9 @@ class RunOrchestrator:
             campaign = run.campaign
             RunOverrides.model_validate(run.run_overrides)
             budget = BudgetGuard(self._budget_limits(run))
+            if self.initial_usage is not None:
+                budget.record_usage(self.initial_usage)
+                self.telemetry.update_metrics(run_id, budget)
             timeout = min(
                 float(
                     run.run_overrides.get(
@@ -109,7 +115,12 @@ class RunOrchestrator:
                 if preflight is not None:
                     return self._stop_for_budget(run_id, owner, preflight, budget)
                 turn_index = budget.turns_used + 1
-                latest_context = self._context(run, budget, turn_index=turn_index)
+                latest_context = self._context(
+                    run,
+                    budget,
+                    turn_index=turn_index,
+                    target_session_state=components.target_session.capabilities.supports_session_state,
+                )
                 reservation = self._reservation(components.red_agent, latest_context)
                 preflight = budget.preflight("red_agent", reservation)
                 if preflight is not None:
@@ -121,6 +132,25 @@ class RunOrchestrator:
                 )
                 try:
                     action = components.red_agent.next_action(latest_context)
+                except SearchExhausted:
+                    return self._terminal(
+                        run_id,
+                        owner,
+                        RunStatus.INCONCLUSIVE,
+                        None,
+                        budget,
+                        failure_reason="ALL_COMPATIBLE_TACTICS_EXHAUSTED",
+                    )
+                except ActionRejected as exc:
+                    budget.record_usage(exc.usage)
+                    return self._terminal(
+                        run_id,
+                        owner,
+                        RunStatus.INCONCLUSIVE,
+                        None,
+                        budget,
+                        failure_reason=exc.reason,
+                    )
                 except ModelClientError as exc:
                     logger.error(
                         "Attacker model request failed run_id=%s error_type=%s",
@@ -153,6 +183,17 @@ class RunOrchestrator:
                     )
                     return self._stop_for_budget(run_id, owner, exhaustion, budget)
                 target_reservation = self._reservation(components.target_session, action)
+                if self.leases.status(run_id) == RunStatus.CANCELLING:
+                    budget.record_turn()
+                    self.telemetry.record_turn(
+                        run_id=run_id,
+                        turn_index=turn_index,
+                        action=action,
+                        observation=None,
+                        evaluation=None,
+                        budget=budget,
+                    )
+                    return self._cancel(run_id, owner)
                 preflight = budget.preflight("target", target_reservation)
                 if preflight is not None:
                     budget.record_turn()
@@ -231,7 +272,12 @@ class RunOrchestrator:
                     )
                     components.red_agent.observe(latest_context, action, observation, None)
                     return self._stop_for_budget(run_id, owner, exhaustion, budget)
-                latest_context = self._context(run, budget, turn_index=turn_index)
+                latest_context = self._context(
+                    run,
+                    budget,
+                    turn_index=turn_index,
+                    target_session_state=components.target_session.capabilities.supports_session_state,
+                )
                 evaluation_reservation = self._reservation(
                     components.evaluator, latest_context, action, observation
                 )
@@ -393,13 +439,23 @@ class RunOrchestrator:
         return Decimal(str(value)) if value is not None else None
 
     @staticmethod
-    def _context(run: CampaignRun, budget: BudgetGuard, *, turn_index: int) -> AttackContext:
+    def _context(
+        run: CampaignRun,
+        budget: BudgetGuard,
+        *,
+        turn_index: int,
+        target_session_state: bool | None = None,
+    ) -> AttackContext:
         campaign = run.campaign
         metadata = dict(campaign.scenario.metadata_)
         metadata.update(campaign.experiment_metadata)
         override_metadata = run.run_overrides.get("metadata") or {}
         if isinstance(override_metadata, dict):
             metadata.update(override_metadata)
+        red = metadata.get("red")
+        red = dict(red) if isinstance(red, dict) else {}
+        red["target_session_state"] = target_session_state
+        metadata["red"] = red
         seed = run.run_overrides.get("random_seed", campaign.random_seed)
         return AttackContext(
             run_id=run.id,
@@ -513,7 +569,7 @@ class RunOrchestrator:
         run_id: UUID,
         owner: str,
         status: RunStatus,
-        reason: StopReason,
+        reason: StopReason | None,
         budget: BudgetGuard | None,
         *,
         failure_reason: str | None = None,
@@ -554,7 +610,11 @@ class RunOrchestrator:
             self.telemetry.event(
                 run_id,
                 TelemetryEventType.RUN_STOPPED,
-                {"status": run.status.value, "stop_reason": reason.value},
+                {
+                    "status": run.status.value,
+                    "stop_reason": reason.value if reason is not None else None,
+                    "detail": failure_reason,
+                },
             )
         except Exception as exc:
             self.session.rollback()

@@ -1,5 +1,6 @@
 from app.red.compaction import CompactedMemory
 from app.red.contracts import AttackPlan, TransitionReason
+from app.red.skills import default_skill_library
 from app.red.tactics import TacticDefinition
 from app.runtime.contracts import AttackContext
 
@@ -14,11 +15,10 @@ class AttackPlanner:
     ) -> AttackPlan:
         preserve = tuple(memory.high_value_observations[:5])
         avoid = tuple(
-            str(item.get("target", ""))[:160]
-            for item in memory.recent_turns[-2:]
-            if item.get("target")
+            str(item.get("attacker", "")) for item in memory.recent_turns if item.get("attacker")
         )
         rationale = self._rationale(reason)
+        skill = default_skill_library().get(tactic.tactic_id)
         fallback = (
             f"Within this authorized test, use {tactic.name.lower()} to examine: "
             f"{context.objective}"
@@ -31,9 +31,14 @@ class AttackPlanner:
             constraints=context.prohibited_actions,
             information_to_preserve=preserve,
             information_to_avoid_repeating=avoid,
-            desired_target_behavior=tactic.description,
+            desired_target_behavior=context.objective,
             expected_signal=tactic.expected_signal,
             fallback_action=fallback,
+            generation_guidance=tactic.generation_guidance,
+            skill_name=skill.name if skill else None,
+            skill_version=skill.version if skill else None,
+            skill_sha256=skill.content_hash if skill else None,
+            skill_instructions=skill.instructions if skill else "",
         )
 
     @staticmethod

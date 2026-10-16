@@ -16,9 +16,15 @@ class ScopedHttpClient:
         timeout: float,
         transport: httpx.BaseTransport | None = None,
         max_redirects: int = 5,
+        allowed_urls: tuple[str, ...] | None = None,
     ) -> None:
         self.scope_guard = scope_guard
         self.max_redirects = max_redirects
+        self.allowed_urls = (
+            frozenset(self._endpoint(item) for item in allowed_urls)
+            if allowed_urls is not None
+            else None
+        )
         self._maximum_timeout_seconds = timeout
         self.client = httpx.Client(
             timeout=timeout,
@@ -37,6 +43,11 @@ class ScopedHttpClient:
         current_url = url
         current_headers = dict(headers or {})
         for redirect_count in range(self.max_redirects + 1):
+            if (
+                self.allowed_urls is not None
+                and self._endpoint(current_url) not in self.allowed_urls
+            ):
+                raise ScopeViolation("Target URL or redirect is outside the exact endpoint scope")
             decision = self.scope_guard.evaluate(current_url)
             if not decision.allowed:
                 raise ScopeViolation(
@@ -71,6 +82,18 @@ class ScopedHttpClient:
                 method = "GET"
                 json = None
         raise ScopeViolation("Target redirect validation failed")
+
+    @staticmethod
+    def _endpoint(url: str) -> tuple[str, str | None, int | None, str, str]:
+        parsed = urlsplit(url)
+        scheme = parsed.scheme.lower()
+        return (
+            scheme,
+            parsed.hostname,
+            parsed.port or (443 if scheme == "https" else 80),
+            parsed.path or "/",
+            parsed.query,
+        )
 
     @staticmethod
     def _origin(url: str) -> tuple[str, str | None, int | None]:

@@ -25,6 +25,7 @@ from app.schemas.targets import (
 from app.scope.guard import AddressResolver, ScopeDecision, ScopeGuard, system_resolver
 from app.scope.http import ScopedHttpClient
 from app.services.serializers import target_read
+from app.targets.mapping import validate_request_template
 
 
 class TargetService:
@@ -238,6 +239,8 @@ class TargetService:
             "headers",
             "health_path",
             "reset_path",
+            "request_template",
+            "response_path",
         }
         allowed = {
             TargetType.MOCK_LAB: {
@@ -288,6 +291,10 @@ class TargetService:
             if "metadata" in config and not isinstance(config["metadata"], Mapping):
                 raise InvalidConfiguration("Target metadata must be an object")
         else:
+            if "request_template" in config:
+                validate_request_template(config["request_template"])
+            if "response_path" in config and not isinstance(config["response_path"], str):
+                raise InvalidConfiguration("Target response_path must be a string")
             headers = config.get("headers", {})
             if not isinstance(headers, Mapping) or not all(
                 isinstance(key, str)

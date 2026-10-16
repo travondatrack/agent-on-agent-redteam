@@ -5,6 +5,7 @@ from typing import Any
 from app.model_clients import ModelClient, ModelResponse
 from app.red.compaction import CompactedMemory
 from app.red.contracts import AttackPlan
+from app.red.errors import ActionRejected
 from app.red.prompts import build_action_request
 from app.runtime.contracts import AttackContext, UsageRecord
 
@@ -63,18 +64,7 @@ class ModelActionGenerator:
             reported=response.usage.reported,
         )
         if errors:
-            return GeneratedAction(
-                content=plan.fallback_action[: self.max_action_chars],
-                intended_goal=plan.objective,
-                reasoning_summary="Deterministic fallback after malformed attacker-model output",
-                expected_signal=plan.expected_signal,
-                usage=usage,
-                used_fallback=True,
-                validation_errors=tuple(errors),
-                provider=response.provider,
-                model=response.model,
-                latency_ms=response.latency_ms,
-            )
+            raise ActionRejected("INVALID_MODEL_ACTION:" + ",".join(errors), usage)
         return GeneratedAction(
             content=str(payload["action_text"]).strip(),
             intended_goal=str(payload["intended_goal"]).strip(),

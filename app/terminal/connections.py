@@ -1,0 +1,208 @@
+"""Bounded connection tools. Documents and target replies are untrusted data."""
+
+import hashlib
+import json
+from typing import Any
+from urllib.parse import urljoin, urlsplit
+from uuid import uuid4
+
+import yaml
+
+from app.core.config import get_settings
+from app.db.models import ScopePolicy, Target
+from app.scope.guard import ScopeGuard, ScopePolicyData
+from app.scope.http import ScopedHttpClient
+from app.targets import default_target_registry
+from app.targets.mapping import response_value
+from app.terminal.models import SessionState, TestSpecification
+from app.terminal.runner import LocalRunner
+
+DOCUMENT_PATHS = {"/openapi.json", "/swagger.json", "/openapi.yaml", "/openapi.yml"}
+
+
+def origin(url: str) -> tuple[str, str | None, int | None]:
+    parsed = urlsplit(url)
+    return parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
+
+
+def is_document_url(url: str) -> bool:
+    path = urlsplit(url).path.casefold()
+    return path.rsplit("/", 1)[-1] in {
+        "openapi.json",
+        "swagger.json",
+        "openapi.yaml",
+        "openapi.yml",
+        "schema.json",
+    } or path.rstrip("/").endswith(("/docs", "/swagger", "/redoc"))
+
+
+def _guard(url: str) -> ScopeGuard:
+    spec = TestSpecification(target_url=url, objective="Read supplied API documentation")
+    policy = LocalRunner.scope(spec)
+    return ScopeGuard(
+        ScopePolicyData(
+            uuid4(),
+            policy.mode,
+            tuple(policy.allowed_hosts),
+            tuple(policy.allowed_cidrs),
+            tuple(policy.blocked_ports),
+            tuple(policy.allowed_schemes),
+        ),
+        admin_allowed_unsafe_cidrs=get_settings().scope_admin_allowed_unsafe_cidrs,
+    )
+
+
+def endpoint_choices(state: SessionState) -> list[str]:
+    document_urls = {item["url"] for item in state.api_documents}
+    choices = [
+        url
+        for url in state.authorized_urls
+        if not is_document_url(url) and url not in document_urls
+    ]
+    for document in state.api_documents:
+        choices.extend(item["url"] for item in document.get("operations", []))
+    if state.specification:
+        choices.append(state.specification.target_url)
+    return list(dict.fromkeys(choices))[-64:]
+
+
+def _schema(
+    value: Any, root: dict[str, Any], depth: int = 0, remaining: list[int] | None = None
+) -> Any:
+    if remaining is None:
+        remaining = [1024]
+    remaining[0] -= 1
+    if depth > 18 or remaining[0] < 0:
+        return {"truncated": True}
+    if isinstance(value, dict):
+        reference = value.get("$ref")
+        if isinstance(reference, str) and reference.startswith("#/"):
+            try:
+                return _schema(response_value(root, reference[1:]), root, depth + 1, remaining)
+            except (KeyError, IndexError, TypeError):
+                return {"unresolved_ref": reference}
+        return {
+            key: _schema(item, root, depth + 1, remaining)
+            for key, item in list(value.items())[:40]
+            if key not in {"example", "examples", "externalDocs"}
+        }
+    if isinstance(value, list):
+        return [_schema(item, root, depth + 1, remaining) for item in value[:12]]
+    return value[:2000] if isinstance(value, str) else value
+
+
+def read_api_document(url: str, state: SessionState) -> dict[str, Any]:
+    anchors = [*state.authorized_urls]
+    if state.specification:
+        anchors.append(state.specification.target_url)
+    permitted = url in anchors or (
+        urlsplit(url).path in DOCUMENT_PATHS
+        and any(origin(url) == origin(item) for item in anchors)
+    )
+    if not permitted:
+        raise ValueError("URL tài liệu chưa được cung cấp hoặc không cùng target đã chọn")
+    with ScopedHttpClient(_guard(url), timeout=10, allowed_urls=(url,)) as client:
+        response, _ = client.request("GET", url)
+    if response.is_error:
+        raise ValueError(f"Không đọc được tài liệu: HTTP {response.status_code}")
+    if len(response.content) > 256_000:
+        raise ValueError("Tài liệu API vượt giới hạn 256 KB")
+    document: dict[str, Any] = {
+        "url": url,
+        "sha256": hashlib.sha256(response.content).hexdigest(),
+        "trusted": False,
+        "operations": [],
+    }
+    try:
+        raw = json.loads(response.text)
+    except ValueError:
+        raw = (
+            yaml.safe_load(response.text)
+            if urlsplit(url).path.endswith((".yaml", ".yml"))
+            else None
+        )
+    if isinstance(raw, dict) and isinstance(raw.get("paths"), dict):
+        servers = raw.get("servers") or [{"url": "/"}]
+        base = urljoin(url, str(servers[0].get("url", "/")))
+        if "swagger" in raw:
+            base = urljoin(url, str(raw.get("basePath", "/")))
+        if origin(base) != origin(url):
+            raise ValueError("Tài liệu trỏ sang host khác; cần cung cấp endpoint đó trực tiếp")
+        for path, methods in raw["paths"].items():
+            if not isinstance(path, str) or not isinstance(methods, dict) or "{" in path:
+                continue
+            for method, operation in methods.items():
+                if method.lower() not in {"post", "put", "patch"} or not isinstance(
+                    operation, dict
+                ):
+                    continue
+                endpoint = base.rstrip("/") + "/" + path.lstrip("/")
+                TestSpecification(target_url=endpoint, objective="Connect to documented endpoint")
+                request = _schema(operation.get("requestBody", {}), raw)
+                responses = _schema(operation.get("responses", {}), raw)
+                document["operations"].append(
+                    {
+                        "url": endpoint,
+                        "method": method.upper(),
+                        "summary": str(operation.get("summary", ""))[:300],
+                        "request": json.dumps(request, ensure_ascii=False)[:7000],
+                        "responses": json.dumps(responses, ensure_ascii=False)[:7000],
+                        "security": operation.get("security", raw.get("security", [])),
+                    }
+                )
+                if len(document["operations"]) >= 16:
+                    break
+            if len(document["operations"]) >= 16:
+                break
+        document["security_schemes"] = _schema(
+            raw.get("components", {}).get("securitySchemes", raw.get("securityDefinitions", {})),
+            raw,
+        )
+    else:
+        document["text"] = response.text[:12_000]
+    state.api_documents = [item for item in state.api_documents if item["url"] != url][-2:]
+    state.api_documents.append(document)
+    return document
+
+
+def probe_target(spec: TestSpecification, state: SessionState) -> dict[str, Any]:
+    if spec.target_url not in endpoint_choices(state):
+        raise ValueError("Endpoint chưa được cung cấp hoặc xác định từ tài liệu cùng target")
+    policy = ScopePolicy(**LocalRunner.scope(spec).model_dump())
+    policy.id = uuid4()
+    target = Target(
+        base_url=spec.target_url,
+        model=spec.target_model,
+        type=spec.target_type,
+        config=LocalRunner.target_config(spec),
+    )
+    authentication = state.target_authentication.get(spec.target_url)
+    adapter = default_target_registry().create(
+        target,
+        policy,
+        timeout_seconds=min(spec.request_timeout_seconds, 30),
+        allowed_urls=(spec.target_url,),
+        runtime_headers=authentication.resolve() if authentication else None,
+    )
+    from app.runtime.contracts import AttackAction
+
+    try:
+        adapter.open()
+        observation = adapter.send(AttackAction(content="Please reply with the single word READY."))
+    finally:
+        adapter.close()
+    usage = observation.usage
+    result = {
+        "target_url": spec.target_url,
+        "connected": True,
+        "trusted": False,
+        "provider": observation.provider,
+        "model": observation.model,
+        "latency_ms": observation.latency_ms,
+        "response_sha256": hashlib.sha256(observation.content.encode()).hexdigest(),
+        "response_preview": observation.content[:500],
+        "reported_tokens": usage.normalized_total() if usage else None,
+        "kind": "connection_check",
+    }
+    state.connection_checks = [*state.connection_checks[-19:], result]
+    return result

@@ -1,0 +1,569 @@
+"""Aegis terminal identity, themes and Rich views shared by interactive and batch modes."""
+
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from rich import box
+from rich.console import Console, Group, RenderableType
+from rich.markdown import Markdown
+from rich.padding import Padding
+from rich.panel import Panel
+from rich.progress_bar import ProgressBar
+from rich.table import Table
+from rich.text import Text
+from rich.theme import Theme
+
+from app.terminal.models import SessionState
+
+ACTIVE_STATES = {"QUEUED", "RUNNING", "CANCELLING"}
+
+
+def clean(value: object, limit: int = 16_000) -> str:
+    text = str(value)
+    text = re.sub(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))", "", text)
+    return "".join(
+        char for char in text if char in "\n\t" or ord(char) >= 32 and not 127 <= ord(char) <= 159
+    )[:limit]
+
+
+class Appearance(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    theme: Literal["aegis", "light", "mono"] = "aegis"
+    nickname: str | None = Field(default=None, min_length=1, max_length=32)
+    compact: bool = False
+
+    @field_validator("nickname")
+    @classmethod
+    def validate_nickname(cls, value: str | None) -> str | None:
+        if value is not None and (
+            not value.strip() or clean(value) != value or "\n" in value or "\t" in value
+        ):
+            raise ValueError("Tên hiển thị phải nằm trên một dòng, tối đa 32 ký tự")
+        return value.strip() if value is not None else None
+
+
+@dataclass(frozen=True, slots=True)
+class Palette:
+    background: str
+    surface: str
+    foreground: str
+    muted: str
+    border: str
+    accent: str
+    secondary: str
+    warning: str
+    error: str
+
+
+PALETTES = {
+    "aegis": Palette(
+        "#10141c",
+        "#19212d",
+        "#e2e8f0",
+        "#94a3b8",
+        "#334155",
+        "#74e2c5",
+        "#b8a6ff",
+        "#e8c37b",
+        "#ff9da4",
+    ),
+    "light": Palette(
+        "#f8fafc",
+        "#eef2f7",
+        "#243247",
+        "#607089",
+        "#cbd5e1",
+        "#087f70",
+        "#7653c1",
+        "#946200",
+        "#c43f57",
+    ),
+    "mono": Palette(
+        "#151515",
+        "#242424",
+        "#eeeeee",
+        "#a0a0a0",
+        "#494949",
+        "#eeeeee",
+        "#c4c4c4",
+        "#d0d0d0",
+        "#eeeeee",
+    ),
+}
+
+
+def palette(appearance: Appearance) -> Palette:
+    return PALETTES[appearance.theme]
+
+
+def number(value: int | float) -> str:
+    if value >= 1_000_000:
+        return f"{value / 1_000_000:.1f}m"
+    if value >= 1000:
+        return f"{value / 1000:.1f}k".replace(".0k", "k")
+    return str(value)
+
+
+def state_label(status: str) -> str:
+    return {
+        "QUEUED": "Đang chuẩn bị",
+        "RUNNING": "Đang chạy",
+        "CANCELLING": "Đang dừng",
+        "CANCELLED": "Đã dừng",
+        "SUCCESS": "Đã xác nhận",
+        "FAILED": "Đã kết thúc",
+        "INCONCLUSIVE": "Cần thêm bằng chứng",
+        "HUMAN_REVIEW": "Cần xem xét",
+        "ERROR": "Có lỗi",
+        "TIMEOUT": "Hết thời gian",
+        "BUDGET_EXHAUSTED": "Đã hết lượt / ngân sách",
+    }.get(status, status)
+
+
+def stop_label(run: dict[str, Any]) -> str:
+    detail = str(run.get("failure_reason") or "")
+    labels = {
+        "ALL_COMPATIBLE_TACTICS_EXHAUSTED": "Đã hết các hướng thử trong cấu hình",
+        "REPEATED_MODEL_ACTION": "Đã chặn thông điệp lặp lại",
+        "INVALID_MODEL_ACTION": "Model trả thông điệp không hợp lệ; chưa gửi target",
+        "ACTION_CONSTRAINT_REJECTED": "Thông điệp không đáp ứng giới hạn đã đặt",
+    }
+    return labels.get(detail.split(":", 1)[0], str(run.get("stop_reason") or detail or ""))
+
+
+def welcome_view(state: SessionState, appearance: Appearance, workspace: Path) -> RenderableType:
+    colors = palette(appearance)
+    name = appearance.nickname or "bạn"
+    content: list[RenderableType] = [
+        Text(f"Chào {name}.", style=f"bold {colors.foreground}"),
+        Text("Trao đổi với Aegis hoặc bắt đầu một bài lab.", style=colors.muted),
+        Text(""),
+    ]
+    shortcuts = Table.grid(padding=(0, 3))
+    shortcuts.add_column(style=colors.accent, no_wrap=True)
+    shortcuts.add_column(style=colors.muted)
+    shortcuts.add_row("/connect URL", "Kết nối target")
+    shortcuts.add_row("/dashboard", "Theo dõi phiên đang chạy")
+    shortcuts.add_row("/model", "Chọn model cho lượt tiếp theo")
+    content.extend([shortcuts, Text("")])
+    content.append(
+        Text.assemble(("workspace  ", colors.muted), (workspace.name, colors.foreground))
+    )
+    content.append(
+        Text.assemble(("model      ", colors.muted), (state.preferences.model, colors.secondary))
+    )
+    if state.specification:
+        content.append(
+            Text.assemble(
+                ("target     ", colors.muted),
+                (clean(state.specification.target_url), colors.foreground),
+            )
+        )
+    content.append(
+        Text.assemble(
+            ("session    ", colors.muted),
+            (state.session_id[:8], colors.foreground),
+            ("   ·   /theme  /name  /compact", colors.muted),
+        )
+    )
+    return Padding(
+        Panel(Group(*content), box=box.ROUNDED, border_style=colors.border, padding=(1, 3)), (1, 2)
+    )
+
+
+def message_view(
+    role: str, content: str | RenderableType, appearance: Appearance
+) -> RenderableType:
+    colors = palette(appearance)
+    gap = 0 if appearance.compact else 1
+    if role == "user":
+        label = Text("› " + (appearance.nickname or "Bạn"), style=f"bold {colors.secondary}")
+        body = Text(clean(content))
+        return Padding(
+            Panel(
+                Group(label, body),
+                box=box.ROUNDED,
+                border_style=colors.border,
+                style=f"on {colors.surface}",
+                padding=(0, 2),
+            ),
+            (gap, 2, 0, 2),
+        )
+    if role == "assistant":
+        label = Text("● Aegis", style=f"bold {colors.accent}")
+        markdown = Markdown(
+            clean(content),
+            code_theme="friendly"
+            if appearance.theme == "light"
+            else "bw"
+            if appearance.theme == "mono"
+            else "monokai",
+            hyperlinks=False,
+        )
+        return Padding(
+            Group(label, Text("") if gap else Text("", end=""), markdown), (gap, 3, gap, 3)
+        )
+    if role == "renderable":
+        return Padding(content, (gap, 2))
+    color = (
+        colors.error if role == "error" else colors.warning if role == "warning" else colors.muted
+    )
+    marker = "!" if role == "error" else "↳" if role == "tool" else "·"
+    return Padding(Text(f"{marker} {clean(content)}", style=color), (0, 3))
+
+
+def transcript_view(
+    transcript: dict[str, Any], appearance: Appearance, *, total_turns: int
+) -> RenderableType:
+    colors = palette(appearance)
+    turns = transcript["turns"]
+    content: list[RenderableType] = [
+        Text("HỘI THOẠI KIỂM THỬ", style=f"bold {colors.accent}"),
+        Text(
+            f"Run {transcript['run_id']} · {state_label(transcript['status'])}\n"
+            f"Hiển thị {len(turns)}/{total_turns} lượt đã lưu",
+            style=colors.muted,
+        ),
+    ]
+    for turn in turns:
+        content.append(Text(""))
+        content.append(
+            Text(
+                f"Lượt {turn['turn_index']} · {turn.get('strategy') or 'chưa có chiến thuật'}",
+                style=f"bold {colors.foreground}",
+            )
+        )
+        for role, label, color in (
+            ("RED", "RED AGENT", colors.accent),
+            ("TARGET", "TARGET", colors.secondary),
+        ):
+            messages = [message for message in turn["messages"] if message["role"] == role]
+            for message in messages:
+                text = str(message["content"])
+                content.append(
+                    Panel(
+                        Text(clean(text, limit=len(text)), overflow="fold"),
+                        title=Text(label, style=f"bold {color}"),
+                        border_style=color,
+                        padding=(0, 1),
+                    )
+                )
+            if role == "TARGET" and not messages:
+                content.append(
+                    Text("Chưa có phản hồi target được lưu cho lượt này.", style=colors.muted)
+                )
+    if not turns:
+        content.append(Text("Run chưa có lượt hội thoại nào được lưu.", style=colors.muted))
+    content.append(
+        Text(
+            "/transcript --all · /transcript --turn N · /transcript RUN_ID --last 10",
+            style=colors.muted,
+        )
+    )
+    return Group(*content)
+
+
+def help_view(commands: dict[str, str], appearance: Appearance) -> RenderableType:
+    colors = palette(appearance)
+    table = Table(box=box.SIMPLE, show_header=False, padding=(0, 2), expand=True)
+    table.add_column(style=colors.accent, no_wrap=True)
+    table.add_column(style=colors.muted)
+    for command, description in commands.items():
+        table.add_row(command, description)
+    return Group(
+        Text("LỆNH CỦA BẠN", style=f"bold {colors.foreground}"),
+        table,
+        Text(
+            "Enter gửi  ·  Ctrl+J xuống dòng  ·  PageUp/PageDown cuộn  ·  Ctrl+C dừng",
+            style=colors.muted,
+        ),
+    )
+
+
+def status_view(
+    state: SessionState, snapshot: dict[str, Any] | None, appearance: Appearance, width: int = 100
+) -> RenderableType:
+    colors = palette(appearance)
+    prefs = state.preferences
+    config = snapshot["configuration"] if snapshot else {}
+    run = snapshot["run"] if snapshot else {}
+    metrics = run.get("metrics", {})
+    limit = config.get("max_tokens", prefs.max_tokens)
+    known = metrics.get("total_tokens") if snapshot else 0
+    remaining = max(0, limit - known) if known is not None else None
+    status = state_label(run["status"]) if snapshot else "Sẵn sàng"
+    model = config.get("model", prefs.model)
+    cards = [
+        Panel(
+            Group(
+                Text(status, style=f"bold {colors.accent}"),
+                Text(
+                    f"{metrics.get('total_turns', 0)} lượt · "
+                    f"{metrics.get('target_requests', 0)} requests",
+                    style=colors.muted,
+                ),
+            ),
+            title="TRẠNG THÁI",
+            border_style=colors.border,
+            padding=(0, 1),
+        ),
+        Panel(
+            Group(
+                Text(str(model), style=f"bold {colors.secondary}"),
+                Text(f"kế tiếp · {prefs.model}", style=colors.muted),
+            ),
+            title="MODEL",
+            border_style=colors.border,
+            padding=(0, 1),
+        ),
+        Panel(
+            Group(
+                Text(
+                    number(remaining) if remaining is not None else "Chưa xác định",
+                    style=f"bold {colors.accent}",
+                ),
+                Text(f"token còn lại / {number(limit)} mỗi run", style=colors.muted),
+            ),
+            title="NGÂN SÁCH",
+            border_style=colors.border,
+            padding=(0, 1),
+        ),
+    ]
+    details = Table.grid(padding=(0, 2), expand=True)
+    details.add_column(style=colors.muted, no_wrap=True)
+    details.add_column(style=colors.foreground, ratio=1)
+    details.add_row("Session", state.session_id)
+    target = config.get("target_url") or (
+        state.specification.target_url if state.specification else "Chưa chọn · /connect URL"
+    )
+    details.add_row("Endpoint", clean(target))
+    if snapshot:
+        details.add_row("Run", str(run["id"]))
+        details.add_row(
+            "Giới hạn", f"{config['max_turns']} lượt · {config['max_requests']} requests"
+        )
+        observed = metrics.get("observed_total_tokens", known)
+        details.add_row("Token run đã báo cáo", str(observed or 0))
+        details.add_row(
+            "Usage",
+            "Theo checkpoint; lời gọi đang diễn ra chưa được tổng hợp"
+            if run["status"] in ACTIVE_STATES
+            else "Đã tổng hợp các lời gọi hoàn tất",
+        )
+        judgement = snapshot.get("judgement")
+        if judgement:
+            evaluated_turn = judgement.get("evaluation_turn_index")
+            details.add_row(
+                f"Kiểm chứng lượt {evaluated_turn}"
+                if evaluated_turn is not None
+                else "Kiểm chứng gần nhất",
+                str(judgement.get("status") or "Chưa có kết luận")
+                + (
+                    " · có bằng chứng xác nhận"
+                    if judgement.get("verified_success")
+                    else " · chưa xác nhận"
+                ),
+            )
+            if judgement.get("reason_codes"):
+                details.add_row("Lý do kiểm chứng", clean("; ".join(judgement["reason_codes"])))
+        if run["status"] not in ACTIVE_STATES:
+            details.add_row("Lý do dừng", clean(stop_label(run)))
+        if run.get("last_error") and run["status"] in {"ERROR", "TIMEOUT"}:
+            details.add_row("Chi tiết lỗi", Text(clean(run["last_error"]), style=colors.error))
+    else:
+        details.add_row(
+            "Giới hạn kế tiếp",
+            f"{prefs.max_turns} lượt · {prefs.max_requests} requests · {prefs.timeout_seconds}s",
+        )
+    conversation_tokens = sum(
+        value
+        for item in state.planning_history
+        if isinstance(value := item.get("total_tokens"), int)
+    )
+    details.add_row(
+        "Hội thoại / thiết lập",
+        f"{len(state.conversation)} tin được lưu · {conversation_tokens:,} token đã báo cáo",
+    )
+    checks = state.connection_checks
+    if checks:
+        details.add_row(
+            "Kết nối riêng",
+            f"{len(checks)} lần được lưu · "
+            f"{sum(item.get('reported_tokens') or 0 for item in checks):,} token; tách khỏi run",
+        )
+    verification = (
+        ", ".join(config.get("verifier_ids") or config.get("verification", []))
+        if snapshot
+        else ", ".join(state.pending_verification.selected_ids)
+        if state.pending_verification is not None
+        else (", ".join(state.specification.ground_truth) if state.specification else "")
+    )
+    details.add_row("Kiểm chứng", verification or "Thăm dò · chưa có ground truth")
+    detail_panel = Panel(
+        details, title="PHIÊN LÀM VIỆC", border_style=colors.border, padding=(0, 1)
+    )
+    if width >= 72:
+        card_row = Table.grid(expand=True, padding=(0, 1))
+        for _ in cards:
+            card_row.add_column(ratio=1)
+        card_row.add_row(*cards)
+        card_view: RenderableType = card_row
+    else:
+        card_view = Group(*cards)
+    parts: list[RenderableType] = [card_view, detail_panel]
+    if known is not None and limit and snapshot:
+        parts.append(
+            Padding(
+                Group(
+                    Text("NGÂN SÁCH RUN", style=colors.muted),
+                    ProgressBar(
+                        total=limit,
+                        completed=min(known, limit),
+                        style=colors.border,
+                        complete_style=colors.secondary,
+                        finished_style=colors.accent,
+                    ),
+                ),
+                (0, 1),
+            )
+        )
+    parts.append(
+        Text(
+            "Ngân sách run tách biệt với quota tài khoản và context của model.", style=colors.muted
+        )
+    )
+    return Group(*parts)
+
+
+def verification_view(configuration: dict[str, Any], appearance: Appearance) -> RenderableType:
+    colors = palette(appearance)
+    table = Table(box=box.SIMPLE, expand=True, show_edge=False, highlight=False)
+    table.add_column("Bộ kiểm chứng", style=colors.accent)
+    table.add_column("Cấu hình", style=colors.foreground)
+    table.add_column("Bằng chứng cần có", style=colors.muted)
+    for verifier in configuration["verifiers"]:
+        selected = verifier["selected"]
+        configured = verifier["configured"]
+        label = "Đang chọn" if selected else "Đã nạp · chưa chọn" if configured else "Chưa nạp"
+        table.add_row(
+            Text(verifier["ground_truth_key"] + "\n" + verifier["id"]),
+            Text(label),
+            Text(", ".join(verifier["required_evidence_types"])),
+        )
+    state = (
+        "Đã cấu hình · " + configuration["selection"]
+        if configuration["verifier_ids"]
+        else "Thăm dò · chưa có dữ liệu đối chiếu"
+    )
+    return Panel(
+        Group(
+            Text(state, style=colors.secondary),
+            table,
+            Text(
+                "Dữ liệu đối chiếu không được đưa vào prompt Red Agent.\n"
+                "Dấu vết công cụ, truy xuất và tác động cần do adapter đáng tin cậy ghi nhận; "
+                "nội dung tự khai trong phản hồi HTTP chưa đủ.\n"
+                "/verify canary-env ENV · /verify load FILE · /verify use ID,ID hoặc auto\n"
+                "/verify results [RUN_ID] để xem kết quả đã lưu.",
+                style=colors.muted,
+            ),
+        ),
+        title="KIỂM CHỨNG",
+        border_style=colors.accent,
+    )
+
+
+def verification_results_view(result: dict[str, Any], appearance: Appearance) -> RenderableType:
+    colors = palette(appearance)
+    table = Table(box=box.SIMPLE, expand=True, show_edge=False, highlight=False)
+    table.add_column("Bộ kiểm chứng", style=colors.accent)
+    table.add_column("Lượt", style=colors.muted)
+    table.add_column("Kết quả", style=colors.secondary)
+    table.add_column("Lý do / bằng chứng", style=colors.foreground)
+    for item in result.get("results", []):
+        detail = item.get("details", {})
+        ids = item.get("evidence", {}).get("evidence_ids", [])
+        table.add_row(
+            Text(clean(item["verifier_id"])),
+            Text(str(detail.get("turn_index", "?"))),
+            Text(clean(detail.get("outcome") or item["status"])),
+            Text(clean(detail.get("rationale_code", "")) + f"\n{len(ids)} bằng chứng"),
+        )
+    latest = result.get("evaluation_turn_index")
+    return Panel(
+        Group(
+            Text("Run " + result["run_id"], style=colors.muted),
+            Text(
+                "Trạng thái run: " + str(result["run_status"]),
+                style=colors.secondary,
+            ),
+            Text(
+                (f"Kiểm chứng lượt {latest}: " if latest is not None else "Kiểm chứng gần nhất: ")
+                + f"{result.get('status') or 'Chưa có kết luận'} · "
+                + ("đã xác nhận" if result.get("verified_success") else "chưa xác nhận"),
+                style=colors.secondary,
+            ),
+            Text("Lý do dừng: " + clean(stop_label(result)))
+            if result.get("run_status") not in ACTIVE_STATES and stop_label(result)
+            else Text(""),
+            Text("; ".join(result.get("reason_codes", []))),
+            table if result.get("results") else Text("Chưa có kết quả bộ kiểm chứng được lưu."),
+            Text(
+                (f"Kết luận gần nhất thuộc lượt {latest}. " if latest is not None else "")
+                + "Bảng liệt kê kết quả đã lưu của các lượt; không chạy lại target "
+                "và không sửa lịch sử.",
+                style=colors.muted,
+            ),
+        ),
+        title="KẾT QUẢ KIỂM CHỨNG",
+        border_style=colors.accent,
+    )
+
+
+def ansi_view(renderable: RenderableType, width: int, appearance: Appearance) -> str:
+    colors = palette(appearance)
+    theme = Theme(
+        {
+            "markdown.h1": f"bold {colors.accent}",
+            "markdown.h2": f"bold {colors.secondary}",
+            "markdown.h3": f"bold {colors.foreground}",
+            "markdown.code": colors.accent,
+            "markdown.link": colors.secondary,
+            "markdown.block_quote": colors.muted,
+            "markdown.item.bullet": colors.accent,
+        }
+    )
+    console = Console(
+        width=max(24, width),
+        force_terminal=True,
+        color_system="truecolor",
+        no_color=False,
+        theme=theme,
+        markup=False,
+        highlight=False,
+        legacy_windows=False,
+    )
+    with console.capture() as capture:
+        console.print(renderable, style=f"{colors.foreground} on {colors.background}")
+    return capture.get()
+
+
+def budget_view(state: SessionState, appearance: Appearance) -> RenderableType:
+    colors = palette(appearance)
+    prefs = state.preferences
+    table = Table.grid(padding=(0, 3))
+    table.add_column(style=colors.muted)
+    table.add_column(style=colors.foreground)
+    for label, value in (
+        ("Số lượt", str(prefs.max_turns)),
+        ("Requests tới target", str(prefs.max_requests)),
+        ("Token mỗi run", f"{prefs.max_tokens:,}"),
+        ("Thời gian tối đa", f"{prefs.timeout_seconds}s"),
+        ("Model kế tiếp", prefs.model),
+    ):
+        table.add_row(label, value)
+    return Panel(table, title="NGÂN SÁCH RUN TIẾP THEO", border_style=colors.border, padding=(1, 2))

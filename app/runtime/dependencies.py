@@ -27,8 +27,12 @@ class RuntimeDependencyFactory:
         self,
         *,
         target_registry: TargetSessionRegistry | None = None,
+        target_url_allowlist: tuple[str, ...] | None = None,
+        target_runtime_headers: dict[str, str] | None = None,
     ) -> None:
         self.target_registry = target_registry or default_target_registry()
+        self.target_url_allowlist = target_url_allowlist
+        self.target_runtime_headers = target_runtime_headers
 
         self.red_agent_factories: dict[str, RedAgentFactory] = {
             "mock": deterministic_red_agent,
@@ -76,10 +80,16 @@ class RuntimeDependencyFactory:
                 f"No evaluation factory is registered for provider {judge_provider!r}"
             ) from exc
 
+        target_options: dict[str, Any] = {}
+        if self.target_url_allowlist is not None:
+            target_options["allowed_urls"] = self.target_url_allowlist
+        if self.target_runtime_headers is not None:
+            target_options["runtime_headers"] = self.target_runtime_headers
         target_session = self.target_registry.create(
             campaign.target,
             campaign.scope_policy,
             timeout_seconds=target_request_timeout_seconds,
+            **target_options,
         )
 
         return ExecutionDependencies(

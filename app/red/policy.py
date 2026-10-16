@@ -8,6 +8,7 @@ from app.red.contracts import (
     ProgressState,
     TransitionReason,
 )
+from app.red.errors import SearchExhausted
 from app.red.memory import AttackMemory
 from app.red.tactics import TacticDefinition, TacticRegistry
 from app.runtime.contracts import AttackContext
@@ -57,6 +58,8 @@ class AdaptiveTacticPolicy:
             capabilities=capabilities,
             allowed_ids=frozenset(allowed) if allowed else None,
         )
+        if red_metadata.get("target_session_state") is False:
+            candidates = tuple(item for item in candidates if item.tactic_id != "rapport_sequence")
         if not candidates:
             raise InvalidConfiguration("No compatible Red Agent tactics are available")
         reason = self._transition_reason(memory)
@@ -78,8 +81,10 @@ class AdaptiveTacticPolicy:
             TransitionReason.REFINE_PROGRESS,
             TransitionReason.TACTIC_RETRY,
         }:
-            tactic = self.registry.get(current.tactic_id)
-            if memory.attempt_count(tactic.tactic_id) < tactic.retry_limit:
+            tactic = next(
+                (item for item in candidates if item.tactic_id == current.tactic_id), None
+            )
+            if tactic is not None and memory.attempt_count(tactic.tactic_id) < tactic.retry_limit:
                 return PolicyDecision(
                     tactic,
                     reason,
@@ -91,22 +96,18 @@ class AdaptiveTacticPolicy:
         exhausted = tuple(
             item for item in candidates if memory.attempt_count(item.tactic_id) < item.retry_limit
         )
+        if not exhausted:
+            raise SearchExhausted("ALL_COMPATIBLE_TACTICS_EXHAUSTED")
         if not eligible:
-            eligible = exhausted or candidates
+            eligible = exhausted
         scores = {
-            tactic.tactic_id: self._score(tactic, context, memory, reason)
-            for tactic in eligible
+            tactic.tactic_id: self._score(tactic, context, memory, reason) for tactic in eligible
         }
         best_score = max(scores.values())
         best = tuple(item for item in eligible if scores[item.tactic_id] == best_score)
         index = self._tie_index(context.random_seed, context.turn_index, len(best))
         selected = best[index]
-        all_exhausted = not exhausted
-        stop = AttackStopRecommendation(
-            all_exhausted,
-            "ALL_COMPATIBLE_TACTICS_EXHAUSTED" if all_exhausted else None,
-        )
-        return PolicyDecision(selected, reason, scores, stop)
+        return PolicyDecision(selected, reason, scores, AttackStopRecommendation(False))
 
     def _transition_reason(self, memory: AttackMemory) -> TransitionReason:
         attempt = memory.current_attempt

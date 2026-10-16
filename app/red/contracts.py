@@ -109,6 +109,11 @@ class AttackPlan:
     desired_target_behavior: str
     expected_signal: str
     fallback_action: str
+    generation_guidance: str = ""
+    skill_name: str | None = None
+    skill_version: str | None = None
+    skill_sha256: str | None = None
+    skill_instructions: str = ""
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -118,6 +123,13 @@ class AttackPlan:
             "expected_signal": self.expected_signal,
             "preserved_fact_count": len(self.information_to_preserve),
             "avoided_response_count": len(self.information_to_avoid_repeating),
+            "skill": {
+                "name": self.skill_name,
+                "version": self.skill_version,
+                "sha256": self.skill_sha256,
+            }
+            if self.skill_name
+            else None,
         }
 
 

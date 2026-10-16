@@ -1,4 +1,5 @@
 __pycache__/
+.redteam/
 *.py[cod]
 *$py.class
 .pytest_cache/
