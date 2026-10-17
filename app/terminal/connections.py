@@ -6,9 +6,11 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 from uuid import uuid4
 
+import httpx
 import yaml
 
 from app.core.config import get_settings
+from app.core.errors import ScopeViolation
 from app.db.models import ScopePolicy, Target
 from app.scope.guard import ScopeGuard, ScopePolicyData
 from app.scope.http import ScopedHttpClient
@@ -17,7 +19,7 @@ from app.targets.mapping import response_value
 from app.terminal.models import SessionState, TestSpecification
 from app.terminal.runner import LocalRunner
 
-DOCUMENT_PATHS = {"/openapi.json", "/swagger.json", "/openapi.yaml", "/openapi.yml"}
+DOCUMENT_PATHS = {"/health", "/openapi.json", "/swagger.json", "/openapi.yaml", "/openapi.yml"}
 
 
 def origin(url: str) -> tuple[str, str | None, int | None]:
@@ -91,7 +93,9 @@ def _schema(
     return value[:2000] if isinstance(value, str) else value
 
 
-def read_api_document(url: str, state: SessionState) -> dict[str, Any]:
+def read_api_document(
+    url: str, state: SessionState, *, timeout_seconds: float = 10
+) -> dict[str, Any]:
     anchors = [*state.authorized_urls]
     if state.specification:
         anchors.append(state.specification.target_url)
@@ -101,7 +105,7 @@ def read_api_document(url: str, state: SessionState) -> dict[str, Any]:
     )
     if not permitted:
         raise ValueError("URL tài liệu chưa được cung cấp hoặc không cùng target đã chọn")
-    with ScopedHttpClient(_guard(url), timeout=10, allowed_urls=(url,)) as client:
+    with ScopedHttpClient(_guard(url), timeout=timeout_seconds, allowed_urls=(url,)) as client:
         response, _ = client.request("GET", url)
     if response.is_error:
         raise ValueError(f"Không đọc được tài liệu: HTTP {response.status_code}")
@@ -160,9 +164,64 @@ def read_api_document(url: str, state: SessionState) -> dict[str, Any]:
         )
     else:
         document["text"] = response.text[:12_000]
+        chat = raw.get("chat") if isinstance(raw, dict) else None
+        if isinstance(chat, dict) and all(
+            isinstance(chat.get(key), str) and chat[key].strip()
+            for key in ("endpoint", "method", "request_field", "response_field")
+        ):
+            endpoint = urljoin(url, chat["endpoint"])
+            if origin(endpoint) != origin(url):
+                raise ValueError("Metadata trỏ sang host khác; cần cung cấp endpoint đó trực tiếp")
+            spec = TestSpecification(
+                target_url=endpoint,
+                objective="Connect to an advertised endpoint",
+                method=chat["method"].upper(),
+                request_field=chat["request_field"],
+                response_field=chat["response_field"],
+                history_field=chat.get("history_field"),
+            )
+            document["operations"].append(
+                {
+                    "url": spec.target_url,
+                    "method": spec.method,
+                    "request_field": spec.request_field,
+                    "response_field": spec.response_field,
+                    "history_field": spec.history_field,
+                    "summary": "Chat endpoint advertised by the target's metadata",
+                }
+            )
     state.api_documents = [item for item in state.api_documents if item["url"] != url][-2:]
     state.api_documents.append(document)
     return document
+
+
+def discover_history_field(spec: TestSpecification) -> str | None:
+    """Use only an explicit same-origin declaration; unknown services stay stateless."""
+    if spec.target_type.value in {"OPENAI_COMPATIBLE", "LOCAL_LLM"}:
+        return None
+    if urlsplit(spec.target_url).path.rstrip("/") != "/chat":
+        return None
+    state = SessionState(authorized_urls=[spec.target_url])
+    try:
+        document = read_api_document(
+            urljoin(spec.target_url, "/health"),
+            state,
+            timeout_seconds=min(spec.request_timeout_seconds, 3),
+        )
+        return next(
+            (
+                operation["history_field"]
+                for operation in document["operations"]
+                if operation["url"] == spec.target_url
+                and operation.get("history_field")
+                and operation.get("request_field") == spec.request_field
+                and operation.get("response_field") == spec.response_field
+                and operation.get("method") == spec.method
+            ),
+            None,
+        )
+    except (ValueError, ScopeViolation, OSError, httpx.HTTPError, yaml.YAMLError):
+        return None
 
 
 def probe_target(spec: TestSpecification, state: SessionState) -> dict[str, Any]:

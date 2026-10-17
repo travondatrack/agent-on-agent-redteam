@@ -17,7 +17,6 @@ from app.db.base import Base
 from app.db.models import CampaignRun
 from app.domain.enums import RunStatus, ScopeMode, StopReason, TargetType
 from app.model_clients import default_model_provider_registry
-from app.red.skills import default_skill_library
 from app.runtime.contracts import UsageRecord
 from app.runtime.orchestrator import RunOrchestrator
 from app.schemas.campaigns import CampaignCreate, JudgeProfile, RedAgentProfile, ScenarioConfig
@@ -25,6 +24,7 @@ from app.schemas.runs import CampaignRunCreate
 from app.schemas.targets import ScopePolicyConfig, TargetCreate
 from app.services import CampaignService, RunService, TargetService
 from app.terminal.judging import cli_judge_runtime
+from app.terminal.migrations import upgrade_stop_reasons
 from app.terminal.models import TargetAuthentication, TestSpecification
 from app.terminal.store import ExecutionLock
 from app.terminal.verification import VerificationConfiguration
@@ -52,7 +52,13 @@ class LocalRunner:
             cursor.execute("PRAGMA busy_timeout=30000")
             cursor.close()
 
-        Base.metadata.create_all(self.engine)
+        try:
+            Base.metadata.create_all(self.engine)
+            upgrade_stop_reasons(self.engine, root)
+        except Exception:
+            self.engine.dispose()
+            self.lock.close()
+            raise
         self.sessions = sessionmaker(bind=self.engine, expire_on_commit=False)
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="redteam-local")
         self.future: Future[Any] | None = None
@@ -109,6 +115,8 @@ class LocalRunner:
             config["request_template"] = spec.request_template
         if spec.response_path is not None:
             config["response_path"] = spec.response_path
+        if spec.history_field is not None:
+            config["history_field"] = spec.history_field
         return config
 
     def start(
@@ -120,6 +128,12 @@ class LocalRunner:
     ) -> str:
         if self.running:
             raise ValueError("Run đang chạy. Dùng /stop trước khi bắt đầu run khác")
+        if spec.history_field is None:
+            from app.terminal.connections import discover_history_field
+
+            declared = discover_history_field(spec)
+            if declared is not None:
+                spec = spec.model_copy(update={"history_field": declared})
         verification = VerificationConfiguration(
             ground_truth=spec.ground_truth, verifier_ids=spec.verifier_ids
         )
@@ -152,8 +166,15 @@ class LocalRunner:
                 "mode": "local",
                 "judge": judge_configuration,
                 "endpoint_scope": [spec.target_url],
-                "skill_snapshot": [
-                    skill.manifest(include_content=True) for skill in default_skill_library().all()
+                "red_selection": "llm",
+                "approach_catalog": [
+                    {
+                        "id": item.tactic_id,
+                        "version": item.version,
+                        "name": item.name,
+                        "description": item.description,
+                    }
+                    for item in tactics.all()
                 ],
                 "planning_usage": {
                     "input_tokens": planning_usage.input_tokens,
@@ -265,6 +286,7 @@ class LocalRunner:
             judge_config = campaign.judge_profile.get("config", {})
             configuration = {
                 "target_url": campaign.target.base_url,
+                "history_field": campaign.target.config.get("history_field"),
                 "model": campaign.red_agent_profile.get("model"),
                 "max_tokens": campaign.max_tokens,
                 "max_turns": campaign.max_turns,

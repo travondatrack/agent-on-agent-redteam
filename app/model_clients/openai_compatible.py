@@ -112,6 +112,19 @@ class OpenAICompatibleModelClient:
                         "role": message.role,
                         "content": message.content,
                         "name": message.name,
+                        "tool_call_id": message.tool_call_id,
+                        "tool_calls": [
+                            {
+                                "id": call.id,
+                                "type": "function",
+                                "function": {
+                                    "name": call.name,
+                                    "arguments": json.dumps(dict(call.arguments)),
+                                },
+                            }
+                            for call in message.tool_calls
+                        ]
+                        or None,
                     }.items()
                     if value is not None
                 }

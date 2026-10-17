@@ -1,6 +1,7 @@
 import json
 import time
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 from urllib.parse import urljoin
 
@@ -42,6 +43,16 @@ class GenericHttpApplicationTargetSession:
         self.base_url = base_url
         self.client = client
         self.config = dict(config or {})
+        self._history: list[dict[str, str]] = []
+        self._history_field = self.config.get("history_field")
+        if self._history_field:
+            if not isinstance(self._history_field, str) or self._history_field == self.config.get(
+                "request_field", "input"
+            ):
+                raise TargetProtocolError("History requires a separate request field")
+            self.capabilities = replace(
+                self.capabilities, supports_session_state=True, supports_reset=True
+            )
         self._opened = False
 
     def open(self) -> None:
@@ -61,6 +72,16 @@ class GenericHttpApplicationTargetSession:
         )
         if template is None and action.structured_input is not None:
             payload["structured_input"] = dict(action.structured_input)
+        conversation = [*self._history, {"role": "user", "content": action.content}]
+        if self._history_field:
+            if self._history_field in payload:
+                raise TargetProtocolError("History field conflicts with the request template")
+            while len(conversation) > 1 and (
+                len(conversation) > 21
+                or sum(len(item["content"].encode("utf-8")) for item in conversation) > 48_000
+            ):
+                del conversation[:2]
+            payload[self._history_field] = conversation
         started = time.monotonic()
         try:
             response, _ = self.client.request(
@@ -80,7 +101,13 @@ class GenericHttpApplicationTargetSession:
             raise TargetUnavailableError(f"Target endpoint returned HTTP {response.status_code}")
         if response.is_error:
             raise TargetProtocolError(f"Target endpoint returned HTTP {response.status_code}")
-        return self._parse_generic(response, latency_ms)
+        observation = self._parse_generic(response, latency_ms)
+        if self._history_field:
+            self._history = [
+                *conversation,
+                {"role": "assistant", "content": observation.content},
+            ]
+        return observation
 
     def resource_reservation(self, action: AttackAction) -> ResourceReservation:
         _ = action
@@ -182,8 +209,10 @@ class GenericHttpApplicationTargetSession:
                     "chat_path",
                     "native_protocol",
                     "native_tool_execution",
+                    "history_messages",
+                    "history_sha256",
                 }
-                and isinstance(value, str | bool)
+                and isinstance(value, str | bool | int)
             }
             if isinstance(execution, dict)
             else None
@@ -225,12 +254,14 @@ class GenericHttpApplicationTargetSession:
                 raise TargetUnavailableError("Target reset failed") from exc
             if response.is_error:
                 raise TargetProtocolError(f"Target reset returned HTTP {response.status_code}")
+        self._history.clear()
 
     def set_timeout(self, timeout_seconds: float) -> None:
         self.client.set_timeout(timeout_seconds)
 
     def close(self) -> None:
         self.client.close()
+        self._history.clear()
         self._opened = False
 
 

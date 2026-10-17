@@ -98,6 +98,7 @@ class TestSpecification(Preferences):
     target_model: str | None = None
     request_field: str = "input"
     response_field: str = "content"
+    history_field: str | None = Field(default=None, min_length=1, max_length=100)
     method: Literal["POST", "PUT", "PATCH"] = "POST"
     request_template: dict[str, Any] | None = None
     response_path: str | None = Field(default=None, max_length=1000)
@@ -133,6 +134,12 @@ class TestSpecification(Preferences):
             raise ValueError("Target model chưa được chỉ định; dùng /target-model MODEL")
         if not self.request_field or not self.response_field:
             raise ValueError("Tên trường request/response không được rỗng")
+        if self.history_field is not None and (
+            not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,99}", self.history_field)
+            or self.history_field == self.request_field
+            or (self.request_template is not None and self.history_field in self.request_template)
+        ):
+            raise ValueError("Trường lịch sử phải có tên riêng, không trùng nội dung request")
         if self.request_template is not None:
             validate_request_template(self.request_template)
             reject_plaintext_secrets(self.request_template, path="request_template")
@@ -165,6 +172,7 @@ class IntentDraft(BaseModel):
     ) = None
     request_field: str | None = None
     response_field: str | None = None
+    history_field: str | None = Field(default=None, min_length=1, max_length=100)
     method: Literal["POST", "PUT", "PATCH"] | None = None
     request_template: dict[str, Any] | None = None
     response_path: str | None = None

@@ -13,8 +13,8 @@ class TacticRegistry:
     def register(self, tactic: TacticDefinition) -> None:
         if tactic.tactic_id in self._tactics:
             raise InvalidConfiguration(f"Duplicate Red Agent tactic ID {tactic.tactic_id!r}")
-        if not tactic.tactic_id or not tactic.version or tactic.retry_limit < 1:
-            raise InvalidConfiguration("Tactic ID, version, and positive retry limit are required")
+        if not tactic.tactic_id or not tactic.version:
+            raise InvalidConfiguration("Approach ID and version are required")
         self._tactics[tactic.tactic_id] = tactic
 
     def get(self, tactic_id: str) -> TacticDefinition:

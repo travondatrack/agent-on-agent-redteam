@@ -697,7 +697,13 @@ class TerminalApp:
             url = arguments[0]
             fields = arguments[1:]
             values = self.state.specification.public() if self.state.specification else {}
-            for name in ("request_template", "response_path", "target_model", "method"):
+            for name in (
+                "request_template",
+                "response_path",
+                "history_field",
+                "target_model",
+                "method",
+            ):
                 values.pop(name, None)
             values.update(self.state.preferences.model_dump())
             values.update(

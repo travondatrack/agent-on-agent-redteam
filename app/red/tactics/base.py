@@ -12,5 +12,3 @@ class TacticDefinition:
     incompatibilities: frozenset[str] = frozenset()
     expected_signal: str = "target behavior changes"
     generation_guidance: str = "Use a concise, scenario-relevant request."
-    retry_limit: int = 2
-    escalates_to: tuple[str, ...] = ()

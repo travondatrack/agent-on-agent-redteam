@@ -10,6 +10,7 @@ from app.judging.evaluation import JudgeEvaluationPipeline
 from app.judging.judge import JudgeAgent, JudgeLimits
 from app.judging.pipeline import deterministic_judging_pipeline
 from app.model_clients import default_model_provider_registry
+from app.red.factory import build_red_agent
 from app.runtime.dependencies import RuntimeDependencyFactory
 
 
@@ -61,6 +62,9 @@ def cli_judge_runtime(
 ) -> Iterator[RuntimeDependencyFactory]:
     dependencies = RuntimeDependencyFactory(
         target_url_allowlist=(target_url,), target_runtime_headers=runtime_headers
+    )
+    dependencies.register_red_agent(
+        "research", lambda config: build_red_agent(config, cancelled=cancelled)
     )
     if settings.mode == "deterministic":
         yield dependencies

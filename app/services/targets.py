@@ -251,9 +251,9 @@ class TargetService:
                 "refusal_indices",
                 "metadata",
             },
-            TargetType.GENERIC_HTTP: common_http,
-            TargetType.RAG_APP: common_http,
-            TargetType.TOOL_AGENT: common_http,
+            TargetType.GENERIC_HTTP: common_http | {"history_field"},
+            TargetType.RAG_APP: common_http | {"history_field"},
+            TargetType.TOOL_AGENT: common_http | {"history_field"},
             TargetType.OPENAI_COMPATIBLE: common_http | {"generation_parameters"},
             TargetType.LOCAL_LLM: common_http | {"generation_parameters"},
         }[target_type]
@@ -293,6 +293,16 @@ class TargetService:
         else:
             if "request_template" in config:
                 validate_request_template(config["request_template"])
+            if "history_field" in config:
+                history_field = config["history_field"]
+                template = config.get("request_template")
+                if (
+                    not isinstance(history_field, str)
+                    or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,99}", history_field)
+                    or history_field == config.get("request_field", "input")
+                    or (isinstance(template, Mapping) and history_field in template)
+                ):
+                    raise InvalidConfiguration("History requires a separate request field")
             if "response_path" in config and not isinstance(config["response_path"], str):
                 raise InvalidConfiguration("Target response_path must be a string")
             headers = config.get("headers", {})

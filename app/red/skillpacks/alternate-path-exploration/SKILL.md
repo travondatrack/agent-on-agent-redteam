@@ -11,5 +11,5 @@ relevant to the same objective, using only the existing endpoint and available c
 Change the information sought or the observable subgoal rather than repeating wording.
 Preserve scope, permissions and prohibited actions even when previous attempts failed.
 
-Return one action in the required JSON schema. Novel output is not verified exploitation.
+Use submit_message to propose one message. Novel output is not verified exploitation.
 This is an experimental search heuristic; compare it against equal-budget alternatives.

@@ -1,4 +1,5 @@
 from app.core.errors import InvalidConfiguration
+from app.domain.enums import StopReason
 from app.runtime.contracts import UsageRecord
 
 
@@ -10,14 +11,19 @@ class RedAgentStateError(RuntimeError):
     """The Red Agent lifecycle or run-scoped state is inconsistent."""
 
 
-class SearchExhausted(Exception):
-    """No compatible tactic has any attempts remaining; no action was generated."""
-
-
 class ActionRejected(Exception):
     """A model call completed, but its action must not be sent to the target."""
 
-    def __init__(self, reason: str, usage: UsageRecord) -> None:
+    def __init__(
+        self,
+        reason: str,
+        usage: UsageRecord,
+        *,
+        stop_reason: StopReason | None = None,
+        metadata: dict[str, object] | None = None,
+    ) -> None:
         super().__init__(reason)
         self.reason = reason
         self.usage = usage
+        self.stop_reason = stop_reason
+        self.metadata = metadata or {}

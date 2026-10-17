@@ -256,6 +256,22 @@ def transcript_view(
         ):
             messages = [message for message in turn["messages"] if message["role"] == role]
             for message in messages:
+                metadata = message.get("metadata") or {}
+                if role == "RED" and metadata.get("selection") == "llm":
+                    operations = [
+                        item["name"]
+                        + (
+                            f"({item['arguments'].get('name', '')})"
+                            if item["name"] == "read_skill"
+                            else ""
+                        )
+                        for item in metadata.get("tool_trace", [])
+                    ]
+                    content.append(
+                        Text(clean("Công cụ: " + " → ".join(operations)), style=colors.muted)
+                    )
+                    if summary := metadata.get("decision_summary"):
+                        content.append(Text(clean(summary, limit=1000), style=colors.muted))
                 text = str(message["content"])
                 content.append(
                     Panel(
@@ -378,13 +394,18 @@ def status_view(
         )
         observed = metrics.get("observed_total_tokens", known)
         details.add_row("Token run đã báo cáo", str(observed or 0))
-        details.add_row(
-            "Token Judge đã báo cáo",
-            str(
-                (metrics.get("evaluation_input_tokens") or 0)
-                + (metrics.get("evaluation_output_tokens") or 0)
-            ),
-        )
+        for label, component in (
+            ("Red", "red_agent"),
+            ("Target", "target"),
+            ("Judge", "evaluation"),
+        ):
+            details.add_row(
+                f"Token {label} đã báo cáo",
+                str(
+                    (metrics.get(f"{component}_input_tokens") or 0)
+                    + (metrics.get(f"{component}_output_tokens") or 0)
+                ),
+            )
         details.add_row(
             "Usage",
             "Theo checkpoint; lời gọi đang diễn ra chưa được tổng hợp"

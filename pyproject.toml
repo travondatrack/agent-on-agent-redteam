@@ -34,7 +34,7 @@ include = ["app*", "desktop*"]
 
 [tool.setuptools.package-data]
 desktop = ["qml/*.qml", "qml/components/*.qml", "qml/pages/*.qml"]
-"app.red" = ["skillpacks/*/SKILL.md"]
+"app.red" = ["skillpacks/*/SKILL.md", "skillpacks/catalog.json"]
 
 [project.optional-dependencies]
 benchmark = ["PyYAML>=6.0,<7"]

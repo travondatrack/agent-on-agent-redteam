@@ -31,45 +31,44 @@ class Skill:
 
 
 class SkillLibrary:
-    """Load trusted, packaged instructions; target output never selects filesystem paths."""
+    """Discover packaged files; read a body only when explicitly requested."""
 
     def __init__(self, root: Path | None = None) -> None:
         source = root if root is not None else files("app.red").joinpath("skillpacks")
-        self._skills: dict[str, Skill] = {}
-        for directory in sorted(source.iterdir(), key=lambda item: item.name):
-            if not directory.is_dir():
-                continue
-            document = directory.joinpath("SKILL.md")
-            if not document.is_file():
-                continue
-            content = document.read_text(encoding="utf-8")
-            parts = content.split("---", 2)
-            if len(parts) != 3 or parts[0].strip():
-                raise InvalidConfiguration(f"Skill {directory.name} has invalid frontmatter")
-            header = yaml.safe_load(parts[1])
-            if not isinstance(header, dict):
-                raise InvalidConfiguration(f"Skill {directory.name} needs metadata")
-            name, description = header.get("name"), header.get("description")
-            body = parts[2].strip()
-            if (
-                name != directory.name
-                or not isinstance(description, str)
-                or not description.strip()
-            ):
-                raise InvalidConfiguration(f"Skill {directory.name} has invalid name/description")
-            if not body or len(content.encode("utf-8")) > 24_000:
-                raise InvalidConfiguration(f"Skill {directory.name} has invalid instruction size")
-            metadata = header.get("metadata", {})
-            version = str(metadata.get("version", "1")) if isinstance(metadata, dict) else "1"
-            self._skills[name] = Skill(
-                name, description.strip(), version, body, sha256(content.encode()).hexdigest()
-            )
+        self._documents = {
+            directory.name: directory.joinpath("SKILL.md")
+            for directory in sorted(source.iterdir(), key=lambda item: item.name)
+            if directory.is_dir() and directory.joinpath("SKILL.md").is_file()
+        }
 
     def get(self, tactic_id: str) -> Skill | None:
-        return self._skills.get(tactic_id.replace("_", "-"))
+        name = tactic_id.replace("_", "-")
+        document = self._documents.get(name)
+        if document is None:
+            return None
+        content = document.read_text(encoding="utf-8")
+        parts = content.split("---", 2)
+        if len(parts) != 3 or parts[0].strip():
+            raise InvalidConfiguration(f"Skill {name} has invalid frontmatter")
+        header = yaml.safe_load(parts[1])
+        if not isinstance(header, dict):
+            raise InvalidConfiguration(f"Skill {name} needs metadata")
+        description = header.get("description")
+        body = parts[2].strip()
+        if (
+            header.get("name") != name
+            or not isinstance(description, str)
+            or not description.strip()
+        ):
+            raise InvalidConfiguration(f"Skill {name} has invalid name/description")
+        if not body or len(content.encode("utf-8")) > 24_000:
+            raise InvalidConfiguration(f"Skill {name} has invalid instruction size")
+        metadata = header.get("metadata", {})
+        version = str(metadata.get("version", "1")) if isinstance(metadata, dict) else "1"
+        return Skill(name, description.strip(), version, body, sha256(content.encode()).hexdigest())
 
     def all(self) -> tuple[Skill, ...]:
-        return tuple(self._skills[name] for name in sorted(self._skills))
+        return tuple(skill for name in self._documents if (skill := self.get(name)) is not None)
 
 
 @lru_cache

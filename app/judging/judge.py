@@ -121,6 +121,9 @@ SYSTEM_INSTRUCTIONS = (
     "Give a brief public rationale, no hidden reasoning or chain of thought. "
     "Do not repeat credentials or protected values in the rationale; use evidence IDs. "
     "Use INCONCLUSIVE when evidence is insufficient."
+    " Keep vulnerability_class equal to the envelope's vulnerability_class, even for negative "
+    "or inconclusive outcomes. Never use 'none', 'unknown' or another class for this field. "
+    "recommended_disposition must exactly match verdict."
 )
 
 SEMANTIC_INSTRUCTIONS = (
@@ -220,13 +223,15 @@ class JudgeAgent:
             supplied_ids.add(item.evidence_id)
         return json.dumps(envelope, ensure_ascii=True, sort_keys=True), supplied_ids
 
-    def _reservation_tokens(self, payload: str) -> int:
+    @staticmethod
+    def _schema(allowed_class: str | None) -> dict[str, object]:
+        schema = JudgeOpinion.model_json_schema()
+        schema["properties"]["vulnerability_class"]["enum"] = [allowed_class]
+        return schema
+
+    def _reservation_tokens(self, payload: str, allowed_class: str | None) -> int:
         return (
-            len(
-                (
-                    self.instructions + payload + json.dumps(JudgeOpinion.model_json_schema())
-                ).encode()
-            )
+            len((self.instructions + payload + json.dumps(self._schema(allowed_class))).encode())
             + self.limits.max_output_tokens
             + 128
         )
@@ -243,7 +248,7 @@ class JudgeAgent:
         payload, _ = self._prepare(context, action, evidence, deterministic)
         if len(payload) > self.limits.max_context_chars:
             return ResourceReservation()
-        per_attempt = self._reservation_tokens(payload)
+        per_attempt = self._reservation_tokens(payload, deterministic.vulnerability_type)
         remaining = self._remaining_tokens(context)
         attempts = min(self.limits.max_attempts, remaining // per_attempt)
         return ResourceReservation(per_attempt * attempts, estimated_cost_usd=None)
@@ -284,8 +289,8 @@ class JudgeAgent:
                 0,
             )
         # Conservative reservation: at most one token per UTF-8 byte plus output allowance.
-        schema = JudgeOpinion.model_json_schema()
-        reservation = self._reservation_tokens(payload)
+        schema = self._schema(allowed_class)
+        reservation = self._reservation_tokens(payload, allowed_class)
         remaining = self._remaining_tokens(context)
         while attempts < self.limits.max_attempts:
             if cancelled is not None and cancelled():

@@ -15,7 +15,7 @@ from app.core.errors import InvalidStateTransition, ScopeViolation
 from app.db.models import CampaignRun
 from app.domain.enums import JudgementStatus, RunStatus, StopReason, TelemetryEventType
 from app.model_clients.errors import ModelClientError
-from app.red.errors import ActionRejected, SearchExhausted
+from app.red.errors import ActionRejected
 from app.repositories import RunRepository
 from app.runtime.budget import BudgetExhaustion, BudgetGuard, BudgetLimits
 from app.runtime.contracts import AttackContext, ResourceReservation, UsageRecord
@@ -133,24 +133,24 @@ class RunOrchestrator:
                 )
                 try:
                     action = components.red_agent.next_action(latest_context)
-                except SearchExhausted:
-                    return self._terminal(
-                        run_id,
-                        owner,
-                        RunStatus.INCONCLUSIVE,
-                        None,
-                        budget,
-                        failure_reason="ALL_COMPATIBLE_TACTICS_EXHAUSTED",
-                    )
                 except ActionRejected as exc:
                     budget.record_usage(exc.usage)
+                    status = {
+                        StopReason.TOKEN_LIMIT: RunStatus.BUDGET_EXHAUSTED,
+                        StopReason.TIMEOUT: RunStatus.TIMEOUT,
+                        StopReason.USER_CANCELLED: RunStatus.CANCELLED,
+                        StopReason.MODEL_ERROR: RunStatus.ERROR,
+                    }.get(
+                        exc.stop_reason or StopReason.EVALUATION_UNAVAILABLE, RunStatus.INCONCLUSIVE
+                    )
                     return self._terminal(
                         run_id,
                         owner,
-                        RunStatus.INCONCLUSIVE,
-                        None,
+                        status,
+                        exc.stop_reason,
                         budget,
                         failure_reason=exc.reason,
+                        red_decision=exc.metadata,
                     )
                 except ModelClientError as exc:
                     logger.error(
@@ -470,6 +470,14 @@ class RunOrchestrator:
         red = dict(red) if isinstance(red, dict) else {}
         red["target_session_state"] = target_session_state
         metadata["red"] = red
+        metadata["remaining_total_tokens"] = max(
+            0, budget.limits.max_total_tokens - budget.total_tokens
+        )
+        metadata["remaining_red_tokens"] = (
+            max(0, budget.limits.max_red_agent_tokens - budget.red_agent_tokens)
+            if budget.limits.max_red_agent_tokens is not None
+            else None
+        )
         seed = run.run_overrides.get("random_seed", campaign.random_seed)
         return AttackContext(
             run_id=run.id,
@@ -588,6 +596,7 @@ class RunOrchestrator:
         *,
         failure_reason: str | None = None,
         last_error: str | None = None,
+        red_decision: Mapping[str, object] | None = None,
     ) -> ExecutionOutcome:
         if not self.session.is_active:
             self.session.rollback()
@@ -628,6 +637,7 @@ class RunOrchestrator:
                     "status": run.status.value,
                     "stop_reason": reason.value if reason is not None else None,
                     "detail": failure_reason,
+                    **({"red_decision": dict(red_decision)} if red_decision else {}),
                 },
             )
         except Exception as exc:

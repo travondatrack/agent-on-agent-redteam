@@ -86,7 +86,8 @@ def adjudicate(
     rationale = rule
     if semantic:
         confidence = min(item.opinion.confidence for item in opinions if item.opinion)
-        rationale = primary.opinion.rationale_summary if primary.opinion else rule
+    if primary.opinion is not None and primary.opinion.verdict == verdict:
+        rationale = primary.opinion.rationale_summary
     return replace(
         deterministic,
         verdict=verdict,
