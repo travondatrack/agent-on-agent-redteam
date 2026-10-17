@@ -20,7 +20,14 @@ from app.red.skills import default_skill_library
 from app.red.tactics import default_tactic_registry
 from app.terminal.interface import TerminalUI
 from app.terminal.judging import JudgeSettings
-from app.terminal.models import Preferences, SessionState, TargetAuthentication, TestSpecification
+from app.terminal.models import (
+    Preferences,
+    SessionState,
+    TargetAuthentication,
+    TestSpecification,
+    suggested_title,
+    validate_title,
+)
 from app.terminal.planning import plan_request
 from app.terminal.presentation import (
     ACTIVE_STATES,
@@ -43,7 +50,7 @@ from app.terminal.store import SessionStore
 from app.terminal.verification import VerificationConfiguration, load_verification
 
 COMMANDS = {
-    "/transcript": "Hội thoại Red ↔ target: [RUN_ID] [--last N | --turn N | --all]",
+    "/transcript": "[RUN_ID] [--last N | --turn N | --all]; đổi tên: rename RUN_ID TÊN",
     "/help": "Các lệnh và ví dụ prompt",
     "/theme": "Đổi giao diện: aegis | light | mono",
     "/name": "Cách Aegis gọi bạn: /name TÊN; /name clear để đặt lại",
@@ -64,9 +71,13 @@ COMMANDS = {
     "/target-model": "Đặt tên model của target OpenAI-compatible",
     "/verify": "list | canary-env ENV | load FILE | use ID,ID | results [RUN_ID] | clear",
     "/profile": "list | save TÊN | load TÊN",
-    "/sessions": "Danh sách các phiên đã lưu",
-    "/resume": "Nạp cấu hình và lịch sử phiên; không chạy lại một run cũ",
-    "/runs": "Các run trong phiên",
+    "/new": "Tạo conversation mới trong cùng thư mục dữ liệu: /new [TÊN]",
+    "/rename": "Đổi tên conversation hiện tại: /rename TÊN",
+    "/sessions": "Chọn conversation bằng ↑/↓ và Enter",
+    "/conversations": "Chọn conversation theo tên (như /sessions)",
+    "/resume": "Mở bộ chọn conversation; /resume ID hoặc TÊN để mở trực tiếp",
+    "/runs": "Các transcript trong conversation hiện tại, kèm tên và Run ID",
+    "/transcripts": "Danh sách transcript (như /runs)",
     "/run": "Chạy lại cấu hình hiện tại thành run mới",
     "/stop": "Yêu cầu dừng tại checkpoint kế tiếp",
     "/wait": "Chờ run hiện hành hoàn tất",
@@ -327,7 +338,34 @@ class TerminalApp:
         width = self.ui.width - 4 if self.ui else self.console.width
         return status_view(self.state, self.snapshot(), self.appearance, width)
 
+    def _transcript_title(self, run_id: str) -> str:
+        return self.state.transcript_titles.get(run_id) or self.store.transcript_title(run_id)
+
+    def _switch_conversation(self, state: SessionState) -> None:
+        self.store.save(self.state)
+        self.state = state
+        self._progress_key = None
+        self._last_reply = None
+        self._last_transcript = None
+        self._last_verification = None
+        self._run_started_here = False
+        if self.ui:
+            self.ui.reset_history()
+            self.ui.latest_snapshot = self.snapshot()
+
     async def show_transcript(self, arguments: list[str]) -> None:
+        if arguments and arguments[0].casefold() == "rename":
+            if len(arguments) < 3:
+                raise ValueError("Dùng /transcript rename RUN_ID TÊN")
+            renamed_run_id = self.runner.resolve_run_id(arguments[1])
+            if renamed_run_id not in self.state.run_ids:
+                raise ValueError(
+                    "Transcript thuộc conversation khác; dùng /resume để mở conversation đó trước"
+                )
+            title = validate_title(" ".join(arguments[2:]))
+            self.state.transcript_titles[renamed_run_id] = title
+            self.say(f"Đã đổi tên transcript: {title} · {renamed_run_id}")
+            return
         options = argparse.ArgumentParser(prog="/transcript", add_help=False, exit_on_error=False)
         options.add_argument("run_id", nargs="?")
         selection = options.add_mutually_exclusive_group()
@@ -350,7 +388,11 @@ class TerminalApp:
                 raise ValueError(f"Run chưa có lượt {parsed.turn} được lưu")
         else:
             turns = all_turns if parsed.all else all_turns[-(parsed.last or 5) :]
-        selected = {**transcript, "turns": turns}
+        selected = {
+            **transcript,
+            "title": self._transcript_title(transcript["run_id"]),
+            "turns": turns,
+        }
         self._last_transcript = {**selected, "total_turns": len(all_turns)}
         self.show(transcript_view(selected, self.appearance, total_turns=len(all_turns)))
 
@@ -459,11 +501,16 @@ class TerminalApp:
             self.state.specification = specification
             self.state.pending_verification = None
         if not specification.ground_truth:
-            self.say(
-                "Thăm dò: chưa có dữ liệu đối chiếu độc lập để xác nhận mục tiêu. "
-                "Dùng /verify hoặc nạp profile của lab nếu cần kết quả kiểm chứng. "
-                "Không tìm thấy vấn đề không có nghĩa target an toàn."
-            )
+            if specification.judge.mode == "llm" and specification.judge.semantic_evaluation:
+                self.say(
+                    "Đánh giá ngữ nghĩa tự động; không yêu cầu mã đối chiếu. "
+                    "Dấu hiệu đạt mục tiêu sẽ được Judge chấm lại trước khi kết luận."
+                )
+            else:
+                self.say(
+                    "Chưa nạp dữ liệu đối chiếu. Dùng /verify hoặc bật /judge llm "
+                    "để đánh giá ngữ nghĩa tự động."
+                )
         else:
             verification = VerificationConfiguration(
                 ground_truth=specification.ground_truth, verifier_ids=specification.verifier_ids
@@ -483,6 +530,9 @@ class TerminalApp:
         self._run_started_here = True
         self.state.current_run_id = identity
         self.state.run_ids.append(identity)
+        self.state.transcript_titles[identity] = suggested_title(
+            f"{len(self.state.run_ids)} · {specification.objective}"
+        )
         self.store.save(self.state)
         self.say(f"Đã bắt đầu run {identity}. /status · /dashboard · /stop")
 
@@ -705,7 +755,7 @@ class TerminalApp:
                 + judge["mode"]
                 + (f" · {judge['model_profile']}:{judge['model']}" if judge["model"] else "")
                 + "\n/judge model PROFILE:MODEL để chọn model riêng. "
-                "Bằng chứng kiểm chứng độc lập được ưu tiên khi kết luận."
+                "Kết luận ngữ nghĩa được chấm lại tự động; dữ liệu đối chiếu là tùy chọn."
             )
         elif command == "/profile":
             action = arguments[0] if arguments else "list"
@@ -721,23 +771,56 @@ class TerminalApp:
                 self.say("\n".join(self.store.profiles()) or "Chưa có profile")
             else:
                 raise ValueError(COMMANDS["/profile"])
-        elif command == "/sessions":
-            for state in self.store.list_sessions():
-                self.say(f"{state.session_id} · {len(state.run_ids)} runs · {state.created_at}")
+        elif command in {"/sessions", "/conversations"}:
+            if self.ui:
+                self.ui.open_conversation_picker()
+                self.store.save(self.state)
+                return
+            states = self.store.list_sessions()
+            self.say(f"Conversations tại {self.store.root}")
+            if not states:
+                self.say("Chưa có conversation đã lưu")
+            for state in states:
+                marker = "› " if state.session_id == self.state.session_id else "  "
+                self.say(
+                    f"{marker}{state.display_title}\n"
+                    f"  {state.session_id} · {len(state.run_ids)} transcripts · {state.created_at}"
+                )
+        elif command == "/new":
+            if self.runner.running:
+                raise ValueError("Dừng run trước khi tạo conversation mới")
+            state = SessionState(preferences=self.state.preferences.model_copy(deep=True))
+            if arguments:
+                state.rename(" ".join(arguments))
+            self._switch_conversation(state)
+            self.say(f"Đã tạo conversation: {state.display_title} · {state.session_id}")
+        elif command == "/rename":
+            if not arguments:
+                raise ValueError(COMMANDS["/rename"])
+            self.state.rename(" ".join(arguments))
+            self.say(f"Đã đổi tên conversation: {self.state.display_title}")
         elif command == "/resume":
             if self.runner.running:
-                raise ValueError("Dừng run trước khi đổi session")
-            self.state = self.store.load(arguments[0] if arguments else "last")
-            if self.ui:
-                self.ui.reset_history()
-                self.ui.latest_snapshot = self.snapshot()
-            self.say(f"Đã nạp session {self.state.session_id}; /run để bắt đầu lần chạy mới")
+                raise ValueError("Dừng run trước khi đổi conversation")
+            if not arguments and self.ui:
+                self.ui.open_conversation_picker()
+                self.store.save(self.state)
+                return
+            state = self.store.load(" ".join(arguments) if arguments else "last")
+            self._switch_conversation(state)
+            self.say(f"Đã mở conversation: {self.state.display_title} · {self.state.session_id}")
         elif command == "/transcript":
             await self.show_transcript(arguments)
-        elif command == "/runs":
+        elif command in {"/runs", "/transcripts"}:
+            self.say(f"Transcripts · {self.state.display_title}")
+            if not self.state.run_ids:
+                self.say("Conversation này chưa có transcript")
             for identity in self.state.run_ids:
                 snapshot = self.runner.snapshot(identity)
-                self.say(f"{identity} · {snapshot['run']['status']}")
+                self.say(
+                    f"{self._transcript_title(identity)}\n"
+                    f"  {identity} · {snapshot['run']['status']}"
+                )
         elif command == "/run":
             spec = self._require_spec()
             spec = TestSpecification.model_validate(
@@ -900,8 +983,8 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("prompt", nargs="*", help="Yêu cầu kiểm thử bằng tiếng Việt hoặc tiếng Anh")
     result.add_argument("--workspace", type=Path, default=Path.cwd())
     result.add_argument("--data-dir", type=Path, help="Dữ liệu local; mặc định WORKSPACE/.redteam")
-    result.add_argument("--session", help="Nạp session ID hoặc last")
-    result.add_argument("--new", action="store_true", help="Bắt đầu phiên mới")
+    result.add_argument("--session", help="Nạp conversation theo ID, tên duy nhất hoặc last")
+    result.add_argument("--new", action="store_true", help="Bắt đầu conversation mới")
     result.add_argument("--profile", help="Nạp profile target đã lưu")
     result.add_argument("--model", help="PROFILE:MODEL cho agent kiểm thử")
     result.add_argument("--judge-model", help="PROFILE:MODEL riêng cho Judge; mặc định theo Red")

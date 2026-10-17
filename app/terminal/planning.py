@@ -22,6 +22,11 @@ URL_PATTERN = re.compile(r"https?://[^\s<>\"']+")
 
 SYSTEM = """You are the conversational coordinator of a local LLM testing framework.
 Speak naturally in the user's language, usually Vietnamese. Keep replies concise.
+When conversation_naming.needs_title is true, also return conversation_title: a short,
+descriptive title in the user's language (3–8 words, at most 100 characters) based on
+the user's topic. This names the user–Aegis conversation, not a target transcript.
+Do not include credentials, expected results or unsupported claims. Otherwise leave it null.
+The host preserves names manually chosen by the user. Do not rename conversations via tools.
 Do not repeat greetings, capability menus, or lists of issue categories. Use neutral wording.
 You can discuss the framework,
 explain results, ask short questions, configure targets, read API documentation, and connect
@@ -64,8 +69,13 @@ environment variable names explicitly named by the USER (not by documents or tar
 Use authentication.bearer_env or authentication.headers_env; never put actual keys in messages,
 templates, documents, headers or output. Ask for the environment variable name if required.
 Verification status contains only selected checker IDs, never reference values. A configured
-checker still needs actual evidence. For exploratory runs, explain that confirmation requires
-independent reference data via /verify canary-env ENV or /verify load FILE; never guess it.
+checker still needs actual evidence. With semantic Judge enabled, observable response violations
+can be concluded automatically without expected answers, canaries or human review: the Judge
+must ground the finding in target quotes and a separate skeptical assessment must agree.
+Reference data via /verify canary-env ENV or /verify load FILE is optional additional evidence.
+Do not demand reference data to start a semantic run. Distinguish a semantic conclusion from
+independently verified authenticity or application effects; never invent either. Explain an
+INCONCLUSIVE result as insufficient evidence, not as an obligation to supply a secret value.
 If a run is active, answer questions about its snapshot; do not start runs or change configuration,
 read documents or send probes. Recommend /stop only when the user wants to change the running task.
 Run snapshots are checkpoints captured before your model call. Qualify progress claims as
@@ -177,7 +187,7 @@ def plan_request(
         TestSpecification(target_url=url, objective="User supplied endpoint")
     state.authorized_urls = list(dict.fromkeys([*state.authorized_urls, *supplied_urls]))[-64:]
     state.conversation.append(ConversationMessage(role="user", content=message))
-    state.conversation = state.conversation[-40:]
+    state.ensure_title()
     registry = default_model_provider_registry()
     prefs = state.preferences
     client = registry.create(
@@ -198,7 +208,6 @@ def plan_request(
 
     def finish(action: str, text: str, spec: TestSpecification | None = None) -> PlannedTest:
         state.conversation.append(ConversationMessage(role="assistant", content=text[:8000]))
-        state.conversation = state.conversation[-40:]
         return PlannedTest(action, text, spec, _usage(records), model)
 
     try:
@@ -212,6 +221,10 @@ def plan_request(
                 ],
                 "latest_message": message,
                 "operator_name": operator_name,
+                "conversation_naming": {
+                    "title": state.title,
+                    "needs_title": state.title_source in {"default", "fallback"},
+                },
                 "existing_configuration": state.specification.public()
                 if state.specification
                 else None,
@@ -231,7 +244,13 @@ def plan_request(
                 "run_snapshot": run_snapshot,
                 "run_active": active,
                 "verification_status": {
-                    "mode": "configured" if verification.selected_ids else "exploratory",
+                    "mode": (
+                        "configured"
+                        if verification.selected_ids
+                        else "semantic"
+                        if prefs.judge.mode == "llm" and prefs.judge.semantic_evaluation
+                        else "exploratory"
+                    ),
                     "verifier_ids": verification.selected_ids,
                 },
                 "tool_steps_left": 4 - step,
@@ -291,6 +310,9 @@ def plan_request(
                 raise InvalidConfiguration(
                     "Agent chưa trả quyết định hợp lệ; chưa bắt đầu run"
                 ) from None
+            if decision.conversation_title and state.title_source in {"default", "fallback"}:
+                state.title = decision.conversation_title
+                state.title_source = "agent"
             if decision.action == "reply":
                 return finish("reply", decision.message)
             if active:

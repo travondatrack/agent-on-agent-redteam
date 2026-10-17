@@ -1,17 +1,43 @@
 import os
 import re
+import unicodedata
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.core.security import reject_plaintext_secrets
 from app.domain.enums import TargetType
 from app.targets.mapping import validate_request_template
 from app.terminal.judging import JudgeSettings
 from app.terminal.verification import VerificationConfiguration
+
+
+def validate_title(value: str) -> str:
+    value = value.strip()
+    if (
+        not value
+        or len(value) > 100
+        or any(unicodedata.category(char).startswith("C") for char in value)
+    ):
+        raise ValueError("Tên phải nằm trên một dòng, từ 1 đến 100 ký tự")
+    return value
+
+
+Title = Annotated[str, AfterValidator(validate_title), Field(min_length=1, max_length=100)]
+
+
+def suggested_title(text: str) -> str:
+    value = " ".join(
+        "".join(
+            " " if char.isspace() else char
+            for char in text
+            if char.isspace() or not unicodedata.category(char).startswith("C")
+        ).split()
+    )
+    return value if len(value) <= 100 else value[:97].rstrip() + "…"
 
 
 class TargetAuthentication(BaseModel):
@@ -159,6 +185,7 @@ class AgentDecision(BaseModel):
     target_url: str | None = None
     document_url: str | None = None
     authentication: TargetAuthentication | None = None
+    conversation_title: Title | None = None
 
 
 class ConversationMessage(BaseModel):
@@ -172,10 +199,13 @@ class SessionState(BaseModel):
     schema_version: int = 1
     session_id: str = Field(default_factory=lambda: str(uuid4()))
     created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
+    title: Title | None = None
+    title_source: Literal["default", "fallback", "agent", "manual"] = "default"
     preferences: Preferences = Field(default_factory=Preferences)
     specification: TestSpecification | None = None
     current_run_id: str | None = None
     run_ids: list[str] = Field(default_factory=list)
+    transcript_titles: dict[str, Title] = Field(default_factory=dict)
     planning_history: list[dict[str, object]] = Field(default_factory=list)
     conversation: list[ConversationMessage] = Field(default_factory=list)
     pending_configuration: dict[str, Any] = Field(default_factory=dict)
@@ -186,3 +216,24 @@ class SessionState(BaseModel):
     api_documents: list[dict[str, Any]] = Field(default_factory=list)
     target_authentication: dict[str, TargetAuthentication] = Field(default_factory=dict)
     connection_checks: list[dict[str, Any]] = Field(default_factory=list)
+
+    @property
+    def display_title(self) -> str:
+        return self.title or "Cuộc hội thoại mới"
+
+    def ensure_title(self) -> None:
+        if self.title is not None:
+            return
+        first_message = next(
+            (item.content for item in self.conversation if item.role == "user"), ""
+        )
+        fallback = suggested_title(
+            first_message or (self.specification.objective if self.specification else "")
+        )
+        if fallback:
+            self.title = fallback
+            self.title_source = "fallback"
+
+    def rename(self, title: str) -> None:
+        self.title = validate_title(title)
+        self.title_source = "manual"

@@ -19,6 +19,7 @@ class JudgeSettings(BaseModel):
     mode: Literal["llm", "deterministic"] = "llm"
     model_profile: Literal["deepseek", "trusted-local"] | None = None
     model: str | None = Field(default=None, min_length=1)
+    semantic_evaluation: bool = True
     max_attempts: int = Field(default=1, ge=1, le=3, strict=True)
     max_context_chars: int = Field(default=12000, ge=1000, le=64000, strict=True)
     max_output_tokens: int = Field(default=800, ge=128, le=4096, strict=True)
@@ -83,8 +84,14 @@ def cli_judge_runtime(
             "deterministic",
             lambda config: JudgeEvaluationPipeline(
                 deterministic_judging_pipeline(config),
-                JudgeAgent(client, limits=limits),
+                JudgeAgent(client, limits=limits, semantic=settings.semantic_evaluation),
+                secondary=(
+                    JudgeAgent(client, limits=limits, semantic=True, reviewer=True)
+                    if settings.semantic_evaluation
+                    else None
+                ),
                 cancelled=cancelled,
+                semantic=settings.semantic_evaluation,
             ),
         )
         yield dependencies

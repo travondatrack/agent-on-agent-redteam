@@ -325,6 +325,7 @@ class LocalRunner:
                 "results": judgement["verifier_results"],
                 "evidence_refs": judgement["evidence_refs"],
                 "judge": judgement["evaluation"].get("judge"),
+                "secondary_judge": judgement["evaluation"].get("secondary_judge"),
                 "adjudication": judgement["evaluation"].get("adjudication"),
             }
 

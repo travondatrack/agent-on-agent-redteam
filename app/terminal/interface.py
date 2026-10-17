@@ -4,7 +4,9 @@ import asyncio
 import os
 import threading
 import time
+import unicodedata
 from collections.abc import Callable, Iterable
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from prompt_toolkit import Application
@@ -38,6 +40,7 @@ from pydantic import ValidationError
 from rich.console import Group, RenderableType
 
 from app.model_clients.errors import ModelCancelledError
+from app.terminal.models import SessionState
 from app.terminal.presentation import (
     ACTIVE_STATES,
     ansi_view,
@@ -95,6 +98,30 @@ class CommandCompleter(Completer):
                 if choice.startswith(word):
                     yield Completion(choice, start_position=-len(word))
 
+        elif text.startswith("/resume "):
+            word = text[len("/resume ") :]
+            for state in self.host.store.list_sessions():
+                if (
+                    state.session_id.startswith(word)
+                    or word.casefold() in state.display_title.casefold()
+                ):
+                    yield Completion(
+                        state.session_id,
+                        start_position=-len(word),
+                        display=state.display_title,
+                        display_meta=state.session_id[:8] + f" · {len(state.run_ids)} transcripts",
+                    )
+        elif text.startswith("/transcript rename "):
+            word = text[len("/transcript rename ") :]
+            if " " not in word:
+                for identity in self.host.state.run_ids:
+                    if identity.startswith(word):
+                        yield Completion(
+                            identity,
+                            start_position=-len(word),
+                            display_meta=self.host._transcript_title(identity),
+                        )
+
 
 class TranscriptControl(FormattedTextControl):
     def __init__(self, scroll: Callable[[int], None], **kwargs: Any) -> None:
@@ -121,6 +148,11 @@ class TerminalUI:
         ]
         self.latest_snapshot: dict[str, Any] | None = host.snapshot()
         self.dashboard_open = False
+        self.conversation_picker_open = False
+        self._conversation_states: list[SessionState] = []
+        self._conversation_matches: list[SessionState] = []
+        self._conversation_index = 0
+        self._conversation_scroll = 0
         self.busy = False
         self.phase = "Sẵn sàng"
         self.started = 0.0
@@ -169,6 +201,32 @@ class TerminalUI:
             get_vertical_scroll=self.vertical_scroll,
             style="class:body",
         )
+        self.conversation_search = TextArea(
+            height=1,
+            multiline=False,
+            prompt="  Tìm tên hoặc ID › ",
+            style="class:composer",
+        )
+        self.conversation_search.buffer.on_text_changed += self._filter_conversations
+        self.conversation_list = Window(
+            FormattedTextControl(
+                self.conversation_rows,
+                get_cursor_position=self.conversation_cursor,
+            ),
+            wrap_lines=False,
+            always_hide_cursor=True,
+            get_vertical_scroll=self.conversation_scroll,
+            height=Dimension(min=2),
+        )
+        picker = HSplit(
+            [
+                Window(FormattedTextControl(self.conversation_heading), height=3),
+                self.conversation_search,
+                Window(height=1, char="─", style="class:divider"),
+                self.conversation_list,
+                Window(FormattedTextControl(self.conversation_details), height=2),
+            ]
+        )
         composer = HSplit(
             [
                 Window(height=1, char="─", style="class:input-border"),
@@ -185,9 +243,19 @@ class TerminalUI:
             [
                 Window(FormattedTextControl(self.header), height=2, style="class:header"),
                 Window(height=1, char="─", style="class:divider"),
-                self.body,
+                ConditionalContainer(
+                    self.body, filter=Condition(lambda: not self.conversation_picker_open)
+                ),
+                ConditionalContainer(
+                    picker, filter=Condition(lambda: self.conversation_picker_open)
+                ),
                 Window(FormattedTextControl(self.status), height=1, style="class:status"),
-                ConditionalContainer(composer, filter=Condition(lambda: not self.dashboard_open)),
+                ConditionalContainer(
+                    composer,
+                    filter=Condition(
+                        lambda: not self.dashboard_open and not self.conversation_picker_open
+                    ),
+                ),
                 Window(FormattedTextControl(self.hints), height=1, style="class:hints"),
             ]
         )
@@ -261,6 +329,10 @@ class TerminalUI:
                 ),
                 "scrollbar.background": f"bg:{colors.surface}",
                 "scrollbar.button": f"bg:{colors.border}",
+                "picker.title": f"bold {colors.foreground}",
+                "picker.meta": colors.muted,
+                "picker.selected": f"bg:{colors.surface} {colors.accent} bold",
+                "picker.selected-meta": f"bg:{colors.surface} {colors.secondary}",
             }
         )
         self._style_key = theme
@@ -276,7 +348,11 @@ class TerminalUI:
             ("", " " * gap),
             ("class:muted", right + "\n"),
             ("class:muted", "  " + workspace),
-            ("class:secondary", "   /   " + ("dashboard" if self.dashboard_open else "hội thoại")),
+            (
+                "class:secondary",
+                "   /   "
+                + clean(self.host.state.display_title, max(8, self.width - len(workspace) - 12)),
+            ),
         ]
 
     def status(self) -> StyleAndTextTuples:
@@ -312,7 +388,9 @@ class TerminalUI:
         ]
 
     def hints(self) -> StyleAndTextTuples:
-        if self.dashboard_open:
+        if self.conversation_picker_open:
+            text = "  ↑/↓ chọn · Enter mở · Gõ để tìm · PageUp/PageDown · Esc quay lại"
+        elif self.dashboard_open:
             text = "  q / Esc trở lại   ·   PageUp/PageDown cuộn   ·   dữ liệu theo checkpoint"
         elif self.width < 82:
             text = "  Enter gửi · Ctrl+J xuống dòng · F2 dashboard · / lệnh"
@@ -322,6 +400,130 @@ class TerminalUI:
                 "cuộn   ·   Ctrl+C dừng   ·   / lệnh"
             )
         return [("class:muted", text)]
+
+    @staticmethod
+    def _conversation_search_key(value: str) -> str:
+        return "".join(
+            char
+            for char in unicodedata.normalize("NFKD", value.casefold().replace("đ", "d"))
+            if not unicodedata.combining(char)
+        )
+
+    def _filter_conversations(self, _: object = None) -> None:
+        selected = (
+            self._conversation_matches[self._conversation_index].session_id
+            if self._conversation_matches
+            else None
+        )
+        query = self._conversation_search_key(self.conversation_search.text.strip())
+        self._conversation_matches = [
+            state
+            for state in self._conversation_states
+            if query in self._conversation_search_key(state.display_title)
+            or query in state.session_id.casefold()
+        ]
+        self._conversation_index = next(
+            (
+                index
+                for index, state in enumerate(self._conversation_matches)
+                if state.session_id == selected
+            ),
+            0,
+        )
+        self._conversation_scroll = 0
+        self.application.invalidate()
+
+    def conversation_heading(self) -> StyleAndTextTuples:
+        return [
+            ("class:accent bold", "  MỞ CONVERSATION\n"),
+            (
+                "class:muted",
+                f"  {len(self._conversation_matches)}/{len(self._conversation_states)}"
+                " conversations"
+                " · Mới tạo trước\n",
+            ),
+            ("class:muted", "  " + clean(self.host.store.root, self.width - 4)),
+        ]
+
+    def conversation_rows(self) -> StyleAndTextTuples:
+        if not self._conversation_matches:
+            return [("class:muted", "  Không tìm thấy conversation phù hợp.")]
+        rows: StyleAndTextTuples = []
+        width = max(12, self.width - 6)
+        for index, state in enumerate(self._conversation_matches):
+            selected = index == self._conversation_index
+            title_style = "class:picker.selected" if selected else "class:picker.title"
+            meta_style = "class:picker.selected-meta" if selected else "class:picker.meta"
+            title = clean(state.display_title)
+            if get_cwidth(title) > width:
+                while get_cwidth(title) > width - 1:
+                    title = title[:-1]
+                title += "…"
+            title += " " * max(0, width - get_cwidth(title))
+            try:
+                created = (
+                    datetime.fromisoformat(state.created_at).astimezone().strftime("%d/%m/%Y %H:%M")
+                )
+            except ValueError:
+                created = clean(state.created_at, 16)
+            current = " · Đang mở" if state.session_id == self.host.state.session_id else ""
+            meta = f"{created} · {len(state.run_ids)} transcripts{current} · {state.session_id[:8]}"
+            meta = meta[:width].ljust(width)
+            rows.extend(
+                [
+                    (title_style, ("  › " if selected else "    ") + title + "\n"),
+                    (meta_style, "    " + meta + "\n"),
+                    ("", "\n"),
+                ]
+            )
+        return rows
+
+    def conversation_cursor(self) -> Point:
+        return Point(x=0, y=self._conversation_index * 3)
+
+    def conversation_scroll(self, window: Window) -> int:
+        height = window.render_info.window_height if window.render_info else 12
+        selected = self._conversation_index * 3
+        if selected < self._conversation_scroll:
+            self._conversation_scroll = selected
+        elif selected + 2 > self._conversation_scroll + height:
+            self._conversation_scroll = max(0, selected + 2 - height)
+        return self._conversation_scroll
+
+    def conversation_details(self) -> StyleAndTextTuples:
+        if not self._conversation_matches:
+            return []
+        state = self._conversation_matches[self._conversation_index]
+        return [("class:muted", f"  ID {state.session_id}")]
+
+    def open_conversation_picker(self) -> None:
+        self._conversation_states = self.host.store.list_sessions()
+        self._conversation_matches = []
+        self._conversation_index = 0
+        self.conversation_search.buffer.reset()
+        self._filter_conversations()
+        self._conversation_index = next(
+            (
+                index
+                for index, state in enumerate(self._conversation_matches)
+                if state.session_id == self.host.state.session_id
+            ),
+            0,
+        )
+        self.conversation_picker_open = True
+        self.application.layout.focus(self.conversation_search)
+        self.refresh()
+
+    def close_conversation_picker(self) -> None:
+        self.conversation_picker_open = False
+        self.application.layout.focus(self.body if self.dashboard_open else self.input)
+        self.refresh()
+
+    def move_conversation(self, offset: int) -> None:
+        self._conversation_index = max(
+            0, min(len(self._conversation_matches) - 1, self._conversation_index + offset)
+        )
+        self.application.invalidate()
 
     def body_text(self) -> StyleAndTextTuples:
         key = (
@@ -484,6 +686,9 @@ class TerminalUI:
         self.application.invalidate()
 
     async def interrupt(self) -> None:
+        if self.conversation_picker_open:
+            self.close_conversation_picker()
+            return
         if self.dashboard_open:
             self.close_dashboard()
             return
@@ -513,8 +718,41 @@ class TerminalUI:
 
     def bindings(self) -> KeyBindings:
         bindings = KeyBindings()
+        picker_open = Condition(lambda: self.conversation_picker_open)
+        composer_open = Condition(
+            lambda: not self.dashboard_open and not self.conversation_picker_open
+        )
 
-        @bindings.add("enter", filter=Condition(lambda: not self.dashboard_open))
+        @bindings.add("up", filter=picker_open, eager=True)
+        def previous_conversation(event: KeyPressEvent) -> None:
+            self.move_conversation(-1)
+
+        @bindings.add("down", filter=picker_open, eager=True)
+        def next_conversation(event: KeyPressEvent) -> None:
+            self.move_conversation(1)
+
+        @bindings.add("enter", filter=picker_open, eager=True)
+        def open_selected_conversation(event: KeyPressEvent) -> None:
+            if self._conversation_matches:
+                identity = self._conversation_matches[self._conversation_index].session_id
+                self.close_conversation_picker()
+                self.enqueue("/resume " + identity)
+
+        @bindings.add("escape", filter=picker_open, eager=True)
+        def cancel_conversation_picker(event: KeyPressEvent) -> None:
+            self.close_conversation_picker()
+
+        @bindings.add("pageup", filter=picker_open, eager=True)
+        def previous_conversation_page(event: KeyPressEvent) -> None:
+            height = self.conversation_list.render_info
+            self.move_conversation(-max(1, height.window_height // 3 if height else 4))
+
+        @bindings.add("pagedown", filter=picker_open, eager=True)
+        def next_conversation_page(event: KeyPressEvent) -> None:
+            height = self.conversation_list.render_info
+            self.move_conversation(max(1, height.window_height // 3 if height else 4))
+
+        @bindings.add("enter", filter=composer_open)
         def submit(event: KeyPressEvent) -> None:
             buffer = self.input.buffer
             if buffer.complete_state and buffer.complete_state.current_completion:
@@ -529,8 +767,8 @@ class TerminalUI:
                 buffer.reset()
                 self.enqueue(line)
 
-        @bindings.add("c-j", filter=Condition(lambda: not self.dashboard_open))
-        @bindings.add("escape", "enter", filter=Condition(lambda: not self.dashboard_open))
+        @bindings.add("c-j", filter=composer_open)
+        @bindings.add("escape", "enter", filter=composer_open)
         def newline(event: KeyPressEvent) -> None:
             self.input.buffer.insert_text("\n")
 
@@ -540,28 +778,30 @@ class TerminalUI:
 
         @bindings.add("c-d")
         def leave(event: KeyPressEvent) -> None:
-            if self.input.text and not self.dashboard_open:
+            if self.conversation_picker_open:
+                self.close_conversation_picker()
+            elif self.input.text and not self.dashboard_open:
                 self.input.buffer.delete()
             else:
                 event.app.create_background_task(self.request_exit())
 
-        @bindings.add("f2")
+        @bindings.add("f2", filter=~picker_open)
         def toggle_dashboard(event: KeyPressEvent) -> None:
             if self.dashboard_open:
                 self.close_dashboard()
             else:
                 self.open_dashboard()
 
-        @bindings.add("pageup")
+        @bindings.add("pageup", filter=~picker_open)
         def page_up(event: KeyPressEvent) -> None:
             self.scroll(-max(4, event.app.output.get_size().rows - 10))
 
-        @bindings.add("pagedown")
+        @bindings.add("pagedown", filter=~picker_open)
         def page_down(event: KeyPressEvent) -> None:
             self.scroll(max(4, event.app.output.get_size().rows - 10))
 
-        @bindings.add("q", filter=Condition(lambda: self.dashboard_open))
-        @bindings.add("escape", filter=Condition(lambda: self.dashboard_open))
+        @bindings.add("q", filter=Condition(lambda: self.dashboard_open) & ~picker_open)
+        @bindings.add("escape", filter=Condition(lambda: self.dashboard_open) & ~picker_open)
         def close_dashboard(event: KeyPressEvent) -> None:
             self.close_dashboard()
 

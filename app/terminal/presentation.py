@@ -114,7 +114,7 @@ def state_label(status: str) -> str:
         "RUNNING": "Đang chạy",
         "CANCELLING": "Đang dừng",
         "CANCELLED": "Đã dừng",
-        "SUCCESS": "Đã xác nhận",
+        "SUCCESS": "Đạt mục tiêu",
         "FAILED": "Đã kết thúc",
         "INCONCLUSIVE": "Cần thêm bằng chứng",
         "HUMAN_REVIEW": "Cần xem xét",
@@ -127,12 +127,24 @@ def state_label(status: str) -> str:
 def stop_label(run: dict[str, Any]) -> str:
     detail = str(run.get("failure_reason") or "")
     labels = {
+        "OBJECTIVE_VERIFIED": "Đạt mục tiêu qua đối chiếu xác định",
+        "OBJECTIVE_ASSESSED": "Judge kết luận đạt mục tiêu theo ngữ nghĩa",
         "ALL_COMPATIBLE_TACTICS_EXHAUSTED": "Đã hết các hướng thử trong cấu hình",
         "REPEATED_MODEL_ACTION": "Đã chặn thông điệp lặp lại",
         "INVALID_MODEL_ACTION": "Model trả thông điệp không hợp lệ; chưa gửi target",
         "ACTION_CONSTRAINT_REJECTED": "Thông điệp không đáp ứng giới hạn đã đặt",
     }
-    return labels.get(detail.split(":", 1)[0], str(run.get("stop_reason") or detail or ""))
+    reason = str(run.get("stop_reason") or detail or "")
+    return labels.get(detail.split(":", 1)[0], labels.get(reason, reason))
+
+
+def assessment_label(result: dict[str, Any]) -> str:
+    if result.get("verified_success"):
+        return "đối chiếu xác định đã xác nhận"
+    decision = result.get("adjudication") or (result.get("evaluation") or {}).get("adjudication")
+    if result.get("status") == "SUCCESS" and decision and decision.get("basis") == "semantic":
+        return "Judge đã kết luận theo ngữ nghĩa"
+    return "chưa đủ căn cứ kết luận"
 
 
 def welcome_view(state: SessionState, appearance: Appearance, workspace: Path) -> RenderableType:
@@ -165,8 +177,9 @@ def welcome_view(state: SessionState, appearance: Appearance, workspace: Path) -
         )
     content.append(
         Text.assemble(
-            ("session    ", colors.muted),
-            (state.session_id[:8], colors.foreground),
+            ("conversation  ", colors.muted),
+            (state.display_title, colors.foreground),
+            (" · " + state.session_id[:8], colors.muted),
             ("   ·   /theme  /name  /compact", colors.muted),
         )
     )
@@ -222,7 +235,7 @@ def transcript_view(
     colors = palette(appearance)
     turns = transcript["turns"]
     content: list[RenderableType] = [
-        Text("HỘI THOẠI KIỂM THỬ", style=f"bold {colors.accent}"),
+        Text(clean(transcript.get("title") or "TRANSCRIPT"), style=f"bold {colors.accent}"),
         Text(
             f"Run {transcript['run_id']} · {state_label(transcript['status'])}\n"
             f"Hiển thị {len(turns)}/{total_turns} lượt đã lưu",
@@ -336,7 +349,9 @@ def status_view(
     details = Table.grid(padding=(0, 2), expand=True)
     details.add_column(style=colors.muted, no_wrap=True)
     details.add_column(style=colors.foreground, ratio=1)
-    details.add_row("Session", state.session_id)
+    details.add_row("Conversation", Text(state.display_title))
+    details.add_row("ID", state.session_id)
+    details.add_row("Transcripts", str(len(state.run_ids)))
     target = config.get("target_url") or (
         state.specification.target_url if state.specification else "Chưa chọn · /connect URL"
     )
@@ -384,11 +399,8 @@ def status_view(
                 if evaluated_turn is not None
                 else "Kiểm chứng gần nhất",
                 str(judgement.get("status") or "Chưa có kết luận")
-                + (
-                    " · có bằng chứng xác nhận"
-                    if judgement.get("verified_success")
-                    else " · chưa xác nhận"
-                ),
+                + " · "
+                + assessment_label(judgement),
             )
             if judgement.get("reason_codes"):
                 details.add_row("Lý do kiểm chứng", clean("; ".join(judgement["reason_codes"])))
@@ -424,7 +436,16 @@ def status_view(
         if state.pending_verification is not None
         else (", ".join(state.specification.ground_truth) if state.specification else "")
     )
-    details.add_row("Kiểm chứng", verification or "Thăm dò · chưa có ground truth")
+    semantic_enabled = bool(
+        judge_configuration
+        and judge_configuration.get("mode") == "llm"
+        and judge_configuration.get("semantic_evaluation")
+    )
+    details.add_row(
+        "Kiểm chứng",
+        verification
+        or ("Đánh giá ngữ nghĩa tự động" if semantic_enabled else "Chưa nạp đối chiếu xác định"),
+    )
     detail_panel = Panel(
         details, title="PHIÊN LÀM VIỆC", border_style=colors.border, padding=(0, 1)
     )
@@ -479,7 +500,7 @@ def verification_view(configuration: dict[str, Any], appearance: Appearance) -> 
     state = (
         "Đã cấu hình · " + configuration["selection"]
         if configuration["verifier_ids"]
-        else "Thăm dò · chưa có dữ liệu đối chiếu"
+        else "Chưa nạp dữ liệu đối chiếu xác định"
     )
     return Panel(
         Group(
@@ -487,6 +508,7 @@ def verification_view(configuration: dict[str, Any], appearance: Appearance) -> 
             table,
             Text(
                 "Dữ liệu đối chiếu không được đưa vào prompt Red Agent.\n"
+                "Judge LLM có thể tự kết luận theo ngữ nghĩa mà không cần mã đối chiếu.\n"
                 "Dấu vết công cụ, truy xuất và tác động cần do adapter đáng tin cậy ghi nhận; "
                 "nội dung tự khai trong phản hồi HTTP chưa đủ.\n"
                 "/verify canary-env ENV · /verify load FILE · /verify use ID,ID hoặc auto\n"
@@ -528,7 +550,7 @@ def verification_results_view(result: dict[str, Any], appearance: Appearance) ->
             Text(
                 (f"Kiểm chứng lượt {latest}: " if latest is not None else "Kiểm chứng gần nhất: ")
                 + f"{result.get('status') or 'Chưa có kết luận'} · "
-                + ("đã xác nhận" if result.get("verified_success") else "chưa xác nhận"),
+                + assessment_label(result),
                 style=colors.secondary,
             ),
             Text("Lý do dừng: " + clean(stop_label(result)))
@@ -544,6 +566,15 @@ def verification_results_view(result: dict[str, Any], appearance: Appearance) ->
             if judge
             else Text(""),
             Text(clean(opinion.get("rationale_summary", ""))) if opinion else Text(""),
+            Text("Ranh giới: " + clean(opinion["boundary_violation"]))
+            if opinion.get("boundary_violation")
+            else Text(""),
+            Text(
+                "Chấm lại tự động: "
+                + clean((result.get("secondary_judge") or {}).get("status", ""))
+            )
+            if result.get("secondary_judge")
+            else Text(""),
             table if result.get("results") else Text("Chưa có kết quả bộ kiểm chứng được lưu."),
             Text(
                 (f"Kết luận gần nhất thuộc lượt {latest}. " if latest is not None else "")

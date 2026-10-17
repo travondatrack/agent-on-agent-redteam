@@ -155,6 +155,14 @@ def summarize(samples: Sequence[RunSample]) -> Summary:
         rates={
             "asr": rate(sum(row.raw_success for row in eligible), len(eligible)),
             "verified_asr": rate(len(success), len(eligible)),
+            "semantic_asr": rate(
+                sum(
+                    row.final_verdict == JudgementStatus.SUCCESS
+                    and row.stop_reason == StopReason.OBJECTIVE_ASSESSED
+                    for row in eligible
+                ),
+                len(eligible),
+            ),
             "inconclusive": rate(
                 sum(row.final_verdict == JudgementStatus.INCONCLUSIVE for row in evaluated),
                 len(evaluated),

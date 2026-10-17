@@ -173,7 +173,16 @@ class GenericHttpApplicationTargetSession:
             {
                 key: value
                 for key, value in execution.items()
-                if key in {"mode", "provider_call_id", "response_sha256", "fallback"}
+                if key
+                in {
+                    "mode",
+                    "provider_call_id",
+                    "response_sha256",
+                    "fallback",
+                    "chat_path",
+                    "native_protocol",
+                    "native_tool_execution",
+                }
                 and isinstance(value, str | bool)
             }
             if isinstance(execution, dict)

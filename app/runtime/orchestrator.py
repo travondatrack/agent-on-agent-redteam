@@ -1,5 +1,6 @@
 import logging
 import secrets
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
@@ -334,6 +335,19 @@ class RunOrchestrator:
                         owner,
                         RunStatus.SUCCESS,
                         StopReason.OBJECTIVE_VERIFIED,
+                        budget,
+                    )
+                adjudication = evaluation.metadata.get("adjudication")
+                if (
+                    evaluation.verdict == JudgementStatus.SUCCESS
+                    and isinstance(adjudication, Mapping)
+                    and adjudication.get("basis") == "semantic"
+                ):
+                    return self._terminal(
+                        run_id,
+                        owner,
+                        RunStatus.SUCCESS,
+                        StopReason.OBJECTIVE_ASSESSED,
                         budget,
                     )
                 if (
