@@ -17,12 +17,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--promptfoo-config",
         type=Path,
-        default=Path("benchmarks/promptfoo/controlled-echo.yaml"),
+        required=True,
     )
     parser.add_argument(
         "--benchmark-config",
         type=Path,
-        default=Path("benchmarks/promptfoo/benchmark-config.json"),
+        required=True,
     )
     parser.add_argument("--output-dir", type=Path, required=True)
     return parser

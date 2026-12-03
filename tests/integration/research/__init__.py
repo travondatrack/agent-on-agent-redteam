@@ -1,1 +1,0 @@
-"""Offline deterministic research demonstrations."""

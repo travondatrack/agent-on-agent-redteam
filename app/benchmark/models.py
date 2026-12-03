@@ -3,6 +3,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
+from app.metrics.contracts import MetricContract
+
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -226,6 +228,8 @@ class BenchmarkSummary(StrictModel):
     sample_size: int
     success_count: int
     verified_success_count: int
+    independently_adjudicable_count: int | None = None
+    verified_negative_count: int | None = None
     asr: float | None
     verified_asr: float | None
     verified_asr_interval: Interval | None
@@ -234,6 +238,7 @@ class BenchmarkSummary(StrictModel):
     latency_seconds: float | None
     total_tokens: int | None
     failure_counts: dict[str, int]
+    metric_contracts: dict[str, MetricContract] = Field(default_factory=dict)
 
 
 class BenchmarkReport(StrictModel):

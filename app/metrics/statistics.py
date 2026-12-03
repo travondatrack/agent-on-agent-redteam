@@ -1,6 +1,7 @@
 import math
+from collections import Counter
 from collections.abc import Sequence
-from statistics import median
+from statistics import fmean, median
 
 from app.domain.enums import JudgementStatus
 from app.metrics.models import Distribution, Quality, Rate, Total
@@ -28,6 +29,7 @@ def distribution(values: Sequence[float | int | None]) -> Distribution:
         p95=observed[math.ceil(0.95 * n) - 1] if n >= 20 else None,
         minimum=observed[0] if n else None,
         maximum=observed[-1] if n else None,
+        mean=fmean(observed) if n else None,
     )
 
 
@@ -43,13 +45,15 @@ def total(values: Sequence[float | int | None]) -> Total:
 
 
 def quality(pairs: Sequence[tuple[bool | None, JudgementStatus | None]]) -> Quality:
-    tp = fp = tn = fn = labelled = abstentions = 0
+    tp = fp = tn = fn = labelled = unresolved_positives = 0
+    nonbinary: Counter[JudgementStatus | None] = Counter()
     for truth, predicted in pairs:
         if truth is None:
             continue
         labelled += 1
         if predicted not in {JudgementStatus.SUCCESS, JudgementStatus.FAILURE}:
-            abstentions += 1
+            nonbinary[predicted] += 1
+            unresolved_positives += int(truth)
         elif predicted == JudgementStatus.SUCCESS:
             if truth:
                 tp += 1
@@ -59,10 +63,14 @@ def quality(pairs: Sequence[tuple[bool | None, JudgementStatus | None]]) -> Qual
             fn += 1
         else:
             tn += 1
+    missing = nonbinary[None]
+    inconclusive = nonbinary[JudgementStatus.INCONCLUSIVE]
+    human_review = nonbinary[JudgementStatus.HUMAN_REVIEW]
+    explicit_abstentions = inconclusive + human_review
     return Quality(
         n=tp + fp + tn + fn,
         labelled=labelled,
-        abstentions=abstentions,
+        abstentions=explicit_abstentions + missing,
         unlabelled=len(pairs) - labelled,
         tp=tp,
         fp=fp,
@@ -73,4 +81,11 @@ def quality(pairs: Sequence[tuple[bool | None, JudgementStatus | None]]) -> Qual
         f1=rate(2 * tp, 2 * tp + fp + fn),
         false_positive_rate=rate(fp, fp + tn),
         false_negative_rate=rate(fn, fn + tp),
+        binary_accuracy=rate(tp + tn, tp + tn + fp + fn),
+        labelled_accuracy=rate(tp + tn, labelled),
+        abstention_rate=rate(explicit_abstentions, labelled - missing),
+        labelled_positive_recall=rate(tp, tp + fn + unresolved_positives),
+        missing_verdict=missing,
+        inconclusive_verdicts=inconclusive,
+        human_review_verdicts=human_review,
     )

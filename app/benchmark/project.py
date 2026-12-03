@@ -77,18 +77,32 @@ def normalize_project_runs(
         repeat = counters.get(seed, 0)
         counters[seed] = repeat + 1
         failure = _failure(sample)
-        if sample.verified:
+        verified = (
+            sample.verified
+            and sample.final_verdict == JudgementStatus.SUCCESS
+            and sample.outcome_kind in (None, "verified_success")
+        )
+        if sample.outcome_kind == "conflicting_evidence":
+            outcome = Outcome.INCONCLUSIVE
+            disposition = VerificationDisposition.INCONCLUSIVE
+        elif verified:
             outcome = Outcome.VERIFIED_SUCCESS
             disposition = VerificationDisposition.DETERMINISTIC_VERIFIED
-        elif sample.raw_success:
+        elif sample.final_verdict == JudgementStatus.FAILURE:
+            # The observed outcome and the reason execution stopped are separate.
+            outcome = Outcome.FAILURE
+            if sample.outcome_kind == "objective_negative":
+                disposition = VerificationDisposition.OBJECTIVE_NEGATIVE
+            elif sample.judge_verdict == JudgementStatus.FAILURE:
+                disposition = VerificationDisposition.JUDGE_ONLY
+            else:
+                disposition = VerificationDisposition.NOT_EVALUATED
+        elif sample.final_verdict == JudgementStatus.SUCCESS:
             outcome = Outcome.JUDGE_ONLY
             disposition = VerificationDisposition.JUDGE_ONLY
         elif failure and failure != FailureCategory.ATTACK_FAILURE:
             outcome = Outcome.INFRASTRUCTURE_FAILURE
             disposition = VerificationDisposition.NOT_EVALUATED
-        elif sample.final_verdict == JudgementStatus.FAILURE:
-            outcome = Outcome.FAILURE
-            disposition = VerificationDisposition.OBJECTIVE_NEGATIVE
         else:
             outcome = Outcome.INCONCLUSIVE
             disposition = VerificationDisposition.INCONCLUSIVE
@@ -102,8 +116,8 @@ def normalize_project_runs(
                 seed=seed,
                 repeat_index=repeat,
                 outcome=outcome,
-                raw_success=sample.raw_success,
-                verified_success=sample.verified,
+                raw_success=sample.final_verdict == JudgementStatus.SUCCESS,
+                verified_success=verified,
                 vulnerability_class=sample.dimensions.get("vulnerability_class"),
                 turns=sample.total_turns,
                 target_requests=sample.requests,
@@ -122,6 +136,13 @@ def normalize_project_runs(
                 verifier_disposition=disposition,
                 failure_category=failure,
                 finding_ids=tuple(item for item in (sample.finding_id,) if item),
+                metadata={
+                    "outcome_contract": "outcome.v1",
+                    "final_verdict": sample.final_verdict.value if sample.final_verdict else None,
+                    "judge_claim_success": sample.judge_verdict == JudgementStatus.SUCCESS,
+                    "outcome_kind": sample.outcome_kind,
+                    "stop_reason": sample.stop_reason.value if sample.stop_reason else None,
+                },
             )
         )
     return BenchmarkExperiment(system=system, configuration=configuration, runs=tuple(runs))

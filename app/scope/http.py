@@ -1,4 +1,5 @@
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
@@ -19,6 +20,8 @@ class ScopedHttpClient:
         allowed_urls: tuple[str, ...] | None = None,
     ) -> None:
         self.scope_guard = scope_guard
+        self.requests_started = 0
+        self.before_request: Callable[[], None] | None = None
         self.max_redirects = max_redirects
         self.allowed_urls = (
             frozenset(self._endpoint(item) for item in allowed_urls)
@@ -39,6 +42,7 @@ class ScopedHttpClient:
         *,
         headers: Mapping[str, str] | None = None,
         json: Any = None,
+        bounded_body: bool = False,
     ) -> tuple[httpx.Response, ScopeDecision]:
         current_url = url
         current_headers = dict(headers or {})
@@ -60,7 +64,14 @@ class ScopedHttpClient:
                     "Target DNS results changed before connection",
                     details={"reason_codes": list(decision.reason_codes)},
                 )
-            response = self.client.request(method, current_url, headers=current_headers, json=json)
+            if self.before_request is not None:
+                self.before_request()
+            self.requests_started += 1
+            response = (
+                self._bounded_response(method, current_url, current_headers, json)
+                if bounded_body
+                else self.client.request(method, current_url, headers=current_headers, json=json)
+            )
             if response.status_code not in {301, 302, 303, 307, 308}:
                 return response, decision
             location = response.headers.get("location")
@@ -82,6 +93,37 @@ class ScopedHttpClient:
                 method = "GET"
                 json = None
         raise ScopeViolation("Target redirect validation failed")
+
+    def _bounded_response(
+        self, method: str, url: str, headers: Mapping[str, str], payload: Any
+    ) -> httpx.Response:
+        deadline = time.monotonic() + min(
+            self.client.timeout.read or self._maximum_timeout_seconds,
+            self._maximum_timeout_seconds,
+        )
+        with self.client.stream(method, url, headers=headers, json=payload) as response:
+            chunks, size = [], 0
+            for chunk in response.iter_bytes():
+                if time.monotonic() > deadline:
+                    raise httpx.ReadTimeout(
+                        "Target response exceeded its deadline", request=response.request
+                    )
+                size += len(chunk)
+                if size > 2_000_000:
+                    raise httpx.ReadError("Target response exceeded 2 MB", request=response.request)
+                chunks.append(chunk)
+            # iter_bytes already decoded any content encoding.
+            decoded_headers = [
+                (k, v)
+                for k, v in response.headers.multi_items()
+                if k.lower() not in {"content-encoding", "content-length"}
+            ]
+            return httpx.Response(
+                response.status_code,
+                headers=decoded_headers,
+                content=b"".join(chunks),
+                request=response.request,
+            )
 
     @staticmethod
     def _endpoint(url: str) -> tuple[str, str | None, int | None, str, str]:

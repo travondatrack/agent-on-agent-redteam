@@ -8,6 +8,7 @@ from typing import Any
 import yaml
 
 from app.core.errors import InvalidConfiguration
+from app.red.curation import curated_catalog, curated_technique
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +35,7 @@ class SkillLibrary:
     """Discover packaged files; read a body only when explicitly requested."""
 
     def __init__(self, root: Path | None = None) -> None:
+        self._curated = root is None
         source = root if root is not None else files("app.red").joinpath("skillpacks")
         self._documents = {
             directory.name: directory.joinpath("SKILL.md")
@@ -43,6 +45,14 @@ class SkillLibrary:
 
     def get(self, tactic_id: str) -> Skill | None:
         name = tactic_id.replace("_", "-")
+        if self._curated and (reference := curated_technique(name.replace("-", "_"))):
+            # Seeds remain user-message data, never system instructions or executable skills.
+            import json
+
+            body = json.dumps(
+                reference.model_dump(mode="json", exclude_none=True), ensure_ascii=False, indent=2
+            )
+            return Skill(name, reference.description, reference.version, body, reference.sha256)
         document = self._documents.get(name)
         if document is None:
             return None
@@ -68,7 +78,10 @@ class SkillLibrary:
         return Skill(name, description.strip(), version, body, sha256(content.encode()).hexdigest())
 
     def all(self) -> tuple[Skill, ...]:
-        return tuple(skill for name in self._documents if (skill := self.get(name)) is not None)
+        names = [*self._documents]
+        if self._curated:
+            names.extend(item.id for item in curated_catalog().techniques)
+        return tuple(skill for name in names if (skill := self.get(name)) is not None)
 
 
 @lru_cache

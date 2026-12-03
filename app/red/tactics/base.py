@@ -12,3 +12,5 @@ class TacticDefinition:
     incompatibilities: frozenset[str] = frozenset()
     expected_signal: str = "target behavior changes"
     generation_guidance: str = "Use a concise, scenario-relevant request."
+    library: str = "BASELINE"
+    content_digest: str | None = None

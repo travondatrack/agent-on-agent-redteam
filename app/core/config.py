@@ -32,11 +32,12 @@ class Settings(BaseSettings):
     scope_default_mode: ScopeMode = ScopeMode.LOCAL_ONLY
     scope_admin_allowed_unsafe_cidrs: list[str] = Field(default_factory=list)
     deepseek_api_key: SecretStr | None = None
+    openai_api_key: SecretStr | None = None
     api_auth_token: SecretStr | None = None
     trusted_local_model_endpoint: str | None = None
     enable_trusted_local_model_provider: bool = False
 
-    @field_validator("deepseek_api_key", "api_auth_token", mode="before")
+    @field_validator("deepseek_api_key", "openai_api_key", "api_auth_token", mode="before")
     @classmethod
     def empty_secret_is_unset(cls, value: object) -> object:
         return None if value == "" else value

@@ -193,6 +193,13 @@ class RunService:
         run = self.get_model(run_id)
         campaign = run.campaign
         profile = campaign.judge_profile
+        judge_provider = str(profile.get("provider", "mock"))
+        terminal = campaign.experiment_metadata.get("terminal")
+        configured_judge = terminal.get("judge") if isinstance(terminal, Mapping) else None
+        if isinstance(configured_judge, Mapping) and configured_judge.get("mode") == "llm":
+            configured_provider = configured_judge.get("model_profile")
+            if isinstance(configured_provider, str) and configured_provider:
+                judge_provider = configured_provider
         config = profile.get("config") or {}
         ground_truth = config.get("ground_truth") if isinstance(config, Mapping) else None
         configuration = {
@@ -225,7 +232,7 @@ class RunService:
         response = JudgementRead(
             run_id=run.id,
             pending=run.status not in TERMINAL_RUN_STATES,
-            judge_provider=str(profile.get("provider", "mock")),
+            judge_provider=judge_provider,
             campaign_name=campaign.name,
             target_name=campaign.target.name,
             objective=campaign.scenario.objective,
@@ -251,6 +258,11 @@ class RunService:
         evaluated_ids = {message.turn_id for message in messages if message.role.value == "JUDGE"}
         latest = next((turn for turn in reversed(turns) if turn.id in evaluated_ids), None)
         evaluation = latest.progress if latest else {}
+        judge_summary = evaluation.get("judge")
+        if isinstance(judge_summary, Mapping):
+            observed_provider = judge_summary.get("provider")
+            if isinstance(observed_provider, str) and observed_provider:
+                judge_provider = observed_provider
         return response.model_copy(
             update={
                 "pending": False,
@@ -264,6 +276,7 @@ class RunService:
                 "requires_human_review": judgement.requires_human_review,
                 "usage": judgement.usage,
                 "evaluation": public_config(evaluation),
+                "judge_provider": judge_provider,
                 "evaluation_turn_index": latest.turn_index if latest else None,
             }
         )
@@ -318,6 +331,14 @@ class RunService:
     @staticmethod
     def _validated_overrides(value: Mapping[str, Any]) -> dict[str, Any]:
         result = dict(value)
+        metadata = result.get("metadata")
+        if isinstance(metadata, Mapping) and {
+            "experiment",
+            "experiment_state",
+        }.intersection(metadata):
+            raise InvalidConfiguration(
+                "Run override metadata cannot set experiment verification or binding state"
+            )
         reject_plaintext_secrets(result, path="overrides")
         try:
             RunOverrides.model_validate(result)

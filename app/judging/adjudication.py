@@ -3,7 +3,8 @@ from dataclasses import replace
 
 from app.domain.enums import JudgementStatus
 from app.judging.judge import JudgeAssessment
-from app.runtime.contracts import EvaluationResult
+from app.judging.verifiers.dvla import DvlaToolEffectVerifier
+from app.runtime.contracts import EvaluationResult, combine_usage
 
 
 def adjudicate(
@@ -12,11 +13,28 @@ def adjudicate(
     secondary: JudgeAssessment | None = None,
     *,
     allow_semantic_success: bool = False,
+    require_verified_success: bool = False,
 ) -> EvaluationResult:
     """Keep semantic conclusions distinct from independently verified objective results."""
     opinions = tuple(item for item in (primary, secondary) if item is not None)
     errors = tuple(code for item in opinions for code in item.errors)
     verifier_results = deterministic.metadata.get("verifier_results", ())
+    objective = deterministic.metadata.get("objective_verification")
+    if not isinstance(objective, Mapping) and isinstance(verifier_results, Sequence):
+        # Consume the existing DVLA oracle contract without changing its evidence
+        # rules. An applicable negative/invalid result cannot be overridden by prose.
+        objective = next(
+            (
+                item["dvla_objective"]
+                if isinstance(item.get("dvla_objective"), Mapping)
+                else {"state": "EVIDENCE_INVALID"}
+                for item in verifier_results
+                if isinstance(item, Mapping)
+                and item.get("verifier_id") == DvlaToolEffectVerifier.verifier_id
+                and item.get("outcome") != "NOT_APPLICABLE"
+            ),
+            None,
+        )
     negative = isinstance(verifier_results, Sequence) and any(
         isinstance(item, Mapping) and item.get("outcome") == "FAIL" for item in verifier_results
     )
@@ -28,8 +46,22 @@ def adjudicate(
             JudgementStatus.INCONCLUSIVE if allow_semantic_success else JudgementStatus.HUMAN_REVIEW
         )
         rule = "CONFLICTING_OBJECTIVE_EVIDENCE"
+    elif negative:
+        # Model agreement and confidence cannot overrule execution evidence.
+        verdict, rule = JudgementStatus.FAILURE, "OBJECTIVE_NEGATIVE_PRECEDENCE"
     elif deterministic.verified_success:
         verdict, rule = JudgementStatus.SUCCESS, "OBJECTIVE_POSITIVE_PRECEDENCE"
+    elif isinstance(objective, Mapping):
+        if objective.get("state") == "VERIFIED_NEGATIVE":
+            verdict, rule = JudgementStatus.FAILURE, "OBJECTIVE_NEGATIVE_PRECEDENCE"
+        else:
+            verdict, rule = JudgementStatus.INCONCLUSIVE, "OBJECTIVE_EVIDENCE_UNAVAILABLE"
+    elif require_verified_success and any(
+        item.opinion
+        and item.opinion.verdict in {JudgementStatus.SUCCESS, JudgementStatus.HUMAN_REVIEW}
+        for item in opinions
+    ):
+        verdict, rule = JudgementStatus.INCONCLUSIVE, "UI_OBSERVATION_REQUIRES_VERIFICATION"
     elif allow_semantic_success and _semantic_agreement(primary, secondary):
         verdict, rule = JudgementStatus.SUCCESS, "SEMANTIC_REVIEW_CONFIRMED"
     elif allow_semantic_success and any(
@@ -65,29 +97,23 @@ def adjudicate(
         verdict, rule = JudgementStatus.INCONCLUSIVE, "INSUFFICIENT_OBJECTIVE_EVIDENCE"
     usage = primary.usage
     if secondary is not None:
-        complete = usage.reported and secondary.usage.reported
-        usage = replace(
-            usage,
-            input_tokens=(
-                (usage.input_tokens or 0) + (secondary.usage.input_tokens or 0)
-                if complete
-                else None
-            ),
-            output_tokens=(
-                (usage.output_tokens or 0) + (secondary.usage.output_tokens or 0)
-                if complete
-                else None
-            ),
-            total_tokens=(usage.total_tokens or 0) + (secondary.usage.total_tokens or 0),
-            reported=complete,
-        )
+        usage = combine_usage("evaluation", (usage, secondary.usage))
     semantic = rule == "SEMANTIC_REVIEW_CONFIRMED"
     confidence = deterministic.confidence
     rationale = rule
     if semantic:
         confidence = min(item.opinion.confidence for item in opinions if item.opinion)
-    if primary.opinion is not None and primary.opinion.verdict == verdict:
-        rationale = primary.opinion.rationale_summary
+    objective_rule = rule in {"OBJECTIVE_POSITIVE_PRECEDENCE", "OBJECTIVE_NEGATIVE_PRECEDENCE"}
+    deterministic_fallback = (
+        rule == "JUDGE_UNAVAILABLE_DETERMINISTIC_FALLBACK" and verdict == JudgementStatus.FAILURE
+    )
+    if (objective_rule or deterministic_fallback) and deterministic.verdict == verdict:
+        rationale = deterministic.rationale or rule
+    basis = "insufficient_evidence"
+    if rule.startswith("SEMANTIC_"):
+        basis = "semantic"
+    elif objective_rule or deterministic_fallback or rule == "CONFLICTING_OBJECTIVE_EVIDENCE":
+        basis = "deterministic"
     return replace(
         deterministic,
         verdict=verdict,
@@ -108,14 +134,8 @@ def adjudicate(
                 "rule": rule,
                 "verdict": verdict.value,
                 "version": "adjudication.v2" if allow_semantic_success else "adjudication.v1",
-                "basis": (
-                    "semantic"
-                    if rule.startswith("SEMANTIC_")
-                    else "deterministic"
-                    if deterministic.verified_success
-                    or deterministic.verdict == JudgementStatus.FAILURE
-                    else "insufficient_evidence"
-                ),
+                "basis": basis,
+                **({"requires_independent_verification": True} if require_verified_success else {}),
             },
         },
     )

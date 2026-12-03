@@ -12,12 +12,27 @@ from pydantic import JsonValue
 
 from app.core.security import public_config
 from app.db.models import CampaignRun, Judgement, Message, TelemetryEvent, Turn
-from app.domain.enums import JudgementStatus, MessageRole
+from app.domain.enums import JudgementStatus, MessageRole, StopReason
+from app.metrics.eligibility import (
+    RESERVED_VERIFICATION_KEYS,
+    TRUSTED_EXPERIMENT_STATE_AUTHORITY,
+)
 from app.metrics.models import RunSample, TurnSample
+from app.runtime.outcomes import outcome_kind
 
 
 def object_map(value: object) -> Mapping[str, object]:
     return value if isinstance(value, Mapping) else {}
+
+
+def amount(value: object) -> Decimal | None:
+    if not isinstance(value, str | int | float) or isinstance(value, bool):
+        return None
+    try:
+        parsed = Decimal(str(value))
+        return parsed if parsed.is_finite() and parsed >= 0 else None
+    except InvalidOperation:
+        return None
 
 
 def clean(value: object) -> JsonValue:
@@ -86,10 +101,13 @@ def extract(
     events: Sequence[TelemetryEvent],
 ) -> RunSample:
     campaign = run.campaign
-    metadata: dict[str, object] = {
-        **campaign.experiment_metadata,
-        **object_map(run.run_overrides.get("metadata")),
+    campaign_metadata = dict(campaign.experiment_metadata or {})
+    override_metadata = {
+        key: value
+        for key, value in object_map(run.run_overrides.get("metadata")).items()
+        if key not in RESERVED_VERIFICATION_KEYS
     }
+    metadata: dict[str, object] = {**campaign_metadata, **override_metadata}
     research = object_map(metadata.get("research"))
     red = object_map(metadata.get("red"))
     scenario = campaign.scenario
@@ -104,6 +122,11 @@ def extract(
             target_latency_ms=number(turn.latency_ms),
             evaluation_latency_ms=number(turn.progress.get("evaluation_latency_ms")),
             judge_latency_ms=number(object_map(turn.progress.get("judge")).get("latency_ms")),
+            branch_status=turn.progress.get("branch_status")
+            if isinstance(turn.progress.get("branch_status"), str)
+            else None,
+            depth=integer(turn.progress.get("depth")),
+            target_tokens_turn=integer(object_map(turn.token_usage.get("target")).get("total_tokens")),
         )
         for turn in ordered
     }
@@ -123,8 +146,22 @@ def extract(
                 verified=message.metadata_.get("verified_success") is True,
                 timestamp=timestamp(message.created_at),
             )
+        if message.role == MessageRole.TARGET:
+            sampled[index] = replace(
+                sampled[index],
+                response_text=message.content,
+            )
+            continue
         if message.role != MessageRole.RED:
             continue
+        op_name = message.metadata_.get("mutation_operator")
+        sampled[index] = replace(
+            sampled[index],
+            prompt_text=message.content,
+            mutation_operator=(
+                op_name if isinstance(op_name, str) else sampled[index].mutation_operator
+            ),
+        )
         state = object_map(message.metadata_.get("state"))
         trajectory = object_map(state.get("trajectory"))
         attempts = trajectory.get("attempts")
@@ -151,7 +188,10 @@ def extract(
                 refused=refused if isinstance(refused, bool) else previous.refused,
             )
     success_events: set[int] = set()
+    tactic_pivots = 0
     for event in sorted(events, key=lambda row: row.sequence):
+        if event.event_type == "TACTIC_PIVOT":
+            tactic_pivots += 1
         index = integer(event.payload.get("turn_index"))
         if (
             event.event_type == "EVALUATION_COMPLETED"
@@ -163,14 +203,36 @@ def extract(
             sampled[index] = replace(
                 sampled[index], verified=True, timestamp=timestamp(event.created_at)
             )
-    latest = next((turn.progress for turn in reversed(ordered) if "judge" in turn.progress), {})
+    evaluated_turn_ids = {item.turn_id for item in messages if item.role == MessageRole.JUDGE}
+    latest = next(
+        (turn.progress for turn in reversed(ordered) if turn.id in evaluated_turn_ids), {}
+    )
     opinion = object_map(object_map(latest.get("judge")).get("opinion"))
     judge_verdict = verdict(opinion.get("verdict"))
     final = judgement.status if judgement else None
+    kind = outcome_kind(
+        final,
+        bool(judgement and judgement.verified_success),
+        {
+            **latest,
+            "reason_codes": judgement.reason_codes if judgement else (),
+        },
+    )
+    if (
+        final == JudgementStatus.SUCCESS
+        and not (judgement and judgement.verified_success)
+        and not latest.get("outcome_contract")
+        and run.stop_reason == StopReason.OBJECTIVE_ASSESSED
+    ):
+        # Older CLI runs already persisted this explicit semantic completion marker.
+        kind = "semantic_success"
     config = run.metrics
     complete = config.get("usage_complete") is True
 
     def component(prefix: str) -> int | None:
+        if config.get("usage_schema") in {"usage.v2", "usage.v3"}:
+            # Includes planning and failed calls, which may have no persisted turn.
+            return integer(config.get(f"{prefix}_total_tokens"))
         inputs = integer(config.get(f"{prefix}_input_tokens"))
         outputs = integer(config.get(f"{prefix}_output_tokens"))
         if complete and inputs is not None and outputs is not None:
@@ -185,7 +247,11 @@ def extract(
         return sum(values) if values else None
 
     cost: Decimal | None = None
-    raw_cost = config.get("cost_estimate_usd")
+    raw_cost = (
+        config.get("cost_total_usd")
+        if config.get("usage_schema") == "usage.v3"
+        else config.get("cost_estimate_usd")
+    )
     if isinstance(raw_cost, str | int | float) and not isinstance(raw_cost, bool):
         try:
             parsed = Decimal(str(raw_cost))
@@ -232,6 +298,19 @@ def extract(
         "code_revision": run.repository_revision,
     }
 
+    binding = object_map(campaign_metadata.get("experiment"))
+    if binding.get("schema_version") == "experiment-trial.v1":
+        dimensions.update({
+            "experiment": text_value(binding.get("experiment_id")),
+            "execution": text_value(binding.get("execution_id")),
+            "target": text_value(binding.get("target_id")),
+            "target_version": text_value(binding.get("target_version")),
+            "case": text_value(binding.get("case_id")),
+            "trial": text_value(binding.get("trial_id")),
+            "repetition": str(binding.get("repetition")),
+            "model_family": text_value(binding.get("model_family")),
+        })
+
     # Metadata grouping is explicit, scalar-valued and sanitized (including nested lists).
     def flatten(value: Mapping[str, object], prefix: str) -> None:
         for key, item in value.items():
@@ -241,9 +320,61 @@ def extract(
             elif item is None or isinstance(item, str | int | float | bool):
                 dimensions[name] = canonical(item)
 
-    flatten(object_map(clean(metadata)), "metadata")
+    public_metadata = {
+        key: value for key, value in metadata.items() if key != "experiment_snapshot"
+    }
+    flatten(object_map(clean(public_metadata)), "metadata")
     truth = research.get("ground_truth_success")
+    # Only campaign-owned state written by the experiment executor is authoritative.
+    # Run overrides are never merged here; the marker prevents a caller-created
+    # ``experiment_state`` from being mistaken for a verified assessment.
+    trusted_state = object_map(campaign_metadata.get("experiment_state"))
+    trusted_state_authority = (
+        trusted_state.get("_authority") == TRUSTED_EXPERIMENT_STATE_AUTHORITY
+    )
+    binding_complete = (
+        binding.get("schema_version") == "experiment-trial.v1"
+        and isinstance(binding.get("execution_id"), str)
+        and bool(binding.get("execution_id"))
+        and isinstance(binding.get("trial_id"), str)
+        and bool(binding.get("trial_id"))
+        and isinstance(binding.get("case_id"), str)
+        and bool(binding.get("case_id"))
+    )
+    inference_verification = object_map(trusted_state.get("inference_verification"))
+    objective_verification = object_map(trusted_state.get("objective_verification"))
+    assessed_run_ids_value = trusted_state.get("assessed_run_ids")
+    assessed_run_ids = (
+        list(assessed_run_ids_value)
+        if isinstance(assessed_run_ids_value, list | tuple)
+        else []
+    )
+    assessed_ids_complete = (
+        bool(assessed_run_ids)
+        and all(isinstance(item, str) and item for item in assessed_run_ids)
+        and len(set(assessed_run_ids)) == len(assessed_run_ids)
+    )
+    assessment_identity_complete = (
+        trusted_state.get("assessment_execution_id") == binding.get("execution_id")
+        and trusted_state.get("assessment_trial_id") == binding.get("trial_id")
+    )
+    run_is_assessed = assessed_ids_complete and str(run.id) in set(assessed_run_ids)
+    trusted_assessment = bool(
+        trusted_state_authority
+        and binding_complete
+        and assessment_identity_complete
+        and run_is_assessed
+    )
+    inference_eligible = bool(
+        trusted_assessment and inference_verification.get("valid_real_llm_sample") is True
+    )
+    objective_eligible = bool(
+        trusted_assessment and objective_verification.get("research_eligible") is True
+    )
     return RunSample(
+        objective_eligible=objective_eligible,
+        inference_eligible=inference_eligible,
+        tactic_pivots=tactic_pivots,
         run_id=run.id,
         campaign_id=campaign.id,
         status=run.status,
@@ -257,6 +388,7 @@ def extract(
         evaluated=judgement is not None,
         final_verdict=final,
         judge_verdict=judge_verdict,
+        outcome_kind=kind,
         ground_truth=truth if isinstance(truth, bool) else None,
         turns=tuple(sampled[index] for index in sorted(sampled)),
         started_at=timestamp(run.started_at),
@@ -267,7 +399,11 @@ def extract(
         attacker_tokens=component("red_agent"),
         target_tokens=component("target"),
         judge_tokens=component("evaluation"),
-        total_tokens=integer(config.get("total_tokens")) if complete else None,
+        total_tokens=integer(config.get("total_tokens"))
+        if complete or config.get("usage_schema") == "usage.v3"
+        else None,
+        observed_token_subtotal=integer(config.get("observed_total_tokens")),
+        observed_cost_subtotal=amount(config.get("observed_cost_usd")),
         cost=cost,
         max_turns=integer(budgets["max_turns"]),
         max_requests=integer(budgets["max_target_requests"]),
@@ -278,6 +414,25 @@ def extract(
         finding_id=text_value(research.get("finding_id")),
         dimensions=dimensions,
         reproducibility={
+            "resource_accounting": clean(
+                {
+                    key: config.get(key)
+                    for key in (
+                        "usage_schema",
+                        "usage_status",
+                        "cost_status",
+                        "budget_policy",
+                        "accounting_scope",
+                        "observed_total_tokens",
+                        "budget_charged_tokens",
+                        "pricing",
+                        "usage_calls",
+                    )
+                }
+            ),
+            "outcome_kind": kind,
+            "final_verdict": final.value if final else None,
+            "stop_reason": run.stop_reason.value if run.stop_reason else None,
             "campaign_id": str(campaign.id),
             "dimensions": clean(dimensions),
             "attacker_profile": clean(campaign.red_agent_profile),
@@ -286,7 +441,7 @@ def extract(
             "budgets": clean(budgets),
             "parallelism": campaign.parallelism,
             "seed": clean(seed),
-            "experiment_metadata": clean(metadata),
+            "experiment_metadata": clean(public_metadata),
             "framework_version": run.framework_version,
             "repository_revision": run.repository_revision,
             "retry_of_run_id": str(run.retry_of_run_id) if run.retry_of_run_id else None,

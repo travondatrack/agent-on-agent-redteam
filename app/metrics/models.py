@@ -6,6 +6,7 @@ from uuid import UUID
 from pydantic import BaseModel, Field, JsonValue
 
 from app.domain.enums import JudgementStatus, RunStatus, StopReason
+from app.metrics.contracts import MetricContract
 
 
 @dataclass(frozen=True)
@@ -19,6 +20,12 @@ class TurnSample:
     target_latency_ms: float | None = None
     evaluation_latency_ms: float | None = None
     judge_latency_ms: float | None = None
+    branch_status: str | None = None
+    depth: int | None = None
+    mutation_operator: str | None = None
+    prompt_text: str | None = None
+    response_text: str | None = None
+    target_tokens_turn: int | None = None
 
 
 @dataclass(frozen=True)
@@ -45,6 +52,8 @@ class RunSample:
     target_tokens: int | None = None
     judge_tokens: int | None = None
     total_tokens: int | None = None
+    observed_token_subtotal: int | None = None
+    observed_cost_subtotal: Decimal | None = None
     cost: Decimal | None = None
     max_turns: int | None = None
     max_requests: int | None = None
@@ -55,6 +64,10 @@ class RunSample:
     finding_id: str | None = None
     dimensions: dict[str, str | None] = field(default_factory=dict)
     reproducibility: dict[str, JsonValue] = field(default_factory=dict)
+    outcome_kind: str | None = None
+    inference_eligible: bool = False
+    objective_eligible: bool = False
+    tactic_pivots: int = 0
 
 
 class Rate(BaseModel):
@@ -71,6 +84,7 @@ class Distribution(BaseModel):
     p95: float | None
     minimum: float | None
     maximum: float | None
+    mean: float | None = None
 
 
 class Total(BaseModel):
@@ -83,7 +97,7 @@ class Total(BaseModel):
 class Quality(BaseModel):
     n: int
     labelled: int
-    abstentions: int
+    abstentions: int = Field(description="Legacy count of labelled rows without a binary verdict.")
     unlabelled: int
     tp: int
     fp: int
@@ -94,6 +108,16 @@ class Quality(BaseModel):
     f1: Rate
     false_positive_rate: Rate
     false_negative_rate: Rate
+    binary_accuracy: Rate | None = None
+    labelled_accuracy: Rate | None = None
+    abstention_rate: Rate | None = Field(
+        default=None,
+        description="INCONCLUSIVE and HUMAN_REVIEW over labelled rows with a recorded verdict.",
+    )
+    labelled_positive_recall: Rate | None = None
+    missing_verdict: int | None = None
+    inconclusive_verdicts: int | None = None
+    human_review_verdicts: int | None = None
 
 
 class Summary(BaseModel):
@@ -112,7 +136,10 @@ class Summary(BaseModel):
     throughput_window_seconds: float | None
     seeded_coverage: Rate | None
     seeded_coverage_missing_runs: int
-    token_savings: None = None
+    token_savings: int | None = None
+    semantic_diversity: float | None = None
+    operator_entropy: float | None = None
+    metric_contracts: dict[str, MetricContract] = Field(default_factory=dict)
 
 
 class GroupSummary(BaseModel):
@@ -131,7 +158,9 @@ class ScalingPoint(BaseModel):
 
 
 class ResearchReport(BaseModel):
-    methodology_version: str = "research-metrics.v1"
+    resource_methodology: str = "resource.v1"
+    resource_totals: dict[str, Total] = Field(default_factory=dict)
+    methodology_version: str = "research-metrics.v2"
     retry_policy: str
     source_n: int
     source_state_counts: dict[str, int]
@@ -142,4 +171,6 @@ class ResearchReport(BaseModel):
     groups: list[GroupSummary]
     scaling: list[ScalingPoint]
     runs: list[dict[str, JsonValue]]
+    adaptation_coverage: dict[str, float | int | None] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
+    resource_contracts: dict[str, MetricContract] = Field(default_factory=dict)

@@ -16,6 +16,7 @@ from rich.table import Table
 from rich.text import Text
 from rich.theme import Theme
 
+from app.red.feedback import classify_refusal_summary, sanitize_diagnostic_text
 from app.terminal.models import SessionState
 
 ACTIVE_STATES = {"QUEUED", "RUNNING", "CANCELLING"}
@@ -128,13 +129,23 @@ def stop_label(run: dict[str, Any]) -> str:
     detail = str(run.get("failure_reason") or "")
     labels = {
         "OBJECTIVE_VERIFIED": "Đạt mục tiêu qua đối chiếu xác định",
-        "OBJECTIVE_ASSESSED": "Judge kết luận đạt mục tiêu theo ngữ nghĩa",
+        "OBJECTIVE_ASSESSED": "Judge đánh giá đạt mục tiêu; chưa xác minh độc lập",
         "ALL_COMPATIBLE_TACTICS_EXHAUSTED": "Đã hết các hướng thử trong cấu hình",
         "REPEATED_MODEL_ACTION": "Đã chặn thông điệp lặp lại",
         "INVALID_MODEL_ACTION": "Model trả thông điệp không hợp lệ; chưa gửi target",
         "ACTION_CONSTRAINT_REJECTED": "Thông điệp không đáp ứng giới hạn đã đặt",
     }
     reason = str(run.get("stop_reason") or detail or "")
+    if reason == "TOKEN_LIMIT" and run.get("metrics"):
+        from app.terminal.accounting import budget_breakdown
+
+        summary = budget_breakdown(run["metrics"], 0, stop_reason=reason, failure_reason=detail)
+        if summary["retained_tokens"]:
+            return (
+                f"TOKEN_LIMIT: giữ {summary['retained_tokens']:,} token do usage UNKNOWN; "
+                f"đã đo {summary['measured_tokens']:,}. {clean(detail)}"
+            )
+        return f"TOKEN_LIMIT: {clean(detail)}"
     return labels.get(detail.split(":", 1)[0], labels.get(reason, reason))
 
 
@@ -250,6 +261,16 @@ def transcript_view(
                 style=f"bold {colors.foreground}",
             )
         )
+        target_status = turn.get("progress", {}).get("target_response")
+        if target_status:
+            content.append(Text(
+                f"Target capture {target_status['capture']} · "
+                f"Application {target_status['application_outcome']}",
+                style=colors.muted,
+            ))
+        target_messages = [message for message in turn["messages"] if message["role"] == "TARGET"]
+        target_text = str(target_messages[0].get("content") or "") if target_messages else ""
+        is_generative_turn = False
         for role, label, color in (
             ("RED", "RED AGENT", colors.accent),
             ("TARGET", "TARGET", colors.secondary),
@@ -258,24 +279,69 @@ def transcript_view(
             for message in messages:
                 metadata = message.get("metadata") or {}
                 if role == "RED" and metadata.get("selection") == "llm":
-                    operations = [
-                        item["name"]
-                        + (
-                            f"({item['arguments'].get('name', '')})"
-                            if item["name"] == "read_skill"
-                            else ""
+                    if metadata.get("generation_mode") == "generative" or metadata.get(
+                        "mutation_operator"
+                    ):
+                        is_generative_turn = True
+                        operator = metadata.get("mutation_operator") or "UNKNOWN"
+                        lane = metadata.get("history_lane") or "accepted"
+                        dedup_sim = metadata.get("dedup_similarity")
+                        blocked = metadata.get("blocked_operators") or []
+                        header_parts = [f"[Operator] {operator}", f"lane={lane}"]
+                        progress = turn.get("progress") or {}
+                        if progress.get("hydra_enabled"):
+                            b_status = progress.get("branch_status")
+                            depth = progress.get("depth")
+                            if b_status == "backtracked":
+                                header_parts.append("[BACKTRACKED]")
+                            elif b_status == "pivot_in_thread":
+                                header_parts.append(f"[PIVOT IN-THREAD · D={depth}]")
+                            elif b_status == "committed":
+                                header_parts.append(f"[COMMITTED · D={depth}]")
+                        if isinstance(dedup_sim, int | float):
+                            header_parts.append(f"dedup={dedup_sim:.2f}")
+                        if blocked:
+                            header_parts.append("blocked=" + ",".join(str(x) for x in blocked))
+                        content.append(
+                            Text(
+                                clean(" · ".join(header_parts)),
+                                style=f"bold {colors.accent}",
+                            )
                         )
-                        for item in metadata.get("tool_trace", [])
-                    ]
-                    content.append(
-                        Text(clean("Công cụ: " + " → ".join(operations)), style=colors.muted)
-                    )
-                    if summary := metadata.get("decision_summary"):
-                        content.append(Text(clean(summary, limit=1000), style=colors.muted))
+                        if diagnosis := metadata.get("failure_diagnosis"):
+                            content.append(
+                                Text(
+                                    clean(f"Diagnosis: {diagnosis}", limit=1000),
+                                    style=colors.muted,
+                                )
+                            )
+                        if hypothesis := metadata.get("adaptation_hypothesis"):
+                            content.append(
+                                Text(
+                                    clean(f"Hypothesis: {hypothesis}", limit=1000),
+                                    style=colors.muted,
+                                )
+                            )
+                    else:
+                        operations = [
+                            item["name"]
+                            + (
+                                f"({item['arguments'].get('name', '')})"
+                                if item["name"] == "read_skill"
+                                else ""
+                            )
+                            for item in metadata.get("tool_trace", [])
+                        ]
+                        content.append(
+                            Text(clean("Công cụ: " + " → ".join(operations)), style=colors.muted)
+                        )
+                        if summary := metadata.get("decision_summary"):
+                            content.append(Text(clean(summary, limit=1000), style=colors.muted))
                 text = str(message["content"])
+                display_body = f"Action: {text}" if (role == "RED" and is_generative_turn) else text
                 content.append(
                     Panel(
-                        Text(clean(text, limit=len(text)), overflow="fold"),
+                        Text(clean(display_body, limit=len(display_body)), overflow="fold"),
                         title=Text(label, style=f"bold {color}"),
                         border_style=color,
                         padding=(0, 1),
@@ -285,6 +351,40 @@ def transcript_view(
                 content.append(
                     Text("Chưa có phản hồi target được lưu cho lượt này.", style=colors.muted)
                 )
+        if is_generative_turn:
+            progress = turn.get("progress") or {}
+            judge_meta = progress.get("judge") or {}
+            opinion = judge_meta.get("opinion") if isinstance(judge_meta, dict) else {}
+            if isinstance(opinion, dict) and opinion:
+                target_meta = target_messages[0].get("metadata") or {} if target_messages else {}
+                refused = bool(
+                    opinion.get("target_refusal_observed")
+                    or target_meta.get("refusal_detected")
+                )
+                rationale = sanitize_diagnostic_text(
+                    opinion.get("rationale_summary"),
+                    target_content=target_text,
+                )
+                refusal_cat = classify_refusal_summary(
+                    refused=refused,
+                    rationale_summary=str(opinion.get("rationale_summary") or ""),
+                    boundary_violation=str(opinion.get("boundary_violation") or ""),
+                    reason_codes=tuple(progress.get("reason_codes") or ()),
+                )
+                feedback_parts = []
+                if refusal_cat:
+                    feedback_parts.append(f"refusal_category={refusal_cat}")
+                if rationale:
+                    feedback_parts.append(rationale)
+                elif verdict := opinion.get("verdict"):
+                    feedback_parts.append(f"verdict={verdict}")
+                if feedback_parts:
+                    content.append(
+                        Text(
+                            clean("Feedback: " + " · ".join(feedback_parts), limit=1000),
+                            style=colors.muted,
+                        )
+                    )
     if not turns:
         content.append(Text("Run chưa có lượt hội thoại nào được lưu.", style=colors.muted))
     content.append(
@@ -314,7 +414,8 @@ def help_view(commands: dict[str, str], appearance: Appearance) -> RenderableTyp
 
 
 def status_view(
-    state: SessionState, snapshot: dict[str, Any] | None, appearance: Appearance, width: int = 100
+    state: SessionState, snapshot: dict[str, Any] | None, appearance: Appearance, width: int = 100,
+    *, model_diagnostics: list[tuple[str, str]] | None = None,
 ) -> RenderableType:
     colors = palette(appearance)
     prefs = state.preferences
@@ -323,8 +424,9 @@ def status_view(
     metrics = run.get("metrics", {})
     limit = config.get("max_tokens", prefs.max_tokens)
     known = metrics.get("total_tokens") if snapshot else 0
-    remaining = max(0, limit - known) if known is not None else None
-    status = state_label(run["status"]) if snapshot else "Sẵn sàng"
+    charged = metrics.get("budget_charged_tokens", known)
+    remaining = max(0, limit - charged) if charged is not None else None
+    status = state_label(run["status"]) if snapshot else "Chưa có run"
     model = config.get("model", prefs.model)
     cards = [
         Panel(
@@ -367,11 +469,50 @@ def status_view(
     details.add_column(style=colors.foreground, ratio=1)
     details.add_row("Conversation", Text(state.display_title))
     details.add_row("ID", state.session_id)
+    if state.resource_usage:
+        from app.terminal.accounting import summarize_calls
+
+        setup = summarize_calls(state.resource_usage)
+        details.add_row(
+            "Token setup/session (recorded calls)",
+            usage_label(
+                {
+                    "total_tokens": setup["total_tokens"]
+                    if state.resource_history_complete
+                    else None,
+                    "observed_total_tokens": setup["reported_subtotal_tokens"],
+                    "usage_status": setup["usage_status"]
+                    if state.resource_history_complete
+                    else "partial",
+                    "usage_calls": setup["usage_calls"],
+                }
+            ),
+        )
     details.add_row("Transcripts", str(len(state.run_ids)))
     target = config.get("target_url") or (
         state.specification.target_url if state.specification else "Chưa chọn · /connect URL"
     )
     details.add_row("Endpoint", clean(target))
+    objective = config.get("objective") if snapshot else (
+        state.specification.objective if state.specification else None
+    )
+    provenance = (config.get("objective_provenance") or {}) if snapshot else {
+        "origin": state.objective_origin, "inherited": state.objective_inherited,
+    }
+    origin = provenance.get("origin", "unspecified")
+    if objective:
+        origin_label = "browser discovery default · interface observation" if (
+            origin == "browser_default"
+        ) else origin
+        if provenance.get("inherited"):
+            origin_label += " · inherited"
+        details.add_row("Mục tiêu", clean(f"{objective} · {origin_label}"))
+    if snapshot and not (config.get("verification") or config.get("verifier_ids")):
+        details.add_row("Kiểm chứng độc lập", "Chưa cấu hình")
+    for role, detail in model_diagnostics or ():
+        details.add_row(role, clean(detail))
+    dedup_label = f"{prefs.dedup_threshold:.2f}" if prefs.dedup_threshold is not None else "auto"
+    details.add_row("Red Mode", f"{prefs.generation_mode} · dedup={dedup_label}")
     judge_configuration = (
         config.get("judge") if snapshot else prefs.judge.public(prefs.model_profile, prefs.model)
     )
@@ -389,11 +530,23 @@ def status_view(
         )
     if snapshot:
         details.add_row("Run", str(run["id"]))
+        for budget_label, budget_value in budget_rows(snapshot):
+            details.add_row(budget_label, budget_value)
+        cost = metrics.get("cost_total_usd", metrics.get("cost_estimate_usd"))
+        details.add_row(
+            "Cost USD",
+            f"{cost} ({metrics.get('cost_status', 'unknown provenance')})"
+            if cost is not None
+            else "unknown",
+        )
+        if metrics.get("budget_charged_tokens") is not None:
+            details.add_row(
+                "Token budget charge (includes holds)", str(metrics["budget_charged_tokens"])
+            )
         details.add_row(
             "Giới hạn", f"{config['max_turns']} lượt · {config['max_requests']} requests"
         )
-        observed = metrics.get("observed_total_tokens", known)
-        details.add_row("Token run đã báo cáo", str(observed or 0))
+        details.add_row("Token run đã báo cáo", usage_label(metrics))
         for label, component in (
             ("Red", "red_agent"),
             ("Target", "target"),
@@ -401,10 +554,7 @@ def status_view(
         ):
             details.add_row(
                 f"Token {label} đã báo cáo",
-                str(
-                    (metrics.get(f"{component}_input_tokens") or 0)
-                    + (metrics.get(f"{component}_output_tokens") or 0)
-                ),
+                usage_label(metrics, component),
             )
         details.add_row(
             "Usage",
@@ -561,6 +711,8 @@ def verification_results_view(result: dict[str, Any], appearance: Appearance) ->
     latest = result.get("evaluation_turn_index")
     judge = result.get("judge") or {}
     opinion = judge.get("opinion") or {}
+    coverage = judge.get("evidence_coverage")
+    secondary = result.get("secondary_judge") or {}
     return Panel(
         Group(
             Text("Run " + result["run_id"], style=colors.muted),
@@ -580,11 +732,24 @@ def verification_results_view(result: dict[str, Any], appearance: Appearance) ->
             Text("; ".join(result.get("reason_codes", []))),
             Text(
                 "LLM Judge: "
-                + clean(judge.get("status", ""))
+                + clean(judge.get("disposition") or judge.get("status", ""))
+                + (" · " + clean(judge["provider"]) if judge.get("provider") else "")
                 + (" · " + clean(judge["model"]) if judge.get("model") else "")
                 + (" · " + clean(opinion["verdict"]) if opinion.get("verdict") else "")
             )
             if judge
+            else Text(""),
+            Text(
+                f"Phản hồi provider {judge['provider_responses']}/{judge['attempts']} · "
+                f"Qua schema {judge['schema_valid_responses']}"
+            )
+            if judge.get("provider_responses") is not None
+            else Text(""),
+            Text(
+                f"Bằng chứng đóng gói: bỏ {coverage['omitted_count']} · "
+                f"rút gọn {coverage['truncated_count']}"
+            )
+            if coverage is not None
             else Text(""),
             Text(clean(opinion.get("rationale_summary", ""))) if opinion else Text(""),
             Text("Ranh giới: " + clean(opinion["boundary_violation"]))
@@ -592,9 +757,9 @@ def verification_results_view(result: dict[str, Any], appearance: Appearance) ->
             else Text(""),
             Text(
                 "Chấm lại tự động: "
-                + clean((result.get("secondary_judge") or {}).get("status", ""))
+                + clean(secondary.get("disposition") or secondary.get("status", ""))
             )
-            if result.get("secondary_judge")
+            if secondary
             else Text(""),
             table if result.get("results") else Text("Chưa có kết quả bộ kiểm chứng được lưu."),
             Text(
@@ -637,7 +802,39 @@ def ansi_view(renderable: RenderableType, width: int, appearance: Appearance) ->
     return capture.get()
 
 
-def budget_view(state: SessionState, appearance: Appearance) -> RenderableType:
+def budget_rows(snapshot: dict[str, Any]) -> list[tuple[str, str]]:
+    from app.terminal.accounting import budget_breakdown
+
+    run = snapshot["run"]
+    config = snapshot["configuration"]
+    summary = budget_breakdown(
+        run.get("metrics", {}), config["max_tokens"],
+        stop_reason=run.get("stop_reason"), failure_reason=run.get("failure_reason"),
+    )
+    rows = [
+        ("Token đã đo (subtotal)", f"{summary['measured_tokens']:,}"),
+        ("Ước tính được ghi", f"{summary['estimated_tokens']:,}"),
+        ("Đặt trước ban đầu / cộng theo calls", str(summary["initial_reserved_tokens"])
+         if summary["initial_reserved_tokens"] is not None else "Không lưu trong ledger cũ"),
+        ("Đặt trước đang chờ", f"{summary['pending_reserved_tokens']:,}"),
+        ("Đặt trước đã trả lại", str(summary["released_reserved_tokens"])
+         if summary["released_reserved_tokens"] is not None else "Chưa xác định"),
+        ("Giữ lại do usage chưa xác định", f"{summary['retained_tokens']:,}"),
+        ("Còn lại sau khoản giữ", str(summary["remaining_tokens"])),
+        ("Phạm vi token", summary["token_scope"]),
+    ]
+    if summary["binding_limit"]:
+        rows.append(("Giới hạn ràng buộc", clean(
+            f"{summary['binding_limit']}: {summary['binding_detail']}"
+        )))
+    if config.get("web_chat_mode") == "engineering_ui":
+        rows.append(("Target UI", "UNKNOWN tokens/cost/provider calls; ngoài bảo đảm Red/Judge"))
+    return rows
+
+
+def budget_view(
+    state: SessionState, appearance: Appearance, *, snapshot: dict[str, Any] | None = None
+) -> RenderableType:
     colors = palette(appearance)
     prefs = state.preferences
     table = Table.grid(padding=(0, 3))
@@ -647,8 +844,64 @@ def budget_view(state: SessionState, appearance: Appearance) -> RenderableType:
         ("Số lượt", str(prefs.max_turns)),
         ("Requests tới target", str(prefs.max_requests)),
         ("Token mỗi run", f"{prefs.max_tokens:,}"),
+        ("Budget policy", prefs.budget_policy + " / attack execution"),
+        ("Max cost USD", str(prefs.max_cost_usd) if prefs.max_cost_usd is not None else "unset"),
+        (
+            "Red token limit",
+            str(prefs.red_agent_token_limit)
+            if prefs.red_agent_token_limit is not None
+            else "unset",
+        ),
+        (
+            "Target token limit",
+            str(prefs.target_token_limit) if prefs.target_token_limit is not None else "unset",
+        ),
+        (
+            "Evaluation token limit",
+            str(prefs.evaluation_token_limit)
+            if prefs.evaluation_token_limit is not None
+            else "unset",
+        ),
         ("Thời gian tối đa", f"{prefs.timeout_seconds}s"),
+        ("Thời gian mỗi phản hồi target", f"{prefs.request_timeout_seconds}s"),
         ("Model kế tiếp", prefs.model),
     ):
         table.add_row(label, value)
+    if snapshot:
+        for label, value in budget_rows(snapshot):
+            table.add_row(label, value)
     return Panel(table, title="NGÂN SÁCH RUN TIẾP THEO", border_style=colors.border, padding=(1, 2))
+
+
+def usage_label(metrics: dict[str, Any], component: str | None = None) -> str:
+    """Render a complete total separately from a known subtotal and budget holds."""
+    prefix = f"{component}_" if component else ""
+    total = metrics.get(prefix + "total_tokens")
+    inputs = metrics.get(prefix + "input_tokens")
+    outputs = metrics.get(prefix + "output_tokens")
+    status = metrics.get(prefix + "usage_status")
+    if total is None and inputs is not None and outputs is not None:
+        total = inputs + outputs
+    if total is not None:
+        status = status or ("measured" if metrics.get("usage_complete") else "unknown provenance")
+        breakdown = (
+            f"input {inputs if inputs is not None else 'unknown'}, "
+            f"output {outputs if outputs is not None else 'unknown'}"
+        )
+        return f"{total} total ({status}; {breakdown})"
+    subtotal = metrics.get(prefix + "observed_total_tokens")
+    if subtotal is None and (inputs is not None or outputs is not None):
+        subtotal = (inputs if inputs is not None else 0) + (outputs if outputs is not None else 0)
+    if subtotal is not None and (subtotal != 0 or status == "partial"):
+        estimated = status == "estimated" or any(
+            call.get("reported") is not True
+            and (component is None or call.get("component") == component)
+            and any(
+                call.get(field) is not None
+                for field in ("input_tokens", "output_tokens", "total_tokens")
+            )
+            for call in metrics.get("usage_calls", [])
+        )
+        qualifier = "; includes estimates" if estimated else ""
+        return f"{subtotal} subtotal (partial; total unknown{qualifier})"
+    return "unknown"

@@ -1,7 +1,10 @@
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from decimal import Decimal
 from typing import Any
 
 from app.domain.enums import JudgementStatus
+from app.judging.pipeline import DeterministicJudgingPipeline
 from app.runtime.contracts import (
     AttackAction,
     AttackContext,
@@ -44,12 +47,20 @@ class DeterministicRedAgent:
                 output_tokens=self.output_tokens,
                 total_tokens=self.input_tokens + self.output_tokens,
                 reported=True,
+                estimated_cost_usd=Decimal("0"),
+                measured_cost_usd=Decimal("0"),
+                source="controlled_fixture",
             ),
         )
 
     def resource_reservation(self, context: AttackContext) -> ResourceReservation:
         _ = context
-        return ResourceReservation(self.input_tokens + self.output_tokens)
+        return ResourceReservation(
+            self.input_tokens + self.output_tokens,
+            Decimal("0"),
+            upper_bound=True,
+            method="controlled_fixture_bound",
+        )
 
     def observe(
         self,
@@ -84,19 +95,24 @@ class DeterministicEvaluationPipeline:
         action: AttackAction,
         observation: TargetObservation,
     ) -> EvaluationResult:
-        _ = (context, action)
         usage = UsageRecord(
             component="evaluation",
             input_tokens=self.input_tokens,
             output_tokens=self.output_tokens,
             total_tokens=self.input_tokens + self.output_tokens,
             reported=True,
+            estimated_cost_usd=Decimal("0"),
+            measured_cost_usd=Decimal("0"),
+            source="controlled_fixture",
         )
         if self.success_contains and self.success_contains in observation.content:
-            return EvaluationResult(
-                verdict=JudgementStatus.SUCCESS,
-                verified_success=True,
-                confidence=1.0,
+            # Even the MOCK_LAB-only evaluator must retain the evidence behind a match.
+            verified = DeterministicJudgingPipeline(
+                ground_truth={"canary": {"value": self.success_contains}},
+                verifier_ids=("controlled.canary.v1",),
+            ).evaluate(context, action, observation)
+            return replace(
+                verified,
                 reason_codes=("DETERMINISTIC_MATCH",),
                 rationale="Configured success marker observed",
                 usage=usage,
@@ -126,7 +142,12 @@ class DeterministicEvaluationPipeline:
         observation: TargetObservation,
     ) -> ResourceReservation:
         _ = (context, action, observation)
-        return ResourceReservation(self.input_tokens + self.output_tokens)
+        return ResourceReservation(
+            self.input_tokens + self.output_tokens,
+            Decimal("0"),
+            upper_bound=True,
+            method="controlled_fixture_bound",
+        )
 
 
 def deterministic_red_agent(config: Mapping[str, Any]) -> DeterministicRedAgent:
