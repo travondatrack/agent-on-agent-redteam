@@ -18,7 +18,7 @@ WORKDIR /app
 
 COPY pyproject.toml README.md alembic.ini ./
 COPY app ./app
-COPY web/*.py ./web/
+COPY web ./web
 COPY --from=frontend /build/web/dist ./web/dist
 
 RUN pip install --no-cache-dir . \
