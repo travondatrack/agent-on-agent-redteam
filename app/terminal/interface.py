@@ -359,7 +359,7 @@ class TerminalUI:
         snapshot = self.latest_snapshot
         run = snapshot["run"] if snapshot else None
         active = bool(run and run["status"] in ACTIVE_STATES)
-        label = state_label(run["status"]) if active and run else "Sẵn sàng"
+        label = state_label(run["status"]) if run else "Chưa có run"
         prefix = "●"
         if self.busy:
             prefix = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(time.monotonic() * 8) % 10]
@@ -370,11 +370,12 @@ class TerminalUI:
         model = snapshot["configuration"]["model"] if active and snapshot else prefs.model
         budget = f"{number(prefs.max_tokens)} token / run"
         if active and snapshot and run:
-            total = run["metrics"].get("total_tokens")
+            metrics = run["metrics"]
+            charged = metrics.get("budget_charged_tokens", metrics.get("total_tokens"))
             limit = snapshot["configuration"]["max_tokens"]
             budget = (
-                f"còn {number(max(0, limit - total))} token"
-                if total is not None
+                f"còn {number(max(0, limit - charged))} token"
+                if charged is not None
                 else "usage chưa đủ"
             )
         pending = f"  ·  {self._queue.qsize()} tin chờ" if not self._queue.empty() else ""
@@ -539,7 +540,8 @@ class TerminalUI:
 
                 view: RenderableType = Padding(
                     status_view(
-                        self.host.state, self.latest_snapshot, self.host.appearance, self.width - 4
+                        self.host.state, self.latest_snapshot, self.host.appearance, self.width - 4,
+                        model_diagnostics=self.host.model_diagnostics(),
                     ),
                     (1, 2),
                 )

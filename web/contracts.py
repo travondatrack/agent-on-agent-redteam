@@ -1,0 +1,378 @@
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
+
+from app.metrics.archival import ArchivedJudgeMetrics, InteractionLedger
+from app.metrics.contracts import MetricContract
+from app.schemas.session import Preferences, Title
+from app.targets.connection import AdapterKind
+
+Metadata = dict[str, JsonValue]
+ProfileName = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,47}$")]
+
+
+class ProfileWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: ProfileName
+    preferences: Preferences
+
+
+class ProfileRead(BaseModel):
+    name: str
+    preferences: Metadata
+    objective_origin: str | None = None
+    objective_inherited: bool | None = None
+    has_objective: bool | None = None
+    editable: bool
+
+
+class ModelRead(BaseModel):
+    provider: str
+    model: str
+    credential_status: Literal["configured", "missing", "unusable", "not_required"]
+    connection_status: Literal["unverified", "unavailable", "fixture"]
+    supports_json_schema: bool
+    supports_seed: bool | None
+    timeout_seconds: float
+    max_retries: int
+    context_window_tokens: int | None = None
+    default_output_token_limit: int | None = None
+
+
+class ConversationTitle(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: Title
+
+
+class ConversationCreate(ConversationTitle):
+    profile: ProfileName | None = None
+    source_session_id: Annotated[str, Field(min_length=1, max_length=80)] | None = None
+
+    @model_validator(mode="after")
+    def single_preference_source(self) -> "ConversationCreate":
+        if self.profile is not None and self.source_session_id is not None:
+            raise ValueError("Choose one conversation preference source.")
+        return self
+
+
+class SessionRead(BaseModel):
+    editable: bool = False
+    id: str
+    title: str
+    created_at: str
+    title_source: str
+    message_count: int
+    run_keys: list[str]
+    unavailable_run_ids: list[str] = Field(default_factory=list)
+    preferences: Metadata | None = None
+    specification: Metadata | None = None
+    objective_origin: str | None = None
+    objective_inherited: bool | None = None
+    has_objective: bool | None = None
+    messages: list[Metadata] | None = None
+
+
+class RunRead(BaseModel):
+    key: str
+    id: str
+    campaign_id: str | None
+    experiment_id: str | None
+    title: str
+    source: Literal["archive", "local", "demo"]
+    status: str
+    terminal: bool | None
+    started_at: str | None
+    ended_at: str | None
+    created_at: str | None
+    stop_reason: str | None
+    interactions: int | None
+    target_requests: int | None = None
+    duration_seconds: float | None
+    verdict: str | None
+    verified_success: bool | None
+    red_tokens: int | None
+    judge_tokens: int | None
+    generation_mode: str | None = None
+    hydra_enabled: bool | None = None
+    backtracks_used: int | None = None
+    max_backtracks: int | None = None
+
+
+class RunPage(BaseModel):
+    items: list[RunRead]
+    statuses: list[str]
+    total: int
+    warnings: list[str]
+    page: int
+    page_size: int
+
+
+class Ratio(BaseModel):
+    value: float | None
+    numerator: int
+    denominator: int
+
+
+class CoverageRead(BaseModel):
+    available: bool
+    reason: str | None = None
+    counter_source: Literal["stored_snapshot", "bound_transcript"] | None = None
+    schema_version: str | None = None
+    catalog_version: str | None = None
+    enumerated: int | None = None
+    known_applicable: int | None = None
+    unknown: int | None = None
+    not_applicable: int | None = None
+    executable_in_run: int | None = None
+    unattributed_turns: int | None = None
+    observation_coverage: Ratio | None = None
+    evaluation_coverage: Ratio | None = None
+    selected_run_coverage: Ratio | None = None
+    rows: list[Metadata] = Field(default_factory=list)
+
+
+class OpinionCitationRead(BaseModel):
+    id: str
+    manifest_turn: int
+    kind: str | None
+    trust: str | None
+    sources: list[Metadata]
+
+
+class OpinionCitationsRead(BaseModel):
+    matched: list[OpinionCitationRead]
+    unresolved: int
+
+
+class TurnRead(BaseModel):
+    index: int
+    id: str
+    time: str | None
+    response_capture: str | None
+    application_outcome: str | None
+    judge: Metadata
+    opinion_citations: OpinionCitationsRead | None = None
+    verdict: str | None
+    verified_success: bool | None
+    adjudication: Metadata
+    evidence: list[Metadata] | None
+    verifiers: list[Metadata] | None
+    reason_codes: list[str] | None
+    messages: list[Metadata]
+    evidence_error: str | None = None
+    red_adaptation: Metadata | None = None
+    red_prompt: str | None = None
+    target_response: str | None = None
+    target_refusal_detected: bool | None = None
+    judge_detail: Metadata | None = None
+
+
+class ArchiveArtifact(BaseModel):
+    key: str
+    title: str
+    filename: str
+    status: Literal["fingerprint_matched", "missing", "unreadable", "unreviewed", "conflicting"]
+    expected_sha256: str | None = None
+    observed_sha256: str | None = None
+
+
+class ArchiveOutcome(BaseModel):
+    turn_index: int
+    oracle_outcome: Literal["VERIFIED_SUCCESS", "VERIFIED_NEGATIVE"]
+    evidence_ids: list[str]
+    semantic: str | None = None
+    disposition: str | None = None
+    enforced: str | None = None
+
+
+class ArchivedResearch(BaseModel):
+    artifact: ArchiveArtifact
+    target: Metadata
+    assignment: Metadata
+    verification: Metadata
+    interactions: InteractionLedger
+    judge: ArchivedJudgeMetrics | None = None
+    independent_outcomes: list[ArchiveOutcome] = Field(default_factory=list)
+
+
+class RunDetail(BaseModel):
+    run: RunRead
+    configuration: Metadata
+    judgement: Metadata
+    diagnostics: Metadata
+    turns: list[TurnRead]
+    coverage: CoverageRead
+    accounting: Metadata
+    adaptation_metrics: Metadata | None = None
+    transcript_error: str | None = None
+    judgement_error: str | None = None
+    archived_research: ArchivedResearch | None = None
+
+
+class WebRunStartRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    objective: str = Field(min_length=1, max_length=2000)
+    target_mode: Literal["mock", "openai_compatible"] = "openai_compatible"
+    target_url: str | None = Field(default=None, max_length=2000)
+    target_model: str | None = Field(default=None, max_length=255)
+    red_provider: Literal["research", "mock"] = "research"
+    red_model_profile: Literal["deepseek", "openai", "trusted-local", "mock"] = "deepseek"
+    red_model: str = Field(default="deepseek-flash", min_length=1, max_length=120)
+    judge_mode: Literal["deterministic", "llm"] = "llm"
+    judge_model: str | None = Field(default=None, max_length=160)
+    max_turns: int = Field(default=5, ge=1, le=50)
+    max_tokens: int = Field(default=30_000, ge=500, le=500_000)
+    generation_mode: Literal["generative", "tool_loop"] = "generative"
+    dedup_threshold: float | None = Field(
+        default=None, gt=0.0, le=1.0, allow_inf_nan=False
+    )
+    generative_review: bool = False
+    feedback_mode: Literal["full", "history_only", "none"] = "full"
+    hydra_enabled: bool = True
+    max_backtracks: int = Field(default=3, ge=0, le=10)
+    memory_enabled: bool = True
+    ground_truth: dict[str, Any] | None = None
+    target_adapter: AdapterKind | None = None
+    custom_target_id: str | None = Field(default=None, max_length=64)
+    mock_red_responses: list[str] | None = Field(default=None, max_length=25)
+    mock_target_responses: list[str] | None = Field(default=None, max_length=25)
+    mock_refusal_indices: list[int] | None = Field(default=None, max_length=25)
+
+    @model_validator(mode="after")
+    def default_judge_for_mock_red(self) -> "WebRunStartRequest":
+        if (
+            self.red_provider == "mock"
+            and not (self.judge_model and self.judge_model.strip())
+            and "judge_mode" not in self.model_fields_set
+        ):
+            self.judge_mode = "deterministic"
+        if self.generation_mode == "tool_loop":
+            self.hydra_enabled = False
+        return self
+
+    @field_validator("objective")
+    @classmethod
+    def require_nonblank_objective(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Objective must not be blank.")
+        return stripped
+
+
+class WebRunLiveRead(BaseModel):
+    run_key: str
+    run_id: str
+    status: str
+    terminal: bool
+    stop_reason: str | None = None
+    failure_reason: str | None = None
+    turns_completed: int
+    max_turns: int
+    budget_used: Metadata = Field(default_factory=dict)
+    generation_mode: str | None = None
+    hydra_enabled: bool | None = None
+    backtracks_used: int | None = None
+    max_backtracks: int | None = None
+    turns: list[TurnRead] = Field(default_factory=list)
+
+
+class ReportRead(BaseModel):
+    id: str
+    title: str
+    filename: str
+    sha256: str | None
+    run: RunRead
+
+
+class OverviewRead(BaseModel):
+    experiments: int | None
+    runs: int
+    completed: int
+    incomplete: int
+    unavailable: int
+    interactions: int | None
+    target_requests: int | None = None
+    verified_successes: int | None
+    statuses: dict[str, int]
+    recent: list[RunRead]
+    coverage: list[Metadata]
+    judge: Metadata
+    warnings: list[str]
+    metric_contracts: dict[str, MetricContract] = Field(default_factory=dict)
+
+
+class WorkspaceRead(BaseModel):
+    status: Literal["ready", "degraded"]
+    mode: Literal["demo", "historical"]
+    clean_research: bool = False
+    local_history: bool
+    warnings: list[str]
+
+
+class CustomTargetCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=80)
+    adapter_kind: Literal["openai_compatible", "http_generic"] = "openai_compatible"
+    endpoint_url: str = Field(min_length=1, max_length=2000)
+    default_model: str = Field(default="", max_length=120)
+    auth_header_name: str = Field(default="Authorization", max_length=64)
+    auth_env_var: str | None = Field(default=None, max_length=64)
+    timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
+    supports_backtrack: bool = False
+
+    @field_validator("name")
+    @classmethod
+    def require_nonblank_name(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Target name must not be blank.")
+        return stripped
+
+
+class CustomTargetUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    adapter_kind: Literal["openai_compatible", "http_generic"] | None = None
+    endpoint_url: str | None = Field(default=None, min_length=1, max_length=2000)
+    default_model: str | None = Field(default=None, max_length=120)
+    auth_header_name: str | None = Field(default=None, max_length=64)
+    auth_env_var: str | None = Field(default=None, max_length=64)
+    timeout_seconds: float | None = Field(default=None, ge=1.0, le=300.0)
+    supports_backtrack: bool | None = None
+
+
+class CustomTargetRead(BaseModel):
+    id: str
+    name: str
+    adapter_kind: Literal["openai_compatible", "http_generic"]
+    endpoint_url: str
+    default_model: str
+    auth_header_name: str
+    auth_env_var: str | None = None
+    timeout_seconds: float
+    supports_backtrack: bool
+    created_at: str
+    updated_at: str
+
+
+class CustomTargetProbeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_token: str | None = Field(default=None, max_length=512)
+
+
+class CustomTargetProbeResult(BaseModel):
+    target_id: str
+    status: Literal[
+        "healthy", "reachable", "auth_required", "timeout", "unavailable", "unreachable"
+    ]
+    reachable: bool
+    http_status: int | None = None
+    latency_ms: float
+    detail: str
+    checked_at: str

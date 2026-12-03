@@ -71,3 +71,25 @@ blob-report/
 *.local.yaml
 *.local.yml
 *.local.json
+
+# Pytest & phase run temporary directories/files at repo root
+.pytest_tmp*/
+.pytest_tmp*.err
+.pytest_tmp*.json
+.aegis-*/
+
+# Reports, UI audit evidence, and Playwright MCP artifacts
+reports/
+.playwright-mcp/
+web/evidence/
+
+# Misc temporary / staging outputs & Windows shell leakage
+%SystemDrive%/
+.evidence-staging/
+.frontend-acceptance/
+.live-acceptance/
+.live-evidence/
+.p38_operator_root.txt
+dvaa-second-evaluation.json
+data/
+targets.json

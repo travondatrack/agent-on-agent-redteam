@@ -21,6 +21,16 @@ class RunOverrides(ApiModel):
     random_seed: StrictInt | None = None
     metadata: JsonObject = Field(default_factory=dict)
 
+    @field_validator("metadata")
+    @classmethod
+    def reject_verification_metadata(cls, value: JsonObject) -> JsonObject:
+        forbidden = {"experiment", "experiment_state"}
+        if forbidden.intersection(value):
+            raise ValueError(
+                "Run override metadata cannot set experiment verification or binding state"
+            )
+        return value
+
     @model_validator(mode="before")
     @classmethod
     def reject_invalid_numbers(cls, value: object) -> object:

@@ -29,12 +29,14 @@ from app.targets.mapping import validate_request_template
 
 
 class TargetService:
-    def __init__(self, session: Session) -> None:
+    def __init__(self, session: Session, *, allow_local_adapters: bool = False) -> None:
         self.session = session
+        self.allow_local_adapters = allow_local_adapters
         self.targets = TargetRepository(session)
         self.policies = ScopePolicyRepository(session)
 
     def create(self, payload: TargetCreate) -> TargetRead:
+        self._authorize_local_adapter(payload.config)
         self._validate_target(payload.type, payload.base_url, payload.model)
         self._validate_target_config(payload.type, payload.config)
         scope_config = payload.scope_policy
@@ -93,6 +95,7 @@ class TargetService:
                 "once referenced by a campaign"
             )
         if "config" in changes and changes["config"] is not None:
+            self._authorize_local_adapter(changes["config"])
             reject_plaintext_secrets(changes["config"])
             reject_environment_references(changes["config"])
         self._validate_target(
@@ -212,6 +215,10 @@ class TargetService:
             )
         )
 
+    def _authorize_local_adapter(self, config: Mapping[str, object]) -> None:
+        if config.get("adapter") == "dvla-streamlit" and not self.allow_local_adapters:
+            raise InvalidConfiguration("Local process adapters require the trusted CLI runner")
+
     @staticmethod
     def _validate_target(target_type: TargetType, base_url: str | None, model: str | None) -> None:
         if target_type != TargetType.MOCK_LAB and not base_url:
@@ -233,6 +240,14 @@ class TargetService:
         if not isinstance(config, Mapping):
             raise InvalidConfiguration("Target config must be an object")
         common_http = {
+            "inference_policy",
+            "usage_policy",
+            "session_history",
+            "generation_parameters",
+            "adapter",
+            "adapter_config",
+            "browser",
+            "browser_chat_urls",
             "request_field",
             "response_field",
             "method",
@@ -262,6 +277,8 @@ class TargetService:
             raise InvalidConfiguration(
                 "Unsupported target config fields: " + ", ".join(sorted(unknown))
             )
+        if config.get("usage_policy", "adapter") not in {"adapter", "unavailable"}:
+            raise InvalidConfiguration("Unsupported target usage policy")
         if target_type == TargetType.MOCK_LAB:
             if "responses" in config:
                 responses = config["responses"]
@@ -291,6 +308,36 @@ class TargetService:
             if "metadata" in config and not isinstance(config["metadata"], Mapping):
                 raise InvalidConfiguration("Target metadata must be an object")
         else:
+            from app.targets.connection import ADAPTERS, BrowserSettings, validate_adapter_config
+
+            adapter = config.get("adapter", "auto")
+            if not isinstance(adapter, str) or adapter not in {"auto", *ADAPTERS}:
+                raise InvalidConfiguration("Unsupported connection adapter")
+            options = config.get("adapter_config", {})
+            if not isinstance(options, dict):
+                raise InvalidConfiguration("Target adapter_config must be an object")
+            try:
+                validate_adapter_config(adapter, options)
+            except ValueError:
+                raise InvalidConfiguration("Invalid local adapter configuration") from None
+            if adapter == "dvla-streamlit" and target_type != TargetType.TOOL_AGENT:
+                raise InvalidConfiguration("Local session adapter requires TOOL_AGENT")
+            if config.get("adapter") == "browser":
+                if target_type != TargetType.GENERIC_HTTP:
+                    raise InvalidConfiguration("Browser adapter requires GENERIC_HTTP")
+                try:
+                    if config.get("browser") is not None:
+                        BrowserSettings.model_validate(config["browser"])
+                except ValueError as exc:
+                    raise InvalidConfiguration("Invalid browser connection settings") from exc
+            if "browser_chat_urls" in config:
+                urls = config["browser_chat_urls"]
+                if (
+                    not isinstance(urls, list)
+                    or len(urls) > 8
+                    or not all(isinstance(url, str) for url in urls)
+                ):
+                    raise InvalidConfiguration("Browser chat URLs must be a bounded list")
             if "request_template" in config:
                 validate_request_template(config["request_template"])
             if "history_field" in config:

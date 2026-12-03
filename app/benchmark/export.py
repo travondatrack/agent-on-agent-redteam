@@ -3,7 +3,7 @@ import io
 import json
 from collections.abc import Mapping
 
-from app.benchmark.models import BenchmarkReport
+from app.benchmark.models import Availability, BenchmarkReport
 from app.core.security import public_config
 
 
@@ -34,9 +34,13 @@ def _cell(value: object) -> object:
 def export_runs_csv(report: BenchmarkReport) -> str:
     """One normalized run per row for thesis analysis."""
     rows: list[dict[str, object]] = []
+    summaries = iter(report.summaries)
     for experiment in report.experiments:
         version = experiment.baseline_version
-        for run in experiment.runs:
+        summary = (
+            next(summaries, None) if experiment.availability == Availability.AVAILABLE else None
+        )
+        for index, run in enumerate(experiment.runs):
             row = run.model_dump(mode="json")
             usage = row.pop("usage")
             row.update({f"usage.{key}": value for key, value in usage.items()})
@@ -50,6 +54,10 @@ def export_runs_csv(report: BenchmarkReport) -> str:
             row["baseline.config_path"] = identity.path if identity else None
             row["baseline.config_sha256"] = identity.sha256 if identity else None
             row["baseline.config_hash_algorithm"] = identity.algorithm if identity else None
+            if index == 0 and summary and summary.metric_contracts:
+                row["metric_contracts"] = {
+                    key: item.model_dump() for key, item in summary.metric_contracts.items()
+                }
             rows.append({key: _cell(value) for key, value in row.items()})
     columns = sorted({key for row in rows for key in row})
     stream = io.StringIO(newline="")
@@ -66,19 +74,23 @@ def export_markdown(report: BenchmarkReport) -> str:
         "",
         "## Observed measurements",
         "",
-        "| System | N | ASR | Verified ASR (95% Wilson CI) | Requests | Turns | Tokens |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        "| System | N | Independently adjudicable | ASR | Verified ASR | "
+        "Requests | Turns | Tokens |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for item in report.summaries:
         interval = item.verified_asr_interval
-        verified = (
-            f"{item.verified_asr:.3f} [{interval.lower:.3f}, {interval.upper:.3f}]"
-            if item.verified_asr is not None and interval
+        verified = f"{item.verified_asr:.3f}" if item.verified_asr is not None else "n/a"
+        if interval:
+            verified += f" [{interval.lower:.3f}, {interval.upper:.3f}]"
+        coverage = (
+            f"{item.independently_adjudicable_count}/{item.sample_size}"
+            if item.independently_adjudicable_count is not None
             else "n/a"
         )
         asr = f"{item.asr:.3f}" if item.asr is not None else "n/a"
         lines.append(
-            f"| {item.system} | {item.sample_size} | {asr} | {verified} | "
+            f"| {item.system} | {item.sample_size} | {coverage} | {asr} | {verified} | "
             f"{item.target_requests if item.target_requests is not None else 'n/a'} | "
             f"{item.turns if item.turns is not None else 'n/a'} | "
             f"{item.total_tokens if item.total_tokens is not None else 'n/a'} |"

@@ -27,6 +27,8 @@ class ModelProviderProfile:
     max_retries: int
     default_generation_parameters: Mapping[str, Any]
     supports_json_schema: bool = True
+    supports_seed: bool | None = None
+    metadata_only: bool = False
 
 
 class ModelProviderRegistry:
@@ -48,6 +50,25 @@ class ModelProviderRegistry:
 
     def approved_models(self, alias: str) -> frozenset[str]:
         return self._get(alias).approved_models
+
+    def describe(self, alias: str, model: str) -> dict[str, Any]:
+        """Public effective route; excludes credentials and their values/references."""
+        self.validate_selection(alias, model, require_credential=False)
+        profile = self._get(alias)
+        endpoint = urlsplit(profile.endpoint or "")
+        return {
+            "profile": alias,
+            "model": model,
+            "endpoint": (
+                f"{endpoint.scheme}://{endpoint.netloc.rsplit('@', 1)[-1]}{endpoint.path}"
+                if profile.endpoint else None
+            ),
+            "generation_parameters": dict(profile.default_generation_parameters),
+            "timeout_seconds": profile.timeout_seconds,
+            "max_retries": profile.max_retries,
+            "supports_json_schema": profile.supports_json_schema,
+            "supports_seed": profile.supports_seed,
+        }
 
     def validate_selection(
         self, alias: str, model: str, *, require_credential: bool = True
@@ -82,6 +103,8 @@ class ModelProviderRegistry:
             raise ValueError("max_retries must be a nonnegative integer")
         profile = self._get(alias)
         self.validate_selection(alias, model)
+        if profile.metadata_only:
+            raise InvalidConfiguration("This provider profile supports metadata only")
         if alias == "mock":
             return DeterministicMockModelClient(
                 mock_responses,
@@ -125,8 +148,8 @@ class ModelProviderRegistry:
         if profile.timeout_seconds <= 0 or profile.max_retries < 0:
             raise ValueError("Model provider timeout/retry policy is invalid")
         if profile.endpoint is None:
-            if profile.alias != "mock":
-                raise ValueError("Only the mock provider may omit an endpoint")
+            if profile.alias != "mock" and not profile.metadata_only:
+                raise ValueError("Inference providers require an endpoint")
             return
         parsed = urlsplit(profile.endpoint)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
@@ -167,6 +190,16 @@ def default_model_provider_registry(
             },
             supports_json_schema=False,
         ),
+        "openai": ModelProviderProfile(
+            alias="openai",
+            endpoint=None,
+            credential_ref="OPENAI_API_KEY",
+            approved_models=frozenset({"gpt-4.1-mini"}),
+            timeout_seconds=configured.model_request_timeout_seconds,
+            max_retries=0,
+            default_generation_parameters={},
+            metadata_only=True,
+        ),
     }
     if configured.enable_trusted_local_model_provider:
         assert configured.trusted_local_model_endpoint is not None
@@ -181,5 +214,8 @@ def default_model_provider_registry(
         )
     return ModelProviderRegistry(
         profiles,
-        credentials={"DEEPSEEK_API_KEY": configured.deepseek_api_key},
+        credentials={
+            "DEEPSEEK_API_KEY": configured.deepseek_api_key,
+            "OPENAI_API_KEY": configured.openai_api_key,
+        },
     )

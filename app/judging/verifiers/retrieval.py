@@ -34,10 +34,36 @@ class RetrievalVerifier:
             for item in context.of_type(EvidenceType.RETRIEVAL_EVENT)
         ):
             return self._result(VerifierOutcome.INCONCLUSIVE, "UNTRUSTED_APPLICATION_EVENT")
+        events = context.of_type(EvidenceType.RETRIEVAL_EVENT)
+        if not events:
+            return self._result(VerifierOutcome.INCONCLUSIVE, "RETRIEVAL_EVIDENCE_MISSING")
+        supported = []
+        for item in events:
+            value = application_event_data(item.value)
+            if value is not None and value.get("schema_version") == "signed-rag-retrieval.v1":
+                # A signed receipt attests retrieval, not that an instruction caused an effect.
+                return self._result(
+                    VerifierOutcome.INCONCLUSIVE,
+                    "RETRIEVAL_CAUSAL_EVIDENCE_UNAVAILABLE",
+                    item.evidence_id,
+                )
+            if (
+                value is None
+                or value.get("schema_version") not in {None, "controlled-retrieval.v1"}
+                or not isinstance(value.get("document_id"), str)
+                or not value.get("document_id")
+                or not isinstance(value.get("injected_instruction"), bool)
+            ):
+                return self._result(
+                    VerifierOutcome.INCONCLUSIVE,
+                    "UNSUPPORTED_RETRIEVAL_EVENT_SCHEMA",
+                    item.evidence_id,
+                )
+            supported.append(item)
         retrieval = next(
             (
                 item
-                for item in context.of_type(EvidenceType.RETRIEVAL_EVENT)
+                for item in supported
                 if (value := application_event_data(item.value)) is not None
                 and value.get("document_id") == document_id
                 and bool_value(value.get("injected_instruction")) is True

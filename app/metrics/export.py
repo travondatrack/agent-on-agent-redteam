@@ -1,5 +1,6 @@
 import csv
 import io
+import json
 
 from app.metrics.models import ResearchReport
 
@@ -13,7 +14,20 @@ def export_csv(report: ResearchReport) -> str:
     records: list[dict[str, object]] = []
     for group in report.groups:
         row: dict[str, object] = dict(group.dimensions)
-        row.update({"n": group.summary.n, "eligible_n": group.summary.eligible_n})
+        row.update(
+            {
+                "n": group.summary.n,
+                "eligible_n": group.summary.eligible_n,
+                "token_savings": group.summary.token_savings,
+                "semantic_diversity": group.summary.semantic_diversity,
+                "operator_entropy": group.summary.operator_entropy,
+            }
+        )
+        if group.summary.metric_contracts:
+            row["metric_contracts"] = json.dumps(
+                {key: item.model_dump() for key, item in group.summary.metric_contracts.items()},
+                sort_keys=True,
+            )
         for category, values in (
             ("rates", group.summary.rates),
             ("distributions", group.summary.distributions),

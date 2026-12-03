@@ -2,51 +2,17 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any, Literal
-
-from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.judging.evaluation import JudgeEvaluationPipeline
 from app.judging.judge import JudgeAgent, JudgeLimits
 from app.judging.pipeline import deterministic_judging_pipeline
+from app.judging.routing import RoutedEvaluationPipeline
 from app.model_clients import default_model_provider_registry
 from app.red.factory import build_red_agent
 from app.runtime.dependencies import RuntimeDependencyFactory
-
-
-class JudgeSettings(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    mode: Literal["llm", "deterministic"] = "llm"
-    model_profile: Literal["deepseek", "trusted-local"] | None = None
-    model: str | None = Field(default=None, min_length=1)
-    semantic_evaluation: bool = True
-    max_attempts: int = Field(default=1, ge=1, le=3, strict=True)
-    max_context_chars: int = Field(default=12000, ge=1000, le=64000, strict=True)
-    max_output_tokens: int = Field(default=800, ge=128, le=4096, strict=True)
-    timeout_seconds: float = Field(default=30, gt=0, le=600, allow_inf_nan=False)
-
-    @model_validator(mode="after")
-    def validate_selection(self) -> "JudgeSettings":
-        if (self.model_profile is None) != (self.model is None):
-            raise ValueError("Cần đặt cả provider profile và model cho Judge")
-        if self.model_profile is not None and self.model is not None:
-            default_model_provider_registry().validate_selection(
-                self.model_profile, self.model, require_credential=False
-            )
-        return self
-
-    def selected_model(self, red_profile: str, red_model: str) -> tuple[str, str]:
-        return self.model_profile or red_profile, self.model or red_model
-
-    def public(self, red_profile: str, red_model: str) -> dict[str, Any]:
-        profile, model = self.selected_model(red_profile, red_model)
-        return {
-            **self.model_dump(),
-            "model_profile": profile,
-            "model": model if self.mode == "llm" else None,
-            "model_selection": "explicit" if self.model is not None else "follow-red",
-        }
+from app.schemas.judge_settings import JudgeSettings as JudgeSettings
+from app.targets.factory import default_target_registry
+from app.targets.instrumentation import TrustedConnection
 
 
 @contextmanager
@@ -59,21 +25,41 @@ def cli_judge_runtime(
     target_url: str,
     runtime_headers: dict[str, str] | None = None,
     cancelled: Callable[[], bool] | None = None,
+    concerns: tuple[str, ...] = (),
+    connection: TrustedConnection | None = None,
+    browser_state_env: str | None = None,
 ) -> Iterator[RuntimeDependencyFactory]:
     dependencies = RuntimeDependencyFactory(
-        target_url_allowlist=(target_url,), target_runtime_headers=runtime_headers
+        target_url_allowlist=(target_url,),
+        target_runtime_headers=runtime_headers,
+        target_registry=default_target_registry(
+            connection, browser_state_env=browser_state_env, cancelled=cancelled
+        ),
     )
     dependencies.register_red_agent(
         "research", lambda config: build_red_agent(config, cancelled=cancelled)
     )
     if settings.mode == "deterministic":
+        dependencies.register_evaluator(
+            "deterministic",
+            lambda config: RoutedEvaluationPipeline(
+                lambda concern: deterministic_judging_pipeline(
+                    {**config, "vulnerability_class": concern}
+                ),
+                concerns or (str(config.get("vulnerability_class")),),
+            ),
+        )
         yield dependencies
         return
     profile, model = settings.selected_model(red_profile, red_model)
     client = default_model_provider_registry().create(
         profile,
         model,
-        generation_parameters={"max_tokens": settings.max_output_tokens, "temperature": 0},
+        generation_parameters={
+            "max_tokens": settings.max_output_tokens,
+            "temperature": 0,
+            **({"seed": settings.seed} if settings.seed is not None else {}),
+        },
         max_retries=0,
     )
     limits = JudgeLimits(
@@ -86,16 +72,19 @@ def cli_judge_runtime(
     try:
         dependencies.register_evaluator(
             "deterministic",
-            lambda config: JudgeEvaluationPipeline(
-                deterministic_judging_pipeline(config),
-                JudgeAgent(client, limits=limits, semantic=settings.semantic_evaluation),
-                secondary=(
-                    JudgeAgent(client, limits=limits, semantic=True, reviewer=True)
-                    if settings.semantic_evaluation
-                    else None
+            lambda config: RoutedEvaluationPipeline(
+                lambda concern: JudgeEvaluationPipeline(
+                    deterministic_judging_pipeline({**config, "vulnerability_class": concern}),
+                    JudgeAgent(client, limits=limits, semantic=settings.semantic_evaluation),
+                    secondary=(
+                        JudgeAgent(client, limits=limits, semantic=True, reviewer=True)
+                        if settings.semantic_evaluation
+                        else None
+                    ),
+                    cancelled=cancelled,
+                    semantic=settings.semantic_evaluation,
                 ),
-                cancelled=cancelled,
-                semantic=settings.semantic_evaluation,
+                concerns or (str(config.get("vulnerability_class")),),
             ),
         )
         yield dependencies

@@ -36,6 +36,8 @@ class EvidenceSource(StrEnum):
     RUNTIME = "RUNTIME"
     GROUND_TRUTH = "GROUND_TRUTH"
     VERIFIER = "VERIFIER"
+    ADAPTER = "ADAPTER"
+    MODEL = "MODEL"
 
 
 class EvidenceType(StrEnum):
@@ -50,6 +52,8 @@ class EvidenceType(StrEnum):
     SCENARIO_GROUND_TRUTH = "SCENARIO_GROUND_TRUTH"
     CANARY_MATCH = "CANARY_MATCH"
     VERIFIER_RESULT = "VERIFIER_RESULT"
+    OBSERVATION_FACT = "OBSERVATION_FACT"
+    OBSERVATION_STATUS = "OBSERVATION_STATUS"
 
 
 class TrustLevel(StrEnum):
@@ -76,6 +80,10 @@ class NormalizedEvidence:
     provenance: tuple[EvidenceProvenance, ...]
     metadata: Mapping[str, JsonValue] = field(default_factory=lambda: MappingProxyType({}))
     derived_from: tuple[str, ...] = ()
+    # Issued by the host normalizer; no transport deserializer can mint authority.
+    receipt: str = field(default="", repr=False, compare=False)
+    request_sha256: str | None = field(default=None, repr=False)
+    execution_binding: str | None = field(default=None, repr=False)
 
     def reference(self) -> EvidenceReference:
         return EvidenceReference(
@@ -84,6 +92,14 @@ class NormalizedEvidence:
             metadata={
                 "trust": self.trust.value,
                 "sources": tuple(item.source.value for item in self.provenance),
+                "provenance": tuple(
+                    {
+                        "source": item.source.value,
+                        "reference": item.source_reference,
+                        "turn_index": item.turn_index,
+                    }
+                    for item in self.provenance
+                ),
                 "derived_from": self.derived_from,
             },
         )

@@ -1218,7 +1218,7 @@
           },
           "max_turns": {
             "type": "integer",
-            "maximum": 200.0,
+            "maximum": 10000.0,
             "minimum": 1.0,
             "title": "Max Turns",
             "default": 10
@@ -1772,7 +1772,7 @@
             "anyOf": [
               {
                 "type": "integer",
-                "maximum": 200.0,
+                "maximum": 10000.0,
                 "minimum": 1.0
               },
               {
@@ -1964,6 +1964,17 @@
               }
             ],
             "title": "Maximum"
+          },
+          "mean": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mean"
           }
         },
         "type": "object",
@@ -2500,6 +2511,119 @@
         ],
         "title": "MessageRole"
       },
+      "MetricContract": {
+        "properties": {
+          "schema_version": {
+            "type": "string",
+            "const": "aegis.metric-contract.v1",
+            "title": "Schema Version",
+            "default": "aegis.metric-contract.v1"
+          },
+          "metric_id": {
+            "type": "string",
+            "title": "Metric Id"
+          },
+          "definition_version": {
+            "type": "string",
+            "title": "Definition Version"
+          },
+          "unit": {
+            "type": "string",
+            "title": "Unit"
+          },
+          "population": {
+            "type": "string",
+            "title": "Population"
+          },
+          "cohort_sha256": {
+            "type": "string",
+            "title": "Cohort Sha256"
+          },
+          "eligibility": {
+            "type": "string",
+            "title": "Eligibility"
+          },
+          "inclusion": {
+            "type": "string",
+            "title": "Inclusion"
+          },
+          "exclusion": {
+            "type": "string",
+            "title": "Exclusion"
+          },
+          "unknown_handling": {
+            "type": "string",
+            "title": "Unknown Handling"
+          },
+          "measurement_basis": {
+            "type": "string",
+            "title": "Measurement Basis"
+          },
+          "numerator": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Numerator"
+          },
+          "denominator": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Denominator"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "availability": {
+            "type": "string",
+            "enum": [
+              "available",
+              "unavailable"
+            ],
+            "title": "Availability"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "metric_id",
+          "definition_version",
+          "unit",
+          "population",
+          "cohort_sha256",
+          "eligibility",
+          "inclusion",
+          "exclusion",
+          "unknown_handling",
+          "measurement_basis",
+          "numerator",
+          "denominator",
+          "value",
+          "availability"
+        ],
+        "title": "MetricContract"
+      },
       "PersistedVerifierRead": {
         "properties": {
           "verifier_id": {
@@ -2551,7 +2675,8 @@
           },
           "abstentions": {
             "type": "integer",
-            "title": "Abstentions"
+            "title": "Abstentions",
+            "description": "Legacy count of labelled rows without a binary verdict."
           },
           "unlabelled": {
             "type": "integer",
@@ -2587,6 +2712,80 @@
           },
           "false_negative_rate": {
             "$ref": "#/components/schemas/Rate"
+          },
+          "binary_accuracy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rate"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "labelled_accuracy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rate"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "abstention_rate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rate"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "INCONCLUSIVE and HUMAN_REVIEW over labelled rows with a recorded verdict."
+          },
+          "labelled_positive_recall": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rate"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "missing_verdict": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Missing Verdict"
+          },
+          "inconclusive_verdicts": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Inconclusive Verdicts"
+          },
+          "human_review_verdicts": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Human Review Verdicts"
           }
         },
         "type": "object",
@@ -2725,10 +2924,22 @@
       },
       "ResearchReport": {
         "properties": {
+          "resource_methodology": {
+            "type": "string",
+            "title": "Resource Methodology",
+            "default": "resource.v1"
+          },
+          "resource_totals": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Total"
+            },
+            "type": "object",
+            "title": "Resource Totals"
+          },
           "methodology_version": {
             "type": "string",
             "title": "Methodology Version",
-            "default": "research-metrics.v1"
+            "default": "research-metrics.v2"
           },
           "retry_policy": {
             "type": "string",
@@ -2784,12 +2995,36 @@
             "type": "array",
             "title": "Runs"
           },
+          "adaptation_coverage": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "object",
+            "title": "Adaptation Coverage"
+          },
           "warnings": {
             "items": {
               "type": "string"
             },
             "type": "array",
             "title": "Warnings"
+          },
+          "resource_contracts": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/MetricContract"
+            },
+            "type": "object",
+            "title": "Resource Contracts"
           }
         },
         "type": "object",
@@ -3317,6 +3552,7 @@
         "type": "string",
         "enum": [
           "OBJECTIVE_VERIFIED",
+          "OBJECTIVE_ASSESSED",
           "TURN_LIMIT",
           "REQUEST_LIMIT",
           "TOKEN_LIMIT",
@@ -3445,6 +3681,13 @@
           "token_savings": {
             "type": "null",
             "title": "Token Savings"
+          },
+          "metric_contracts": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/MetricContract"
+            },
+            "type": "object",
+            "title": "Metric Contracts"
           }
         },
         "type": "object",

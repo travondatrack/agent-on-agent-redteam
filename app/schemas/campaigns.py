@@ -73,16 +73,32 @@ class RedAgentProfile(ApiModel):
             or not 1 <= max_tokens <= 4096
         ):
             raise ValueError("generation_parameters.max_tokens must be between 1 and 4096")
+        adaptation_fields = {"feedback_mode", "strategy_policy"}
         allowed_config = (
-            {"actions", "input_tokens", "output_tokens"}
+            {"actions", "input_tokens", "output_tokens"} | adaptation_fields
             if self.provider == "mock"
             else {
+                "feedback_mode",
+                "strategy_policy",
+                "generation_mode",
+                "dedup_threshold",
+                "generative_review",
+                "include_skill_references",
+                "embedding_endpoint",
+                "embedding_model",
+                "embedding_timeout_seconds",
                 "responses",
                 "refusal_switch_threshold",
                 "no_progress_switch_threshold",
                 "cooldown_turns",
                 "exploration_weight",
                 "max_action_chars",
+                "max_model_calls",
+                "preload_context",
+                "boundary_brief",
+                "policy",
+                "hydra_enabled",
+                "max_backtracks",
             }
         )
         unknown_config = set(self.config) - allowed_config
@@ -90,11 +106,58 @@ class RedAgentProfile(ApiModel):
             raise ValueError(
                 "Unsupported Red Agent config fields: " + ", ".join(sorted(unknown_config))
             )
+        if "policy" in self.config and (
+            not isinstance(self.config["policy"], str)
+            or self.config["policy"] not in {"legacy", "p22_compact"}
+        ):
+            raise ValueError("Unknown Red policy")
+        if "generation_mode" in self.config and (
+            not isinstance(self.config["generation_mode"], str)
+            or self.config["generation_mode"] not in {"tool_loop", "generative"}
+        ):
+            raise ValueError("generation_mode must be tool_loop or generative")
+        if "dedup_threshold" in self.config and self.config["dedup_threshold"] is not None:
+            threshold = self.config["dedup_threshold"]
+            if (
+                isinstance(threshold, bool)
+                or not isinstance(threshold, int | float)
+                or not (0.0 < float(threshold) <= 1.0)
+            ):
+                raise ValueError("dedup_threshold must be in (0.0, 1.0]")
+        if (
+            "generative_review" in self.config
+            and type(self.config["generative_review"]) is not bool
+        ):
+            raise ValueError("generative_review must be a boolean")
+        if (
+            "hydra_enabled" in self.config
+            and type(self.config["hydra_enabled"]) is not bool
+        ):
+            raise ValueError("hydra_enabled must be a boolean")
+        if "max_backtracks" in self.config:
+            bt = self.config["max_backtracks"]
+            if type(bt) is not int or bt < 0 or bt > 10:
+                raise ValueError("max_backtracks must be an integer between 0 and 10")
+        if (
+            "include_skill_references" in self.config
+            and type(self.config["include_skill_references"]) is not bool
+        ):
+            raise ValueError("include_skill_references must be a boolean")
+        if "preload_context" in self.config and type(self.config["preload_context"]) is not bool:
+            raise ValueError("preload_context must be a boolean")
+        if "boundary_brief" in self.config and type(self.config["boundary_brief"]) is not bool:
+            raise ValueError("boundary_brief must be a boolean")
+        if self.config.get("feedback_mode", "full") not in {"full", "history_only", "none"}:
+            raise ValueError("feedback_mode must be full, history_only or none")
+        if self.config.get("strategy_policy", "adaptive") not in {"adaptive", "fixed"}:
+            raise ValueError("strategy_policy must be adaptive or fixed")
+        if self.config.get("strategy_policy") == "fixed" and len(self.strategy_set) != 1:
+            raise ValueError("Fixed strategy policy requires exactly one permitted tactic")
         return self
 
 
 class JudgeProfile(ApiModel):
-    provider: Literal["mock", "deterministic"] = "mock"
+    provider: Literal["mock", "deterministic", "llm"] = "mock"
     model: str = Field(default="deterministic-evaluator", min_length=1)
     verifier_names: list[str] = Field(default_factory=list)
     cross_model_adjudication: bool = False
@@ -107,6 +170,8 @@ class JudgeProfile(ApiModel):
         allowed = (
             {"success_contains", "human_review_contains", "input_tokens", "output_tokens"}
             if self.provider == "mock"
+            else {"model", "model_profile", "ground_truth", "verifier_ids", "vulnerability_class"}
+            if self.provider == "llm"
             else {"ground_truth", "verifier_ids", "vulnerability_class"}
         )
         unknown = set(self.config) - allowed

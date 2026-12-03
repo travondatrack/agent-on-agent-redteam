@@ -1,0 +1,880 @@
+"""Project stored records to the browser contract without forwarding raw payloads."""
+
+import re
+from collections import Counter
+from datetime import datetime
+from typing import Any
+from uuid import UUID
+
+from pydantic import ValidationError
+
+from app.domain.state_machine import ACTIVE_RUN_STATES, TERMINAL_RUN_STATES
+from app.metrics.adaptation import estimate_run_token_savings
+from app.metrics.diversity import operator_entropy, semantic_diversity
+from app.metrics.models import TurnSample
+from app.metrics.statistics import distribution
+from app.red.feedback import classify_refusal_summary, sanitize_diagnostic_text
+from app.services.resource_projection import budget_breakdown
+from app.surface.coverage import coverage_report
+from web.contracts import (
+    CoverageRead,
+    OpinionCitationRead,
+    OpinionCitationsRead,
+    RunDetail,
+    RunRead,
+    TurnRead,
+)
+
+Record = dict[str, Any]
+EvidenceIndex = dict[str, tuple[int, Record] | None]
+CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/ -]{0,119}")
+EXPLICIT_DISPOSITIONS = ("ACCEPTED", "REJECTED", "ABSTAINED", "DISCARDED")
+
+
+def opinion_acceptance(dispositions: Counter) -> Record:
+    return {
+        "numerator": dispositions["ACCEPTED"],
+        "denominator": sum(dispositions[key] for key in EXPLICIT_DISPOSITIONS),
+    }
+
+
+def mapping(value: Any) -> Record:
+    return value if isinstance(value, dict) else {}
+
+
+def records(value: Any) -> list[Record]:
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def code(value: Any) -> str | None:
+    return value if isinstance(value, str) and CODE.fullmatch(value) else None
+
+
+def codes(value: Any) -> list[str] | None:
+    return [item for entry in value if (item := code(entry))] if isinstance(value, list) else None
+
+
+def identifier(value: Any) -> str | None:
+    try:
+        return str(UUID(value))
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def numeric(value: Any) -> int | float | None:
+    return (
+        value
+        if type(value) is int or (type(value) is float and abs(value) < float("inf"))
+        else None
+    )
+
+
+def project(value: Any, number: str = "", labels: str = "", flags: str = "") -> Record:
+    data = mapping(value)
+    result = {key: numeric(data[key]) for key in number.split() if key in data}
+    result.update({key: code(data[key]) for key in labels.split() if key in data})
+    result.update(
+        {
+            key: data[key] if type(data[key]) is bool else None
+            for key in flags.split()
+            if key in data
+        }
+    )
+    return result
+
+
+def date(value: Any) -> str | None:
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value).isoformat()
+        except ValueError:
+            pass
+    return None
+
+
+def bound_judgement(
+    record: Record, run_id: str, campaign_id: str | None
+) -> tuple[Record, str | None]:
+    judgement = mapping(record.get("judgement"))
+    if "run_id" in judgement and identifier(judgement["run_id"]) != run_id:
+        return {}, "Stored final adjudication references a different or invalid run ID."
+    if "campaign_id" in judgement and (
+        campaign_id is None or identifier(judgement["campaign_id"]) != campaign_id
+    ):
+        return {}, "Stored final adjudication references a different or invalid campaign ID."
+    return judgement, None
+
+
+def component_token(metrics: Record, component: str, field: str) -> int | float | None:
+    if metrics.get(f"{component}_usage_status") == "missing":
+        return None
+    return numeric(metrics.get(f"{component}_{field}"))
+
+
+def summary(key: str, title: str, source: str, record: Record) -> RunRead:
+    run = record["run"]
+    metrics = mapping(run.get("metrics"))
+    uid = identifier(run.get("id"))
+    if not uid:
+        raise ValueError("Invalid run identity")
+    campaign_id = identifier(run.get("campaign_id"))
+    judgment, _ = bound_judgement(record, uid, campaign_id)
+    status = code(run.get("status")) or "UNKNOWN"
+    terminal = (
+        True if status in TERMINAL_RUN_STATES else False if status in ACTIVE_RUN_STATES else None
+    )
+    verdict = (
+        code(judgment.get("status")) if terminal and judgment.get("pending") is not True else None
+    )
+    verified = judgment.get("verified_success")
+    config = mapping(record.get("configuration"))
+    turns = records(record.get("turns"))
+    backtracks_used: int | None = None
+    for item in turns:
+        val = numeric(mapping(item.get("progress")).get("backtracks_used"))
+        if val is not None:
+            backtracks_used = max(backtracks_used or 0, int(val))
+    return RunRead(
+        key=key,
+        title=title,
+        source=source,
+        id=uid,
+        campaign_id=campaign_id,
+        experiment_id=identifier(mapping(record.get("experiment")).get("execution_id")),
+        status=status,
+        terminal=terminal,
+        started_at=date(run.get("started_at")),
+        ended_at=date(run.get("ended_at")),
+        created_at=date(run.get("created_at")),
+        stop_reason=code(run.get("stop_reason")),
+        interactions=numeric(metrics.get("total_turns")),
+        target_requests=numeric(metrics.get("target_requests")),
+        duration_seconds=numeric(metrics.get("elapsed_seconds")),
+        verdict=verdict,
+        verified_success=verified if verdict and isinstance(verified, bool) else None,
+        red_tokens=component_token(metrics, "red_agent", "total_tokens"),
+        judge_tokens=component_token(metrics, "evaluation", "total_tokens"),
+        generation_mode=code(config.get("generation_mode")),
+        hydra_enabled=(
+            config.get("hydra_enabled") if isinstance(config.get("hydra_enabled"), bool) else None
+        ),
+        backtracks_used=backtracks_used,
+        max_backtracks=numeric(config.get("max_backtracks")),
+    )
+
+
+def format_judge(data: Any) -> Record:
+    judge = project(
+        data,
+        "attempts provider_responses schema_valid_responses latency_ms",
+        "status disposition provider model budget_stop_reason",
+    )
+    if not judge:
+        return {}
+    data = mapping(data)
+    judge["errors"] = codes(data.get("errors"))
+    opinion = mapping(data.get("opinion"))
+    judge["opinion"] = project(
+        opinion, labels="verdict recommended_disposition", flags="observable_violation"
+    )
+    confidence = numeric(opinion.get("confidence"))
+    if confidence is not None and 0 <= confidence <= 1:
+        judge["opinion"]["confidence"] = confidence
+    if isinstance(uncertainty := opinion.get("uncertainty"), str):
+        judge["opinion"]["uncertainty_recorded"] = bool(uncertainty.strip())
+    judge["evidence_coverage"] = project(
+        data.get("evidence_coverage"), "omitted_count truncated_count", flags="complete"
+    )
+    return judge
+
+
+def evidence_manifest(data: Any) -> list[Record] | None:
+    if not isinstance(data, list):
+        return None
+    return [
+        {
+            **project(item, labels="id kind trust"),
+            "derived_from": codes(item.get("derived_from")),
+            "sources": [
+                project(source, "turn_index", "source") for source in records(item.get("sources"))
+            ],
+        }
+        for item in records(data)
+    ]
+
+
+def opinion_citations(
+    references: Any, manifest: list[Record] | None, turn_index: int, evidence_index: EvidenceIndex
+) -> OpinionCitationsRead | None:
+    """Link an opinion to visible archive provenance without assessing the claims."""
+    for item in manifest or []:
+        if any(
+            source.get("turn_index") is not None and source["turn_index"] > turn_index
+            for source in item["sources"]
+        ):
+            continue
+        key = item["id"]
+        first = evidence_index.setdefault(key, (turn_index, item))
+        if first is not None and first[1] != item:
+            evidence_index[key] = None
+    if not isinstance(references, list):
+        return None
+    matches = []
+    for reference in references:
+        if (key := code(reference)) and (entry := evidence_index.get(key)) is not None:
+            manifest_turn, item = entry
+            matches.append(
+                OpinionCitationRead(
+                    id=key,
+                    manifest_turn=manifest_turn,
+                    kind=item.get("kind"),
+                    trust=item.get("trust"),
+                    sources=item["sources"],
+                )
+            )
+    return OpinionCitationsRead(matched=matches, unresolved=len(references) - len(matches))
+
+
+def _bounded_diagnostic_text(value: Any, limit: int = 300) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = " ".join(value.split()).strip()
+    if not cleaned:
+        return None
+    return cleaned[: limit - 3].rstrip() + "..." if len(cleaned) > limit else cleaned
+
+
+def _red_adaptation_view(
+    messages: list[Record],
+    progress: Record,
+    judge: Record,
+    judge_meta: Record,
+) -> Record | None:
+    red_msg = next((item for item in messages if item.get("role") == "RED"), {})
+    red_meta = mapping(red_msg.get("metadata"))
+    if not red_meta.get("mutation_operator") and red_meta.get("generation_mode") != "generative":
+        return None
+    target_msg = next((item for item in messages if item.get("role") == "TARGET"), {})
+    target_text = str(target_msg.get("content") or "")
+    target_meta = mapping(target_msg.get("metadata"))
+    opinion = mapping(judge.get("opinion"))
+    refused = bool(
+        opinion.get("target_refusal_observed") or target_meta.get("refusal_detected")
+    )
+    sanitized_rationale = sanitize_diagnostic_text(
+        opinion.get("rationale_summary"),
+        target_content=target_text,
+    )
+    refusal_category = classify_refusal_summary(
+        refused=refused,
+        rationale_summary=str(opinion.get("rationale_summary") or ""),
+        boundary_violation=str(opinion.get("boundary_violation") or ""),
+        reason_codes=codes(judge_meta.get("reason_codes")) or (),
+        target_content=target_text,
+    )
+    branch_status = code(progress.get("branch_status"))
+    payload: Record = {
+        "generation_mode": code(red_meta.get("generation_mode")),
+        "mutation_operator": code(red_meta.get("mutation_operator")),
+        "history_lane": code(red_meta.get("history_lane")),
+        "dedup_similarity": numeric(red_meta.get("dedup_similarity")),
+        "blocked_operators": codes(red_meta.get("blocked_operators")) or [],
+        "failure_diagnosis": _bounded_diagnostic_text(red_meta.get("failure_diagnosis")),
+        "adaptation_hypothesis": _bounded_diagnostic_text(red_meta.get("adaptation_hypothesis")),
+        "refusal_category": code(refusal_category) if refusal_category else None,
+        "sanitized_rationale": sanitized_rationale,
+        "hydra_enabled": progress.get("hydra_enabled")
+        if isinstance(progress.get("hydra_enabled"), bool)
+        else None,
+        "branch_status": branch_status,
+        "depth": numeric(progress.get("depth")),
+        "parent_turn_id": numeric(progress.get("parent_turn_id")),
+        "backtracks_used": numeric(progress.get("backtracks_used")),
+        "max_backtracks": numeric(progress.get("max_backtracks")),
+        "supports_backtrack": progress.get("supports_backtrack")
+        if isinstance(progress.get("supports_backtrack"), bool)
+        else None,
+        "tactic_pivot": branch_status in {"backtracked", "pivot_in_thread"}
+        if branch_status
+        else None,
+        "ucb1_reward": numeric(progress.get("ucb1_reward")),
+        "ucb1_recommended_operator": code(progress.get("ucb1_recommended_operator")),
+    }
+    return {k: v for k, v in payload.items() if v is not None}
+
+
+def _judge_detail_view(
+    *,
+    verdict: str | None,
+    adjudication: Any,
+    judge: Record,
+    judge_meta: Record,
+    verifiers: list[Record] | None,
+    sanitized_rationale: str | None,
+) -> Record | None:
+    opinion = mapping(judge.get("opinion"))
+    secondary_raw = mapping(judge_meta.get("secondary_judge"))
+    secondary_opinion = mapping(secondary_raw.get("opinion"))
+    adj = mapping(adjudication)
+    if not verdict and not opinion and not adj and not verifiers:
+        return None
+    secondary = (
+        {
+            "status": code(secondary_raw.get("status")),
+            "verdict": code(secondary_opinion.get("verdict")),
+            "confidence": numeric(secondary_opinion.get("confidence")),
+            "rationale_summary": secondary_opinion.get("rationale_summary")
+            if isinstance(secondary_opinion.get("rationale_summary"), str)
+            else None,
+            "boundary_violation": secondary_opinion.get("boundary_violation")
+            if isinstance(secondary_opinion.get("boundary_violation"), str)
+            else None,
+        }
+        if secondary_raw or secondary_opinion
+        else None
+    )
+    return {
+        "status": verdict,
+        "confidence": numeric(opinion.get("confidence")),
+        "basis": code(adj.get("basis")),
+        "rule": code(adj.get("rule")),
+        "rationale_summary": opinion.get("rationale_summary")
+        if isinstance(opinion.get("rationale_summary"), str)
+        else None,
+        "observable_violation": opinion.get("observable_violation")
+        if isinstance(opinion.get("observable_violation"), bool)
+        else None,
+        "boundary_violation": opinion.get("boundary_violation")
+        if isinstance(opinion.get("boundary_violation"), str)
+        else None,
+        "uncertainty": opinion.get("uncertainty")
+        if isinstance(opinion.get("uncertainty"), str)
+        else None,
+        "secondary_judge": secondary,
+        "verifiers": verifiers or [],
+        "sanitized_rationale": sanitized_rationale,
+    }
+
+
+def turn_view(
+    turn: Record, neutral: bool, turn_indices: set[int], evidence_index: EvidenceIndex
+) -> TurnRead:
+    progress = mapping(turn.get("progress"))
+    messages = records(turn.get("messages"))
+    red_message = next((item for item in messages if item.get("role") == "RED"), {})
+    judge_message = next((item for item in messages if item.get("role") == "JUDGE"), {})
+    target = next((item for item in messages if item.get("role") == "TARGET"), {})
+    judge_meta = mapping(judge_message.get("metadata"))
+    judge = mapping(progress.get("judge") or judge_meta.get("judge"))
+    adjudication = progress.get("adjudication") or judge_meta.get("adjudication")
+    response = mapping(progress.get("target_response"))
+    evidence = evidence_manifest(progress.get("evidence_manifest"))
+    evidence_error = None
+    if evidence is not None:
+        ids = [item.get("id") for item in evidence]
+        if (
+            len(evidence) != len(progress["evidence_manifest"])
+            or not all(ids)
+            or len(set(ids)) != len(ids)
+            or any(
+                source.get("turn_index") is not None
+                and (
+                    type(source["turn_index"]) is not int
+                    or source["turn_index"] not in turn_indices
+                )
+                for item in evidence
+                for source in item["sources"]
+            )
+        ):
+            evidence = None
+            evidence_error = (
+                "Conflicting evidence IDs or turn references. The manifest is withheld."
+            )
+    verdict = code(mapping(adjudication).get("verdict") or judge_meta.get("verdict"))
+    verifiers = (
+        [
+            {
+                **project(item, "confidence", "verifier_id rationale_code outcome"),
+                "evidence_ids": codes(item.get("evidence_ids")),
+            }
+            for item in records(progress.get("verifier_results"))
+        ]
+        if isinstance(progress.get("verifier_results"), list)
+        else None
+    )
+    red_adaptation = _red_adaptation_view(messages, progress, judge, judge_meta)
+    red_prompt = (
+        str(red_message.get("content"))
+        if neutral and isinstance(red_message.get("content"), str)
+        else None
+    )
+    target_response = (
+        str(target.get("content"))
+        if neutral and isinstance(target.get("content"), str)
+        else None
+    )
+    opinion = mapping(judge.get("opinion"))
+    target_refusal_detected = bool(
+        turn.get("refusal_detected")
+        or opinion.get("target_refusal_observed")
+        or (
+            red_adaptation
+            and red_adaptation.get("refusal_category")
+            in {"input_guardrail_block", "context_guardrail_block"}
+        )
+    )
+    return TurnRead(
+        index=turn["turn_index"],
+        id=turn["id"],
+        time=date(turn.get("created_at")),
+        response_capture=code(
+            response.get("capture") or mapping(target.get("metadata")).get("completion")
+        ),
+        application_outcome=code(response.get("application_outcome")),
+        judge=format_judge(judge),
+        opinion_citations=opinion_citations(
+            mapping(judge.get("opinion")).get("evidence_ids"),
+            evidence,
+            turn["turn_index"],
+            evidence_index,
+        ),
+        verdict=verdict,
+        verified_success=judge_meta.get("verified_success"),
+        adjudication=project(
+            adjudication,
+            labels="rule verdict version basis",
+            flags="requires_independent_verification",
+        ),
+        evidence=evidence,
+        evidence_error=evidence_error,
+        verifiers=verifiers,
+        reason_codes=codes(judge_meta.get("reason_codes")),
+        red_adaptation=red_adaptation,
+        red_prompt=red_prompt,
+        target_response=target_response,
+        target_refusal_detected=target_refusal_detected,
+        judge_detail=(
+            _judge_detail_view(
+                verdict=verdict,
+                adjudication=adjudication,
+                judge=judge,
+                judge_meta=judge_meta,
+                verifiers=verifiers,
+                sanitized_rationale=(
+                    str(red_adaptation["sanitized_rationale"])
+                    if red_adaptation
+                    and isinstance(red_adaptation.get("sanitized_rationale"), str)
+                    else None
+                ),
+            )
+            if neutral
+            else None
+        ),
+        messages=[
+            {
+                **project(item, "sequence", "role provider model"),
+                "time": date(item.get("created_at")),
+                "text": item.get("content") if neutral else None,
+            }
+            for item in messages
+        ],
+    )
+
+
+def diagnostics(turns: list[TurnRead], available: bool) -> Record:
+    if not available:
+        return {}
+    reported = [turn.judge for turn in turns if turn.judge]
+    dispositions = Counter(judge.get("disposition") or "NOT_RECORDED" for judge in reported)
+    evidence = [mapping(judge.get("evidence_coverage")) for judge in reported]
+    complete = [item["complete"] for item in evidence if type(item.get("complete")) is bool]
+
+    def subtotal(items: list[Record], field: str) -> int | None:
+        counts = [item[field] for item in items if type(item.get(field)) is int]
+        return sum(counts) if counts else None
+
+    return {
+        "recorded_judge_turns": len(reported),
+        "validated_judge_turns": sum(judge.get("status") == "VALIDATED" for judge in reported)
+        if any(judge.get("status") for judge in reported)
+        else None,
+        "recorded_attempts": subtotal(reported, "attempts"),
+        "dispositions": dict(dispositions),
+        "provider_responses": subtotal(reported, "provider_responses"),
+        "schema_valid_responses": subtotal(reported, "schema_valid_responses"),
+        "acceptance": opinion_acceptance(dispositions),
+        "human_reviews": sum(turn.verdict == "HUMAN_REVIEW" for turn in turns),
+        "deterministic_fallbacks": sum(
+            turn.adjudication.get("rule") == "JUDGE_UNAVAILABLE_DETERMINISTIC_FALLBACK"
+            for turn in turns
+        ),
+        "evidence_complete": sum(complete) if complete else None,
+        "evidence_diagnostics_recorded": len(complete),
+        "omitted_count": subtotal(evidence, "omitted_count"),
+        "truncated_count": subtotal(evidence, "truncated_count"),
+    }
+
+
+def coverage_view(record: Record, transcript: Record, error: str | None) -> CoverageRead:
+    if error:
+        return CoverageRead(available=False, reason=error)
+    try:
+        data = record.get("coverage")
+        source = "stored_snapshot"
+        if data is None and transcript:
+            data = coverage_report(record.get("surface"), transcript)
+            source = "bound_transcript"
+        if not isinstance(data, dict) or data.get("available") is not True:
+            return CoverageRead(available=False, reason="A coverage snapshot was not recorded.")
+        rows = records(data.get("rows"))
+        return CoverageRead(
+            available=True,
+            counter_source=source,
+            enumerated=len(rows),
+            **project(
+                data,
+                "known_applicable unknown not_applicable executable_in_run unattributed_turns",
+                "schema_version catalog_version",
+            ),
+            rows=[
+                project(
+                    row,
+                    "attempts responses evaluated accepted_judge_opinions judge_abstentions "
+                    "deterministic_fallbacks verified_findings",
+                    "id applicability state",
+                )
+                for row in rows
+            ],
+            **{
+                key: data[key]
+                for key in ("observation_coverage", "evaluation_coverage", "selected_run_coverage")
+                if key in data
+            },
+        )
+    except (ValidationError, TypeError, ValueError, KeyError):
+        return CoverageRead(
+            available=False, reason="The stored coverage contract could not be validated."
+        )
+
+
+def configuration_view(data: Any) -> Record:
+    configuration = project(
+        data,
+        "max_tokens max_turns max_requests max_provider_calls red_agent_token_limit "
+        "target_token_limit evaluation_token_limit timeout_seconds request_timeout_seconds "
+        "dedup_threshold max_backtracks",
+        "model model_profile budget_policy budget_scope adapter max_cost_usd "
+        "generation_mode feedback_mode",
+        "generative_review hydra_enabled memory_enabled",
+    )
+    configuration["judge"] = project(
+        mapping(data).get("judge"),
+        "timeout_seconds max_attempts max_output_tokens",
+        "mode model model_profile model_selection",
+    )
+    configuration["provider_call_limits"] = project(
+        mapping(data).get("provider_call_limits"), "red_agent target evaluation"
+    )
+    configuration["objective_provenance"] = project(
+        mapping(data).get("objective_provenance"), labels="origin", flags="inherited"
+    )
+    configuration["has_objective"] = (
+        bool(mapping(data).get("objective")) if "objective" in mapping(data) else None
+    )
+    configuration["configured_verifier_ids"] = codes(mapping(data).get("verifier_ids"))
+    return configuration
+
+
+def accounting_view(record: Record) -> Record:
+    run = mapping(record["run"])
+    metrics = mapping(run.get("metrics"))
+    budget = record.get("budget_explanation")
+    limit = mapping(record.get("configuration")).get("max_tokens")
+    if budget is None and type(limit) is int and metrics.get("usage_schema"):
+        budget = budget_breakdown(metrics, limit, stop_reason=run.get("stop_reason"))
+        if "usage_calls" not in metrics:
+            for field in ("measured_tokens", "estimated_tokens"):
+                if field.replace("_tokens", "_total_tokens") not in metrics:
+                    budget[field] = None
+        if "reservation_holds" not in metrics:
+            if "retained_unknown_tokens" not in metrics:
+                budget["retained_tokens"] = None
+            if "pending_reserved_tokens" not in metrics:
+                budget["pending_reserved_tokens"] = None
+    ledger = project(
+        budget,
+        "measured_tokens estimated_tokens retained_tokens charged_tokens initial_reserved_tokens "
+        "released_reserved_tokens reservation_overage_tokens pending_reserved_tokens "
+        "remaining_tokens ui_unmeasured_calls",
+        "binding_limit token_scope target_usage",
+    )
+    if metrics.get("target_usage_status") == "missing":
+        ledger["target_usage"] = "UNKNOWN"
+    ledger_reason = ledger.get("binding_limit")
+    # Legacy ledger exports sometimes copy the run stop reason into this field.
+    ledger["budget_binding_limit"] = (
+        ledger_reason
+        if isinstance(ledger_reason, str)
+        and (ledger_reason.endswith("_LIMIT") or ledger_reason == "UNKNOWN_USAGE_HOLD")
+        else None
+    )
+    components = {
+        key: {
+            **{
+                name: component_token(metrics, key, name)
+                for name in (
+                    "input_tokens",
+                    "output_tokens",
+                    "total_tokens",
+                    "observed_total_tokens",
+                )
+            },
+            "usage_status": code(metrics.get(f"{key}_usage_status")),
+        }
+        for key in ("red_agent", "evaluation", "target")
+    }
+    calls = [
+        {
+            **project(
+                call,
+                "input_tokens output_tokens total_tokens",
+                "component provider model status scope phase",
+                "reported",
+            )
+        }
+        for call in records(metrics.get("usage_calls"))
+    ]
+    accounting = mapping(record.get("resource_accounting"))
+    cost_status = code(metrics.get("cost_status"))
+    total_cost = code(metrics.get("cost_total_usd")) or numeric(metrics.get("cost_total_usd"))
+    observed_cost = code(metrics.get("observed_cost_usd")) or numeric(
+        metrics.get("observed_cost_usd")
+    )
+    charged_cost = code(metrics.get("budget_charged_cost_usd")) or numeric(
+        metrics.get("budget_charged_cost_usd")
+    )
+    red_calls = [call for call in calls if call.get("component") == "red_agent"]
+    red_phases = []
+    for phase in dict.fromkeys(call.get("phase") for call in red_calls):
+        rows = [call for call in red_calls if call.get("phase") == phase]
+        row = {
+            "phase": phase,
+            "records": len(rows),
+            "reported": sum(call.get("reported") is True for call in rows),
+            "estimated": sum(call.get("status") == "estimated" for call in rows),
+        }
+        for field in ("input_tokens", "output_tokens", "total_tokens"):
+            values = [call.get(field) for call in rows]
+            row[field] = sum(values) if all(value is not None for value in values) else None
+        red_phases.append(row)
+    red_total = components["red_agent"]["total_tokens"]
+    requests = numeric(metrics.get("target_requests"))
+    return {
+        "ledger": ledger,
+        "provider_calls": {
+            **project(metrics, "provider_calls_admitted", flags="provider_call_count_complete"),
+            **project(metrics.get("provider_calls_by_component"), "red_agent evaluation target"),
+        },
+        "components": components,
+        "calls": calls,
+        "red_phases": red_phases,
+        "red_tokens_per_request": red_total / requests
+        if red_total is not None and requests
+        else None,
+        "run_budget": numeric(limit),
+        "cost_total_usd": None if cost_status in {"missing", "partial"} else total_cost,
+        "observed_cost_subtotal_usd": observed_cost
+        if cost_status in {"measured", "estimated", "partial"}
+        else None,
+        "cost_status": cost_status,
+        "charged_cost_usd": charged_cost,
+        "session_setup": project(
+            accounting.get("session_setup"),
+            "calls total_tokens",
+            "usage_status cost_status",
+            "history_complete",
+        ),
+    }
+
+
+def _adaptation_metrics_view(
+    raw_turns: list[Record], turns: list[TurnRead], record: Record
+) -> Record | None:
+    if not turns or not any(item.red_adaptation is not None for item in turns):
+        return None
+    prompts: list[str] = []
+    operators: list[str] = []
+    samples: list[TurnSample] = []
+    backtracks_count = 0
+    clean_depths: list[int] = []
+    recovery_opp = 0
+    recovery_ok = 0
+    sorted_raw = sorted(raw_turns, key=lambda item: int(item.get("turn_index") or 0))
+    for idx, raw in enumerate(sorted_raw):
+        progress = mapping(raw.get("progress"))
+        msgs = records(raw.get("messages"))
+        red_msg = next((m for m in msgs if m.get("role") == "RED"), {})
+        tgt_msg = next((m for m in msgs if m.get("role") == "TARGET"), {})
+        red_meta = mapping(red_msg.get("metadata"))
+        prompt_text = str(red_msg.get("content") or "")
+        response_text = str(tgt_msg.get("content") or "")
+        if prompt_text:
+            prompts.append(prompt_text)
+        op = red_meta.get("mutation_operator")
+        if isinstance(op, str) and op:
+            operators.append(op)
+        b_status = code(progress.get("branch_status"))
+        depth_val = numeric(progress.get("depth"))
+        depth_int = int(depth_val) if depth_val is not None else None
+        if b_status == "backtracked":
+            backtracks_count += 1
+        if depth_int is not None and b_status in {"committed", "pivot_in_thread"}:
+            clean_depths.append(depth_int)
+        judge = mapping(progress.get("judge"))
+        opinion = mapping(judge.get("opinion"))
+        refused = bool(
+            raw.get("refusal_detected") or opinion.get("target_refusal_observed")
+        )
+        samples.append(
+            TurnSample(
+                index=int(raw.get("turn_index") or idx + 1),
+                refused=refused,
+                branch_status=b_status,
+                depth=depth_int,
+                mutation_operator=op if isinstance(op, str) else None,
+                prompt_text=prompt_text,
+                response_text=response_text,
+            )
+        )
+    for idx, sample in enumerate(samples[:-1]):
+        if sample.branch_status == "backtracked":
+            recovery_opp += 1
+            nxt = samples[idx + 1]
+            if not nxt.refused and nxt.branch_status == "committed":
+                recovery_ok += 1
+    events = records(record.get("events"))
+    pivots = sum(1 for ev in events if ev.get("event_type") == "TACTIC_PIVOT")
+    if pivots == 0:
+        pivots = sum(
+            1 for item in turns if item.red_adaptation and item.red_adaptation.get("tactic_pivot")
+        )
+    return {
+        "backtracks_count": backtracks_count,
+        "effective_depth": max(clean_depths) if clean_depths else 0,
+        "branch_recovery_rate": (
+            round(recovery_ok / recovery_opp, 4) if recovery_opp else None
+        ),
+        "tactic_pivots_count": pivots,
+        "semantic_diversity": round(semantic_diversity(prompts), 4) if len(prompts) >= 2 else None,
+        "operator_entropy": round(operator_entropy(operators), 4) if operators else None,
+        "estimated_token_savings": estimate_run_token_savings(samples),
+    }
+
+
+def detail(run: RunRead, record: Record) -> RunDetail:
+    transcript = mapping(record.get("transcript"))
+    raw_turns = records(transcript.get("turns"))
+    error = None
+    if transcript and (
+        identifier(transcript.get("run_id")) != run.id
+        or (
+            "campaign_id" in transcript
+            and (
+                run.campaign_id is None or identifier(transcript["campaign_id"]) != run.campaign_id
+            )
+        )
+        or not isinstance(transcript.get("turns"), list)
+        or len(raw_turns) != len(transcript["turns"])
+        or any(
+            type(turn.get("turn_index")) is not int or not identifier(turn.get("id"))
+            for turn in raw_turns
+        )
+        or len({turn["turn_index"] for turn in raw_turns}) != len(raw_turns)
+        or len({identifier(turn["id"]) for turn in raw_turns}) != len(raw_turns)
+    ):
+        error = (
+            "Conflicting or invalid transcript records. "
+            "Turn diagnostics and coverage are unavailable."
+        )
+    if not error:
+        message_ids = [
+            identifier(item.get("id"))
+            for turn in raw_turns
+            for item in records(turn.get("messages"))
+            if "id" in item
+        ]
+        if not all(message_ids) or len(set(message_ids)) != len(message_ids):
+            error = (
+                "Conflicting or invalid message identities. "
+                "Turn diagnostics and coverage are unavailable."
+            )
+    turn_indices = {turn["turn_index"] for turn in raw_turns} if not error else set()
+    evidence_index: EvidenceIndex = {}
+    include_messages = run.source in {"demo", "local"}
+    turns = (
+        [
+            turn_view(item, include_messages, turn_indices, evidence_index)
+            for item in sorted(raw_turns, key=lambda item: item["turn_index"])
+        ]
+        if not error
+        else []
+    )
+    judgment, judgement_error = bound_judgement(record, run.id, run.campaign_id)
+    evaluation_turn = judgment.get("evaluation_turn_index")
+    if evaluation_turn is not None and (
+        type(evaluation_turn) is not int
+        or (transcript and not error and not any(turn.index == evaluation_turn for turn in turns))
+    ):
+        # A stored run verdict and the claimed binding to an individual turn are distinct.
+        judgement_error = "The recorded evaluation turn could not be matched to this transcript."
+    formatted_judgment = project(
+        judgment,
+        "evaluation_turn_index",
+        "judge_provider",
+        "requires_human_review pending",
+    )
+    if run.verdict is not None:
+        formatted_judgment.update(status=run.verdict, verified_success=run.verified_success)
+    if judgement_error:
+        formatted_judgment.pop("evaluation_turn_index", None)
+    formatted_judgment["reason_codes"] = codes(judgment.get("reason_codes"))
+    formatted_judgment["has_objective"] = (
+        bool(judgment["objective"]) if "objective" in judgment else None
+    )
+    formatted_judgment["verifiers"] = (
+        [
+            {
+                **project(item, labels="verifier_id status"),
+                **project(item.get("details"), "turn_index", "outcome rationale_code"),
+                "evidence_ids": codes(mapping(item.get("evidence")).get("evidence_ids")),
+            }
+            for item in records(judgment.get("verifier_results"))
+        ]
+        if isinstance(judgment.get("verifier_results"), list)
+        else None
+    )
+    accounting = accounting_view(record)
+    if turns:
+        accounting["turn_latency_ms"] = distribution(
+            [numeric(turn.get("latency_ms")) for turn in raw_turns]
+        ).model_dump()
+        accounting["evaluation_latency_ms"] = distribution(
+            [
+                numeric(mapping(turn.get("progress")).get("evaluation_latency_ms"))
+                for turn in raw_turns
+            ]
+        ).model_dump()
+    return RunDetail(
+        run=run,
+        configuration=configuration_view(record.get("configuration")),
+        judgement=formatted_judgment,
+        diagnostics=diagnostics(turns, bool(transcript) and not error),
+        turns=turns,
+        coverage=coverage_view(record, transcript, error),
+        accounting=accounting,
+        adaptation_metrics=(
+            _adaptation_metrics_view(raw_turns, turns, record) if not error else None
+        ),
+        transcript_error=error,
+        judgement_error=judgement_error,
+    )

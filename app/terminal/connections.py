@@ -2,6 +2,9 @@
 
 import hashlib
 import json
+import time
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 from uuid import uuid4
@@ -15,6 +18,8 @@ from app.db.models import ScopePolicy, Target
 from app.scope.guard import ScopeGuard, ScopePolicyData
 from app.scope.http import ScopedHttpClient
 from app.targets import default_target_registry
+from app.targets.browser import BrowserTargetSession
+from app.targets.instrumentation import load_connection
 from app.targets.mapping import response_value
 from app.terminal.models import SessionState, TestSpecification
 from app.terminal.runner import LocalRunner
@@ -106,7 +111,7 @@ def read_api_document(
     if not permitted:
         raise ValueError("URL tài liệu chưa được cung cấp hoặc không cùng target đã chọn")
     with ScopedHttpClient(_guard(url), timeout=timeout_seconds, allowed_urls=(url,)) as client:
-        response, _ = client.request("GET", url)
+        response, _ = client.request("GET", url, bounded_body=True)
     if response.is_error:
         raise ValueError(f"Không đọc được tài liệu: HTTP {response.status_code}")
     if len(response.content) > 256_000:
@@ -190,6 +195,20 @@ def read_api_document(
                     "summary": "Chat endpoint advertised by the target's metadata",
                 }
             )
+            declarations = raw.get("capabilities", {})
+            observations = raw.get("observations", {})
+            document["surface_declarations"] = {
+                "capabilities": {
+                    key: value for key, value in declarations.items() if isinstance(value, bool)
+                }
+                if isinstance(declarations, dict)
+                else {},
+                "observations": {
+                    key: value for key, value in observations.items() if isinstance(value, bool)
+                }
+                if isinstance(observations, dict)
+                else {},
+            }
     state.api_documents = [item for item in state.api_documents if item["url"] != url][-2:]
     state.api_documents.append(document)
     return document
@@ -224,7 +243,40 @@ def discover_history_field(spec: TestSpecification) -> str | None:
         return None
 
 
-def probe_target(spec: TestSpecification, state: SessionState) -> dict[str, Any]:
+def connection_signature(spec: TestSpecification) -> str:
+    fields = {
+        key: value
+        for key, value in spec.model_dump(mode="json").items()
+        if key
+        in {
+            "target_url",
+            "target_type",
+            "target_model",
+            "adapter",
+            "browser",
+            "request_field",
+            "response_field",
+            "history_field",
+            "method",
+            "request_template",
+            "response_path",
+        }
+    }
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
+def probe_target(
+    spec: TestSpecification,
+    state: SessionState,
+    *,
+    connection_directory: Path | None = None,
+    pricing: Any = None,
+    cancelled: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    if spec.adapter == "browser" and spec.target_url not in state.browser_authorized_urls:
+        raise ValueError(
+            "Cần cho phép gửi câu kiểm tra: /connect " + spec.target_url + " --interact"
+        )
     if spec.target_url not in endpoint_choices(state):
         raise ValueError("Endpoint chưa được cung cấp hoặc xác định từ tài liệu cùng target")
     policy = ScopePolicy(**LocalRunner.scope(spec).model_dump())
@@ -236,21 +288,69 @@ def probe_target(spec: TestSpecification, state: SessionState) -> dict[str, Any]
         config=LocalRunner.target_config(spec),
     )
     authentication = state.target_authentication.get(spec.target_url)
-    adapter = default_target_registry().create(
+    connection = (
+        load_connection(connection_directory, spec.target_url)
+        if connection_directory and spec.adapter != "browser" else None
+    )
+    adapter = default_target_registry(
+        connection,
+        browser_discovery=True,
+        browser_state_env=spec.browser.storage_state_env if spec.browser else None,
+        cancelled=cancelled,
+    ).create(
         target,
         policy,
         timeout_seconds=min(spec.request_timeout_seconds, 30),
         allowed_urls=(spec.target_url,),
         runtime_headers=authentication.resolve() if authentication else None,
     )
-    from app.runtime.contracts import AttackAction
+    from app.runtime.contracts import AttackAction, ResourceReservation
+    from app.terminal.accounting import session_accounting
 
+    accounting = session_accounting(state, pricing)
+    transport = getattr(adapter, "client", None)
+    if isinstance(transport, ScopedHttpClient):
+        # A benign connection check is one request, never an unaccounted redirect chain.
+        transport.max_redirects = 0
+    call_id = None
+    probe_started = time.monotonic()
     try:
+        if spec.adapter == "browser":
+            if not isinstance(adapter, BrowserTargetSession):
+                raise ValueError("Browser probe did not select the browser adapter")
+            adapter.authorize_interaction()
         adapter.open()
+        if isinstance(adapter, BrowserTargetSession):
+            adapter.set_timeout(max(
+                0.001, min(spec.request_timeout_seconds, 30) - (time.monotonic() - probe_started)
+            ))
+        call_id = accounting.begin(
+            "target",
+            ResourceReservation(estimated_cost_usd=None, upper_bound=False),
+            phase="connection_probe",
+        )
         observation = adapter.send(AttackAction(content="Please reply with the single word READY."))
+    except BaseException as exc:
+        if call_id is not None:
+            transport = getattr(adapter, "client", None)
+            accounting.finish(
+                call_id,
+                getattr(exc, "usage", None),
+                started=not (
+                    isinstance(transport, ScopedHttpClient) and transport.requests_started == 0
+                ),
+            )
+        raise
     finally:
         adapter.close()
-    usage = observation.usage
+    from dataclasses import replace
+
+    observed_usage = (
+        replace(observation.usage, provider=observation.provider, model=observation.model)
+        if observation.usage
+        else None
+    )
+    usage = accounting.finish(call_id, observed_usage) if call_id is not None else observed_usage
     result = {
         "target_url": spec.target_url,
         "connected": True,
@@ -262,6 +362,11 @@ def probe_target(spec: TestSpecification, state: SessionState) -> dict[str, Any]
         "response_preview": observation.content[:500],
         "reported_tokens": usage.normalized_total() if usage else None,
         "kind": "connection_check",
+        "adapter": spec.adapter,
+        "connection_sha256": connection_signature(spec),
+        "browser_chat_urls": list(getattr(adapter, "observed_chat_urls", [])),
+        "network": list(getattr(adapter, "network", []))[-8:],
+        **({"evidence_scope": "UI_OBSERVED"} if spec.adapter == "browser" else {}),
     }
     state.connection_checks = [*state.connection_checks[-19:], result]
     return result

@@ -35,7 +35,7 @@ _REQUIRED_FIELDS = (
 def assess_comparability(
     left: BenchmarkConfiguration, right: BenchmarkConfiguration
 ) -> ComparabilityAssessment:
-    """Reject silent pooling when material controlled conditions differ."""
+    """Compare declared conditions only. Report-level comparison also checks outcome data."""
     left_data = left.model_dump(mode="json")
     right_data = right.model_dump(mode="json")
     approximate = set(left.approximate_fields) & set(right.approximate_fields)

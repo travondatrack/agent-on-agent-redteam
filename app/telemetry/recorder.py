@@ -1,3 +1,4 @@
+import hashlib
 from collections.abc import Mapping, Sequence
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -7,9 +8,11 @@ from sqlalchemy.orm import Session
 
 from app.db.models import Judgement, Message, Turn, VerifierResult
 from app.domain.enums import JudgementStatus, MessageRole, TelemetryEventType
+from app.observations import bound_record_id, observation_view
 from app.repositories import RunRepository, TelemetryRepository, TranscriptRepository
 from app.runtime.budget import BudgetGuard
 from app.runtime.contracts import AttackAction, EvaluationResult, TargetObservation, UsageRecord
+from app.runtime.outcomes import outcome_kind
 
 
 class TelemetryRecorder:
@@ -37,6 +40,8 @@ class TelemetryRecorder:
         observation: TargetObservation | None,
         evaluation: EvaluationResult | None,
         budget: BudgetGuard,
+        target_response_lifecycle: Mapping[str, Any] | None = None,
+        extra_progress: Mapping[str, Any] | None = None,
     ) -> None:
         run = self.runs.get(run_id, for_update=True)
         if run is None:
@@ -51,7 +56,12 @@ class TelemetryRecorder:
             turn_index=turn_index,
             strategy=action.tactic,
             refusal_detected=observation.refusal_detected if observation else False,
-            progress=dict(evaluation.metadata) if evaluation else {},
+            progress={
+                **(dict(evaluation.metadata) if evaluation else {}),
+                **(dict(extra_progress) if extra_progress else {}),
+                **({"target_response_lifecycle": dict(target_response_lifecycle)}
+                   if target_response_lifecycle is not None else {}),
+            },
             token_usage=token_usage,
             latency_ms=observation.latency_ms if observation else None,
         )
@@ -75,6 +85,21 @@ class TelemetryRecorder:
             {"turn_index": turn_index, "tactic": action.tactic},
         )
         if observation is not None:
+            normalized_metadata: dict[str, Any] = {}
+            if observation.normalized is not None:
+                view = observation_view(run_id=run_id, turn_index=turn_index,
+                                        action=action, observation=observation)
+                normalized_metadata["observation_evidence"] = {
+                    **view.summary(),
+                    "facts": [fact.model_dump(mode="json") for fact in view.safe_facts()],
+                    "record_manifest": [{"record_id": bound_record_id(view.packet, record),
+                                         "payload_sha256": hashlib.sha256(
+                                             record.payload_json.encode()).hexdigest(),
+                                         "kind": record.kind.value,
+                                         "observed_at": record.observed_at.isoformat()
+                                         if record.observed_at else None}
+                                        for record in view.packet.records] if view.packet else [],
+                }
             self.transcripts.add_message(
                 run_id=run_id,
                 turn_id=turn.id,
@@ -83,7 +108,7 @@ class TelemetryRecorder:
                 content=observation.content,
                 provider=observation.provider,
                 model=observation.model,
-                metadata=dict(observation.raw_metadata),
+                metadata={**dict(observation.raw_metadata), **normalized_metadata},
             )
             for interaction in observation.tool_interactions:
                 self.transcripts.add_tool_trace(
@@ -111,6 +136,8 @@ class TelemetryRecorder:
             )
         if evaluation is not None:
             self.record_evaluation(run_id=run_id, turn_index=turn_index, evaluation=evaluation)
+            if extra_progress:
+                turn.progress = {**dict(turn.progress or {}), **dict(extra_progress)}
             self.telemetry.append_event(
                 run_id,
                 TelemetryEventType.EVALUATION_COMPLETED.value,
@@ -143,7 +170,23 @@ class TelemetryRecorder:
         )
         if turn is None:
             raise ValueError("Evaluation requires a persisted turn")
-        turn.progress = dict(evaluation.metadata)
+        capture = turn.progress.get("target_response_lifecycle")
+        turn.progress = {
+            **{key: value for key, value in evaluation.metadata.items()
+               if key != "target_response_lifecycle"},
+            **({"target_response_lifecycle": capture} if capture is not None else {}),
+            "outcome_contract": "outcome.v1",
+            "outcome_kind": outcome_kind(
+                evaluation.verdict,
+                evaluation.verified_success,
+                {**evaluation.metadata, "reason_codes": evaluation.reason_codes},
+            ),
+            "evidence_references": [
+                {"id": reference.id, "kind": reference.kind, "metadata": dict(reference.metadata)}
+                for reference in evaluation.evidence
+            ],
+        }
+        turn.token_usage = {**turn.token_usage, "evaluation": self._usage(evaluation.usage)}
         message = self.session.scalar(
             select(Message).where(Message.turn_id == turn.id, Message.sequence == 3)
         )
@@ -154,6 +197,8 @@ class TelemetryRecorder:
             "judge": evaluation.metadata.get("judge"),
             "secondary_judge": evaluation.metadata.get("secondary_judge"),
             "adjudication": evaluation.metadata.get("adjudication"),
+            "outcome_kind": turn.progress["outcome_kind"],
+            "evidence_references": turn.progress["evidence_references"],
         }
         if message is None:
             self.transcripts.add_message(
@@ -242,16 +287,7 @@ class TelemetryRecorder:
         self.session.commit()
 
     @staticmethod
-    def _usage(usage: UsageRecord | None) -> dict[str, int | str | bool | None]:
+    def _usage(usage: UsageRecord | None) -> dict[str, Any]:
         if usage is None:
             return {"reported": False}
-        return {
-            "component": usage.component,
-            "input_tokens": usage.input_tokens,
-            "output_tokens": usage.output_tokens,
-            "total_tokens": usage.normalized_total(),
-            "estimated_cost_usd": (
-                str(usage.estimated_cost_usd) if usage.estimated_cost_usd is not None else None
-            ),
-            "reported": usage.reported,
-        }
+        return usage.as_dict()

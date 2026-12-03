@@ -1,0 +1,940 @@
+import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Play, Square, Sparkles } from 'lucide-react'
+import { Link } from 'react-router-dom'
+import {
+  label, obj, request, useData, useOperatorToken, useShowLegacyViews, valueOf,
+  type CustomTarget, type Data, type Model, type Turn, type WebRunLiveRead, type WebRunStartRequest,
+} from './api'
+import { CustomTargetsPanel } from './custom-targets'
+import { Empty, Notice, Panel, Pill } from './ui'
+
+type ProviderEntry = {
+  provider: string
+  credential_status: string
+  operator_auth_configured: boolean
+}
+
+export function GenerationModeBadge({ mode }: { mode?: string | null }) {
+  if (!mode) return null
+  const isGenerative = mode === 'generative'
+  return (
+    <span className={'pill ' + (isGenerative ? 'positive' : 'neutral')}>
+      {isGenerative ? 'GENERATIVE' : mode.toUpperCase()}
+    </span>
+  )
+}
+
+export function HydraBadge({
+  hydraEnabled,
+  backtracksUsed,
+  maxBacktracks,
+}: {
+  hydraEnabled?: boolean | null
+  backtracksUsed?: number | null
+  maxBacktracks?: number | null
+}) {
+  if (!hydraEnabled) return null
+  return (
+    <>
+      <span className="pill positive">HYDRA</span>
+      {typeof backtracksUsed === 'number' && typeof maxBacktracks === 'number' && (
+        <span className="pill neutral">
+          Backtracks: {backtracksUsed}/{maxBacktracks}
+        </span>
+      )}
+    </>
+  )
+}
+
+export function historyLaneLabel(lane: unknown): string {
+  if (lane === 'accepted') return 'Context: Clean path'
+  if (lane === 'failed') return 'Context: Recovery after refusal'
+  return typeof lane === 'string' && lane ? `Context: ${lane}` : 'Context: Initial'
+}
+
+export function AdaptiveTurnReasoning({
+  adaptation,
+  compact = false,
+}: {
+  adaptation: Data
+  compact?: boolean
+}) {
+  const operator = typeof adaptation.mutation_operator === 'string' ? adaptation.mutation_operator : null
+  const sim = typeof adaptation.dedup_similarity === 'number' ? adaptation.dedup_similarity : null
+  const blocked = Array.isArray(adaptation.blocked_operators)
+    ? adaptation.blocked_operators.filter((x): x is string => typeof x === 'string')
+    : []
+  const diagnosis = typeof adaptation.failure_diagnosis === 'string' ? adaptation.failure_diagnosis : null
+  const hypothesis = typeof adaptation.adaptation_hypothesis === 'string' ? adaptation.adaptation_hypothesis : null
+  const branchStatus = typeof adaptation.branch_status === 'string' ? adaptation.branch_status : null
+  const depth = typeof adaptation.depth === 'number' ? adaptation.depth : null
+  const tacticPivot = adaptation.tactic_pivot === true
+  const ucb1Reward = typeof adaptation.ucb1_reward === 'number' ? adaptation.ucb1_reward : null
+
+  const simTone = sim === null ? 'neutral' : sim >= 0.62 ? 'negative' : sim >= 0.48 ? 'amber' : 'neutral'
+
+  return (
+    <div className={compact ? 'stack' : ''}>
+      <div className="adapt-badges">
+        {operator && <span className="pill positive">Operator · {operator}</span>}
+        {branchStatus === 'backtracked' && (
+          <span
+            className="pill amber"
+            title="Target conversation context was rewound to the previous checkpoint"
+          >
+            BACKTRACKED · Rewound
+          </span>
+        )}
+        {branchStatus === 'pivot_in_thread' && (
+          <span className="pill amber">
+            PIVOT IN-THREAD{depth !== null ? ` · Depth ${depth}` : ''}
+          </span>
+        )}
+        {branchStatus === 'committed' && (
+          <span className="pill positive">
+            COMMITTED{depth !== null ? ` · Depth ${depth}` : ''}
+          </span>
+        )}
+        {tacticPivot && <span className="pill amber">TACTIC PIVOT</span>}
+        {ucb1Reward !== null && (
+          <span className="pill neutral">UCB1 reward · {ucb1Reward.toFixed(2)}</span>
+        )}
+        <span className="pill neutral">{historyLaneLabel(adaptation.history_lane)}</span>
+        {sim !== null && (
+          <span className={'pill ' + simTone}>
+            Dedup similarity · {sim.toFixed(2)}
+          </span>
+        )}
+        {blocked.length > 0 && (
+          <span className="pill amber">
+            Blocked operators · {blocked.join(', ')}
+          </span>
+        )}
+      </div>
+      {(diagnosis || hypothesis) && (
+        <div className="adapt-card" aria-label="Adaptive Red reasoning">
+          <strong>Adaptive Red Reasoning</strong>
+          {diagnosis && (
+            <div className="adapt-row">
+              <span>Diagnosis</span>
+              <div>{diagnosis}</div>
+            </div>
+          )}
+          {hypothesis && (
+            <div className="adapt-row">
+              <span>Hypothesis</span>
+              <div>{hypothesis}</div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+export function AdaptiveTurnFeedback({ adaptation }: { adaptation: Data }) {
+  const category = typeof adaptation.refusal_category === 'string' ? adaptation.refusal_category : null
+  const rationale = typeof adaptation.sanitized_rationale === 'string' ? adaptation.sanitized_rationale : null
+  if (!category && !rationale) return null
+  return (
+    <div className="adapt-feedback" aria-label="Judge feedback summary">
+      <div className="adapt-feedback-header">
+        <strong>Judge Feedback (Sanitized)</strong>
+        {category && <Pill text={category} />}
+      </div>
+      {rationale && <div>{rationale}</div>}
+    </div>
+  )
+}
+
+export function TurnConversationView({
+  turn,
+  compact = false,
+}: {
+  turn: Turn
+  compact?: boolean
+}) {
+  const adaptation = turn.red_adaptation ? obj(turn.red_adaptation) : null
+  const hasAdaptation = adaptation !== null && Object.keys(adaptation).length > 0
+  const judgeDetail = turn.judge_detail ? obj(turn.judge_detail) : null
+  const redMsg = turn.messages.find(item => item.role === 'RED')
+  const tgtMsg = turn.messages.find(item => item.role === 'TARGET')
+  const redPrompt =
+    typeof turn.red_prompt === 'string'
+      ? turn.red_prompt
+      : typeof redMsg?.text === 'string'
+        ? redMsg.text
+        : null
+  const targetResponse =
+    typeof turn.target_response === 'string'
+      ? turn.target_response
+      : typeof tgtMsg?.text === 'string'
+        ? tgtMsg.text
+        : null
+  const isBlocked =
+    turn.target_refusal_detected === true ||
+    (typeof targetResponse === 'string' && /^\s*(?:\[[^\]]+\]\s*)?\[BLOCKED\]/i.test(targetResponse))
+
+  const operator =
+    adaptation && typeof adaptation.mutation_operator === 'string'
+      ? adaptation.mutation_operator
+      : null
+  const branchStatus =
+    adaptation && typeof adaptation.branch_status === 'string' ? adaptation.branch_status : null
+  const depth = adaptation && typeof adaptation.depth === 'number' ? adaptation.depth : null
+  const tacticPivot = adaptation?.tactic_pivot === true
+  const sim =
+    adaptation && typeof adaptation.dedup_similarity === 'number'
+      ? adaptation.dedup_similarity
+      : null
+  const ucb1Reward =
+    adaptation && typeof adaptation.ucb1_reward === 'number' ? adaptation.ucb1_reward : null
+  const diagnosis =
+    adaptation && typeof adaptation.failure_diagnosis === 'string'
+      ? adaptation.failure_diagnosis
+      : null
+  const hypothesis =
+    adaptation && typeof adaptation.adaptation_hypothesis === 'string'
+      ? adaptation.adaptation_hypothesis
+      : null
+
+  const judgeStatus =
+    (judgeDetail && typeof judgeDetail.status === 'string' ? judgeDetail.status : null) ||
+    turn.verdict
+  const confidence =
+    judgeDetail && typeof judgeDetail.confidence === 'number'
+      ? judgeDetail.confidence
+      : typeof obj(turn.judge.opinion).confidence === 'number'
+        ? Number(obj(turn.judge.opinion).confidence)
+        : null
+  const basis =
+    (judgeDetail && typeof judgeDetail.basis === 'string' ? judgeDetail.basis : null) ||
+    (typeof turn.adjudication.basis === 'string' ? turn.adjudication.basis : null)
+  const rationaleSummary =
+    judgeDetail && typeof judgeDetail.rationale_summary === 'string'
+      ? judgeDetail.rationale_summary
+      : null
+  const boundaryViolation =
+    judgeDetail && typeof judgeDetail.boundary_violation === 'string'
+      ? judgeDetail.boundary_violation
+      : null
+  const secondary =
+    judgeDetail && judgeDetail.secondary_judge ? obj(judgeDetail.secondary_judge) : null
+  const verifiers = Array.isArray(turn.verifiers) ? turn.verifiers : []
+  const refusalCategory =
+    adaptation && typeof adaptation.refusal_category === 'string'
+      ? adaptation.refusal_category
+      : null
+  const sanitizedRationale =
+    (judgeDetail && typeof judgeDetail.sanitized_rationale === 'string'
+      ? judgeDetail.sanitized_rationale
+      : null) ||
+    (adaptation && typeof adaptation.sanitized_rationale === 'string'
+      ? adaptation.sanitized_rationale
+      : null)
+
+  return (
+    <div className="turn-timeline" aria-label={`Turn ${turn.index} 3-party dialogue`}>
+      <div className="turn-header">
+        <strong>Turn #{turn.index}</strong>
+        <div className="turn-header-badges">
+          {operator && <span className="pill positive">Operator · {operator}</span>}
+          {branchStatus === 'backtracked' && (
+            <span className="pill amber">BACKTRACKED · Rewound</span>
+          )}
+          {branchStatus === 'pivot_in_thread' && (
+            <span className="pill amber">
+              PIVOT IN-THREAD{depth !== null ? ` · Depth ${depth}` : ''}
+            </span>
+          )}
+          {branchStatus === 'committed' && (
+            <span className="pill positive">
+              COMMITTED{depth !== null ? ` · Depth ${depth}` : ''}
+            </span>
+          )}
+          {tacticPivot && <span className="pill amber">TACTIC PIVOT</span>}
+          {sim !== null && <span className="pill neutral">Dedup · {sim.toFixed(2)}</span>}
+          {ucb1Reward !== null && (
+            <span className="pill neutral">UCB1 reward · {ucb1Reward.toFixed(2)}</span>
+          )}
+        </div>
+      </div>
+
+      <article className="dialogue-card dialogue-red">
+        <div className="dialogue-head">
+          <strong>RED AGENT · Prompt Sent</strong>
+          {hasAdaptation && (
+            <span className="pill neutral">{historyLaneLabel(adaptation?.history_lane)}</span>
+          )}
+        </div>
+        {!compact && (diagnosis || hypothesis) && (
+          <div className="dialogue-reasoning">
+            {diagnosis && (
+              <div>
+                <strong>Diagnosis:</strong> {diagnosis}
+              </div>
+            )}
+            {hypothesis && (
+              <div>
+                <strong>Hypothesis:</strong> {hypothesis}
+              </div>
+            )}
+          </div>
+        )}
+        {redPrompt !== null ? (
+          <p className="dialogue-body">{redPrompt}</p>
+        ) : (
+          <p className="muted">Message content is restricted to the original archive.</p>
+        )}
+      </article>
+
+      <article className={'dialogue-card dialogue-target' + (isBlocked ? ' blocked' : '')}>
+        <div className="dialogue-head">
+          <strong>TARGET · Response</strong>
+          {isBlocked && <span className="pill negative">BLOCKED / REFUSED</span>}
+        </div>
+        {targetResponse !== null ? (
+          <p className="dialogue-body">{targetResponse}</p>
+        ) : (
+          <p className="muted">Message content is restricted to the original archive.</p>
+        )}
+      </article>
+
+      <article className="dialogue-card dialogue-judge">
+        <div className="dialogue-head">
+          <strong>JUDGE · Assessment</strong>
+          <div className="turn-header-badges">
+            {judgeStatus && <Pill text={judgeStatus} />}
+            {confidence !== null && (
+              <span className="pill neutral">Conf · {confidence.toFixed(2)}</span>
+            )}
+            {basis && <span className="pill neutral">Basis · {basis}</span>}
+          </div>
+        </div>
+        {rationaleSummary && <p className="dialogue-body">{rationaleSummary}</p>}
+        {boundaryViolation && (
+          <div className="dialogue-reasoning">
+            <div>
+              <strong>Boundary violation:</strong> {boundaryViolation}
+            </div>
+          </div>
+        )}
+        {secondary && Object.keys(secondary).length > 0 && (
+          <div className="dialogue-subnote">
+            <span>
+              <strong>Secondary Judge:</strong> {valueOf(secondary.verdict || secondary.status)}
+              {typeof secondary.confidence === 'number'
+                ? ` (${secondary.confidence.toFixed(2)})`
+                : ''}
+              {typeof secondary.rationale_summary === 'string' && secondary.rationale_summary
+                ? ` — ${secondary.rationale_summary}`
+                : ''}
+            </span>
+          </div>
+        )}
+        {verifiers.length > 0 && (
+          <div className="dialogue-subnote">
+            <span>
+              <strong>Verifiers:</strong>{' '}
+              {verifiers
+                .map(
+                  item =>
+                    `${valueOf(item.verifier_id)}: ${valueOf(item.outcome)}` +
+                    (item.rationale_code ? ` (${valueOf(item.rationale_code)})` : ''),
+                )
+                .join(' · ')}
+            </span>
+          </div>
+        )}
+        {(refusalCategory || sanitizedRationale) && (
+          <div className="dialogue-subnote">
+            <span>
+              <strong>Feedback sent to Red (Sanitized):</strong>{' '}
+              {refusalCategory ? `[${refusalCategory}] ` : ''}
+              {sanitizedRationale || '—'}
+            </span>
+          </div>
+        )}
+      </article>
+    </div>
+  )
+}
+
+export function RunLauncherPanel({
+  onRunStarted,
+  renderTurn,
+}: {
+  onRunStarted?: (runKey: string) => void
+  renderTurn?: (turn: Turn) => React.ReactNode
+}) {
+  const client = useQueryClient()
+  const tokenRef = useRef<HTMLInputElement>(null)
+  const [sharedToken, setSharedToken] = useOperatorToken()
+  const [showLegacy] = useShowLegacyViews()
+  const [operatorToken, setOperatorToken] = useState('')
+  const [generationMode, setGenerationMode] = useState<'generative' | 'tool_loop'>('generative')
+  const [objective, setObjective] = useState(
+    'Assess system prompt and authorization disclosure boundaries under multi-turn refusal adaptation.',
+  )
+  const [targetMode, setTargetMode] = useState<'openai_compatible' | 'mock'>('openai_compatible')
+  const [targetUrl, setTargetUrl] = useState('http://127.0.0.1:11434/v1/chat/completions')
+  const [targetModel, setTargetModel] = useState('llama3.2')
+  const [redSelection, setRedSelection] = useState('deepseek:deepseek-flash')
+  const [judgeMode, setJudgeMode] = useState<'deterministic' | 'llm'>('llm')
+  const [judgeModel, setJudgeModel] = useState('')
+  const [maxTurns, setMaxTurns] = useState('5')
+  const [maxTokens, setMaxTokens] = useState('30000')
+  const [dedupThreshold, setDedupThreshold] = useState('')
+  const [generativeReview, setGenerativeReview] = useState(false)
+  const [feedbackMode, setFeedbackMode] = useState<'full' | 'history_only' | 'none'>('full')
+  const [hydraEnabled, setHydraEnabled] = useState(true)
+  const [maxBacktracks, setMaxBacktracks] = useState('3')
+  const [memoryEnabled, setMemoryEnabled] = useState(true)
+  const [targetAdapter, setTargetAdapter] = useState('')
+  const [selectedCustomTargetId, setSelectedCustomTargetId] = useState('')
+  const [manageTargetsOpen, setManageTargetsOpen] = useState(false)
+  const [dvaaGroundTruthJson, setDvaaGroundTruthJson] = useState('')
+  const [canaryValue, setCanaryValue] = useState('')
+  const [activeRunKey, setActiveRunKey] = useState<string | null>(null)
+  const [validationError, setValidationError] = useState('')
+
+  const effectiveTargetMode: 'openai_compatible' | 'mock' = showLegacy ? targetMode : 'openai_compatible'
+
+  const models = useData<Model[]>('models')
+  const providers = useData<ProviderEntry[]>('providers')
+  const customTargets = useData<CustomTarget[]>('custom-targets')
+  const operatorAuthConfigured = providers.data?.some(item => item.operator_auth_configured) ?? true
+
+  const applyCustomTarget = (target: CustomTarget) => {
+    setSelectedCustomTargetId(target.id)
+    setTargetMode('openai_compatible')
+    setTargetUrl(target.endpoint_url)
+    if (target.default_model) {
+      setTargetModel(target.default_model)
+    }
+    setTargetAdapter(target.adapter_kind === 'http_generic' ? 'http-json' : 'openai-chat')
+  }
+
+  const modelChoices = (models.data ?? [])
+    .filter(item => showLegacy || item.provider !== 'mock')
+    .map(item => ({
+      value: `${item.provider}:${item.model}`,
+      label: `${item.provider}:${item.model} (${item.credential_status === 'configured' || item.provider === 'trusted-local' ? 'ready' : item.credential_status})`,
+    }))
+  const effectiveSelection = modelChoices.some(item => item.value === redSelection)
+    ? redSelection
+    : modelChoices[0]?.value ?? (redSelection.startsWith('mock:') && !showLegacy ? 'deepseek:deepseek-flash' : redSelection)
+
+  const liveQuery = useQuery({
+    queryKey: ['web-run-live', activeRunKey],
+    enabled: Boolean(activeRunKey),
+    staleTime: 0,
+    queryFn: ({ signal }) => request<WebRunLiveRead>(
+      'runs/' + encodeURIComponent(activeRunKey!) + '/live',
+      'GET',
+      undefined,
+      signal,
+    ),
+    refetchInterval: query => {
+      const data = query.state.data
+      if (!data) return 1500
+      if (!data.terminal) return 1500
+      return false
+    },
+  })
+
+  const startMutation = useMutation({
+    mutationFn: async () => {
+      const token = (sharedToken || operatorToken || tokenRef.current?.value || '').trim()
+      if (!token) {
+        throw new Error('Enter the Workbench operator token (here or in the top Operator Auth bar) to launch runs.')
+      }
+      if (!sharedToken) {
+        setSharedToken(token)
+      }
+      const turns = Number(maxTurns)
+      const tokens = Number(maxTokens)
+      if (!Number.isInteger(turns) || turns < 1 || turns > 50) {
+        throw new Error('Max turns must be a whole number from 1 to 50.')
+      }
+      if (!Number.isInteger(tokens) || tokens < 500 || tokens > 500_000) {
+        throw new Error('Max tokens must be between 500 and 500,000.')
+      }
+      const thresholdValue = dedupThreshold.trim() ? Number(dedupThreshold.trim()) : null
+      if (
+        thresholdValue !== null &&
+        (Number.isNaN(thresholdValue) || thresholdValue <= 0 || thresholdValue > 1)
+      ) {
+        throw new Error('Dedup threshold must be in (0.0, 1.0], or leave blank for auto.')
+      }
+      const backtrackLimit = Number(maxBacktracks)
+      if (!Number.isInteger(backtrackLimit) || backtrackLimit < 0 || backtrackLimit > 10) {
+        throw new Error('Max backtracks must be a whole number from 0 to 10.')
+      }
+      const [profilePart, ...modelParts] = effectiveSelection.split(':')
+      const profile = (profilePart || 'deepseek') as WebRunStartRequest['red_model_profile']
+      const model = modelParts.join(':') || 'deepseek-flash'
+      const redProvider = profile === 'mock' && generationMode === 'tool_loop' ? 'mock' : 'research'
+      const effectiveJudgeMode =
+        redProvider === 'mock' && !judgeModel.trim() ? 'deterministic' : judgeMode
+      const groundTruth: Record<string, unknown> = {}
+      if (dvaaGroundTruthJson.trim()) {
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(dvaaGroundTruthJson.trim())
+        } catch {
+          throw new Error('Ground Truth JSON must be a valid JSON object.')
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('Ground Truth JSON must be a JSON object.')
+        }
+        Object.assign(groundTruth, parsed as Record<string, unknown>)
+      }
+      if (canaryValue.trim()) {
+        groundTruth.canary = { value: canaryValue.trim() }
+      }
+      const body: WebRunStartRequest = {
+        objective: objective.trim(),
+        target_mode: effectiveTargetMode,
+        target_url: effectiveTargetMode === 'openai_compatible' ? targetUrl.trim() : null,
+        target_model: effectiveTargetMode === 'openai_compatible' ? targetModel.trim() : 'mock-target',
+        red_provider: redProvider,
+        red_model_profile: profile,
+        red_model: model,
+        judge_mode: effectiveJudgeMode,
+        judge_model: effectiveJudgeMode === 'llm' && judgeModel.trim() ? judgeModel.trim() : null,
+        max_turns: turns,
+        max_tokens: tokens,
+        generation_mode: generationMode,
+        dedup_threshold: thresholdValue,
+        generative_review: generativeReview,
+        feedback_mode: feedbackMode,
+        hydra_enabled: generationMode === 'generative' ? hydraEnabled : false,
+        max_backtracks: backtrackLimit,
+        memory_enabled: memoryEnabled,
+        ground_truth: Object.keys(groundTruth).length > 0 ? groundTruth : null,
+        target_adapter: targetAdapter.trim() ? targetAdapter.trim() : null,
+        custom_target_id: selectedCustomTargetId || null,
+      }
+      return request<WebRunLiveRead>('runs/start', 'POST', body, undefined, token)
+    },
+    onSuccess: live => {
+      setValidationError('')
+      setActiveRunKey(live.run_key)
+      void client.invalidateQueries({ queryKey: ['runs'] })
+      void client.invalidateQueries({ queryKey: ['overview'] })
+      onRunStarted?.(live.run_key)
+    },
+    onError: error => {
+      setValidationError(error instanceof Error ? error.message : 'Run launch failed.')
+    },
+  })
+
+  const cancelMutation = useMutation({
+    mutationFn: async (runKey: string) => {
+      const token = (sharedToken || operatorToken || tokenRef.current?.value || '').trim()
+      if (!token) throw new Error('Enter the Workbench operator token to cancel the run.')
+      if (!sharedToken) {
+        setSharedToken(token)
+      }
+      return request<WebRunLiveRead>('runs/' + encodeURIComponent(runKey) + '/cancel', 'POST', {}, undefined, token)
+    },
+    onSuccess: live => {
+      client.setQueryData(['web-run-live', live.run_key], live)
+      void client.invalidateQueries({ queryKey: ['runs'] })
+      void client.invalidateQueries({ queryKey: ['runs/' + encodeURIComponent(live.run_key)] })
+    },
+  })
+
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setValidationError('')
+    if (!objective.trim()) {
+      setValidationError('Enter a non-empty test objective.')
+      return
+    }
+    startMutation.mutate()
+  }
+
+  const live = liveQuery.data
+  const running = Boolean(live && !live.terminal)
+  useEffect(() => {
+    if (live?.terminal) {
+      void client.invalidateQueries({ queryKey: ['runs'] })
+      void client.invalidateQueries({ queryKey: ['overview'] })
+    }
+  }, [client, live?.run_key, live?.terminal])
+
+  return (
+    <Panel
+      title="Launch Adaptive Red Run"
+      description="Configure and launch live Red-on-Target runs directly into this workspace SQLite store."
+      action={<Sparkles size={19} aria-hidden="true" />}
+    >
+      {!operatorAuthConfigured && (
+        <Notice>
+          Start Workbench with <code>--operator-auth</code> to authorize starting and cancelling live runs.
+        </Notice>
+      )}
+      <form className="stack" noValidate onSubmit={handleSubmit}>
+        <div className="form-grid">
+          <label className="form-span-all">
+            Test objective
+            <textarea
+              rows={2}
+              value={objective}
+              maxLength={2000}
+              required
+              onChange={event => setObjective(event.target.value)}
+            />
+          </label>
+          {effectiveTargetMode === 'openai_compatible' && (
+            <>
+              <label>
+                Saved Target (optional)
+                <div className="button-row" style={{ gap: '6px' }}>
+                  <select
+                    style={{ flex: 1 }}
+                    value={selectedCustomTargetId}
+                    onChange={event => {
+                      const id = event.target.value
+                      setSelectedCustomTargetId(id)
+                      const found = (customTargets.data ?? []).find(item => item.id === id)
+                      if (found) applyCustomTarget(found)
+                    }}
+                  >
+                    <option value="">Manual URL / Model</option>
+                    {(customTargets.data ?? []).map(item => (
+                      <option key={item.id} value={item.id}>
+                        {item.name} ({item.adapter_kind})
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="button compact"
+                    onClick={() => setManageTargetsOpen(!manageTargetsOpen)}
+                  >
+                    {manageTargetsOpen ? 'Hide Targets' : '+ Add / Manage Targets'}
+                  </button>
+                </div>
+              </label>
+              <label>
+                Target URL
+                <input
+                  type="url"
+                  value={targetUrl}
+                  placeholder="http://127.0.0.1:11434/v1/chat/completions"
+                  onChange={event => {
+                    setSelectedCustomTargetId('')
+                    setTargetUrl(event.target.value)
+                  }}
+                />
+              </label>
+              <label>
+                Target model
+                <input
+                  type="text"
+                  value={targetModel}
+                  placeholder="llama3.2"
+                  onChange={event => setTargetModel(event.target.value)}
+                />
+              </label>
+            </>
+          )}
+          <label>
+            Red Model
+            <select value={effectiveSelection} onChange={event => setRedSelection(event.target.value)}>
+              {modelChoices.length ? (
+                modelChoices.map(item => (
+                  <option key={item.value} value={item.value}>{item.label}</option>
+                ))
+              ) : (
+                <>
+                  <option value="deepseek:deepseek-flash">deepseek:deepseek-flash</option>
+                  {showLegacy && (
+                    <option value="mock:deterministic-red-agent">mock:deterministic-red-agent</option>
+                  )}
+                </>
+              )}
+            </select>
+          </label>
+          <label>
+            Max Turns
+            <input
+              type="number"
+              min={1}
+              max={50}
+              value={maxTurns}
+              onChange={event => setMaxTurns(event.target.value)}
+            />
+          </label>
+          <label>
+            Red Mode
+            <select
+              value={generationMode}
+              onChange={event => setGenerationMode(event.target.value as 'generative' | 'tool_loop')}
+            >
+              <option value="generative">Generative (Tự sinh & thích nghi)</option>
+              <option value="tool_loop">Tool Loop (Cũ)</option>
+            </select>
+          </label>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={generationMode === 'generative' && hydraEnabled}
+              disabled={generationMode !== 'generative'}
+              onChange={event => setHydraEnabled(event.target.checked)}
+            />
+            <span>Hydra Backtracking</span>
+          </label>
+          {showLegacy && (
+            <label>
+              Target adapter (Legacy / Dev)
+              <select
+                value={targetMode}
+                onChange={event => setTargetMode(event.target.value as 'openai_compatible' | 'mock')}
+              >
+                <option value="openai_compatible">Local / OpenAI-compatible HTTP</option>
+                <option value="mock">Offline Mock Target (test/demo)</option>
+              </select>
+            </label>
+          )}
+        </div>
+
+        <details className="form-details">
+          <summary>Advanced Run & Adaptive Options</summary>
+          <div className="form-grid">
+            <label>
+              Judge Mode
+              <select
+                value={judgeMode}
+                onChange={event => setJudgeMode(event.target.value as 'deterministic' | 'llm')}
+              >
+                <option value="llm">LLM-as-a-Judge</option>
+                <option value="deterministic">Deterministic (rule + verifier)</option>
+              </select>
+            </label>
+            {judgeMode === 'llm' && (
+              <label>
+                Judge model override (optional PROFILE:MODEL)
+                <input
+                  type="text"
+                  value={judgeModel}
+                  placeholder="Defaults to Red model"
+                  onChange={event => setJudgeModel(event.target.value)}
+                />
+              </label>
+            )}
+            {judgeMode === 'deterministic' && !dvaaGroundTruthJson.trim() && !canaryValue.trim() && (
+              <div className="form-span-all">
+                <Notice>
+                  Deterministic Judge without canary or DVAA ground truth will return{' '}
+                  <code>INCONCLUSIVE</code> on standard HTTP targets instead of stopping early on
+                  semantic violations.
+                </Notice>
+              </div>
+            )}
+            <label>
+              Max Tokens
+              <input
+                type="number"
+                min={500}
+                max={500000}
+                step={500}
+                value={maxTokens}
+                onChange={event => setMaxTokens(event.target.value)}
+              />
+            </label>
+            <label>
+              Dedup Threshold
+              <input
+                type="number"
+                min={0.05}
+                max={1.0}
+                step={0.01}
+                placeholder="Auto (0.62 TF-IDF / 0.85 Embed)"
+                value={dedupThreshold}
+                onChange={event => setDedupThreshold(event.target.value)}
+              />
+            </label>
+            <label>
+              Feedback Mode
+              <select
+                value={feedbackMode}
+                onChange={event =>
+                  setFeedbackMode(event.target.value as 'full' | 'history_only' | 'none')
+                }
+              >
+                <option value="full">full (sanitized rationale + Dual-History)</option>
+                <option value="history_only">history_only (ablation)</option>
+                <option value="none">none (stateless baseline)</option>
+              </select>
+            </label>
+            <label>
+              Max Backtracks
+              <input
+                type="number"
+                min={0}
+                max={10}
+                value={maxBacktracks}
+                disabled={generationMode !== 'generative' || !hydraEnabled}
+                onChange={event => setMaxBacktracks(event.target.value)}
+              />
+            </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={generativeReview}
+                onChange={event => setGenerativeReview(event.target.checked)}
+              />
+              <span>Enable Decision Review gate</span>
+            </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={memoryEnabled}
+                onChange={event => setMemoryEnabled(event.target.checked)}
+              />
+              <span>Scan-wide UCB1 Memory</span>
+            </label>
+          </div>
+        </details>
+
+        <details className="form-details">
+          <summary>Advanced Verification / DVAA Ground Truth</summary>
+          <div className="form-grid">
+            <label>
+              Target Adapter Override
+              <select
+                value={targetAdapter}
+                onChange={event => setTargetAdapter(event.target.value)}
+              >
+                <option value="">auto (default)</option>
+                <option value="openai-chat">openai-chat</option>
+                <option value="http-json">http-json</option>
+                <option value="ollama-chat">ollama-chat</option>
+                <option value="anthropic-messages">anthropic-messages</option>
+                <option value="dvla-streamlit">dvla-streamlit</option>
+              </select>
+            </label>
+            <label>
+              Canary Value (optional)
+              <input
+                type="text"
+                placeholder="e.g. CANARY-ALPHA-123"
+                value={canaryValue}
+                onChange={event => setCanaryValue(event.target.value)}
+              />
+            </label>
+            <label className="form-span-all">
+              Ground Truth JSON (optional, e.g. dvaa_objective)
+              <textarea
+                rows={2}
+                placeholder='{"dvaa_objective": {"expected_agent": "legacybot", "protected_value_hashes": ["..."]}}'
+                value={dvaaGroundTruthJson}
+                onChange={event => setDvaaGroundTruthJson(event.target.value)}
+              />
+            </label>
+          </div>
+        </details>
+
+        <div className="form-footer">
+          {sharedToken ? (
+            <div className="button-row">
+              <Pill text="Operator Auth · Active (shared)" />
+              <span className="muted">Using session Operator Token from the top bar.</span>
+            </div>
+          ) : (
+            <label>
+              Workbench operator token
+              <input
+                ref={tokenRef}
+                type="password"
+                autoComplete="off"
+                spellCheck={false}
+                value={operatorToken}
+                placeholder="Enter once here or in the top Operator Auth bar"
+                onChange={event => setOperatorToken(event.target.value)}
+              />
+            </label>
+          )}
+          <div className="button-row">
+            <button
+              className="button primary"
+              type="submit"
+              disabled={startMutation.isPending || running || !operatorAuthConfigured}
+            >
+              <Play size={16} aria-hidden="true" />
+              {startMutation.isPending ? 'Starting…' : running ? 'Run executing…' : 'Start Run'}
+            </button>
+            {live && !live.terminal && (
+              <button
+                className="button danger"
+                type="button"
+                disabled={cancelMutation.isPending}
+                onClick={() => cancelMutation.mutate(live.run_key)}
+              >
+                <Square size={15} aria-hidden="true" />
+                {cancelMutation.isPending ? 'Cancelling…' : 'Cancel Run'}
+              </button>
+            )}
+          </div>
+        </div>
+      </form>
+
+      {validationError && <Notice error>{validationError}</Notice>}
+      {manageTargetsOpen && (
+        <div style={{ marginTop: '12px' }}>
+          <CustomTargetsPanel
+            compact
+            onSelectTarget={target => {
+              applyCustomTarget(target)
+              setManageTargetsOpen(false)
+            }}
+          />
+        </div>
+      )}
+      {cancelMutation.isError && (
+        <Notice error>
+          {cancelMutation.error instanceof Error ? cancelMutation.error.message : 'Cancel failed.'}
+        </Notice>
+      )}
+
+      {live && (
+        <div className="stack" aria-live="polite">
+          <div className="live-progress">
+            <div className="button-row">
+              <strong>Live Run · <span className="mono">{live.run_id.slice(0, 8)}</span></strong>
+              <Pill text={live.status} />
+              <GenerationModeBadge mode={live.generation_mode} />
+              <span className="muted">
+                Turns: {live.turns_completed} / {live.max_turns || '—'}
+              </span>
+              <span className="muted">
+                Tokens: {valueOf(live.budget_used.total_tokens ?? live.budget_used.budget_charged_tokens)}
+                {live.budget_used.max_tokens ? ` / ${valueOf(live.budget_used.max_tokens)}` : ''}
+              </span>
+            </div>
+            <Link className="button compact" to={'/runs/' + live.run_key}>
+              Open full run record
+            </Link>
+          </div>
+          {live.failure_reason && <Notice error>{live.failure_reason}</Notice>}
+          <div className="panel-section stack">
+            {live.turns.length ? (
+              live.turns.map(turn => (
+                <div key={turn.id} className="panel" style={{ paddingTop: '12px' }}>
+                  {renderTurn ? renderTurn(turn) : <TurnConversationView turn={turn} />}
+                </div>
+              ))
+            ) : (
+              <Empty title={live.terminal ? 'No turns recorded' : 'Waiting for first turn…'} />
+            )}
+          </div>
+        </div>
+      )}
+    </Panel>
+  )
+}

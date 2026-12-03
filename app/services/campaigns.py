@@ -61,6 +61,7 @@ class CampaignService:
         self._validate_profile(payload.judge.config, "judge.config")
         reject_plaintext_secrets(payload.scenario.metadata, path="scenario.metadata")
         reject_plaintext_secrets(payload.experiment_metadata, path="experiment_metadata")
+        self._reject_campaign_verification_metadata(payload.experiment_metadata)
         scenario = self.scenarios.add(self._new_scenario(payload.scenario))
         if payload.scope_policy is None:
             policy = target.scope_policy
@@ -154,6 +155,7 @@ class CampaignService:
             self._set_status(campaign, CampaignStatus(status))
         if changes.get("experiment_metadata") is not None:
             reject_plaintext_secrets(changes["experiment_metadata"], path="experiment_metadata")
+            self._reject_campaign_verification_metadata(changes["experiment_metadata"])
         for name, value in changes.items():
             setattr(campaign, name, value)
         self.session.commit()
@@ -173,6 +175,13 @@ class CampaignService:
         ]
         if active:
             raise ConflictError("Campaign cannot be archived while runs are active")
+
+    @staticmethod
+    def _reject_campaign_verification_metadata(metadata: dict[str, object]) -> None:
+        if "experiment_state" in metadata:
+            raise InvalidConfiguration(
+                "Campaign experiment_metadata cannot set server-owned experiment_state"
+            )
 
     @staticmethod
     def _new_scenario(config: ScenarioConfig) -> Scenario:
