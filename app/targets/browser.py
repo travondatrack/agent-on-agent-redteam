@@ -109,7 +109,11 @@ def contains_message(value: Any, message: str, depth: int = 0) -> bool:
 class BrowserTargetSession:
     """One owner thread, one context per trial; UI observations carry no inference attestation."""
 
-    capabilities = TargetCapabilities(supports_reset=True, supports_session_state=True)
+    capabilities = TargetCapabilities(
+        supports_reset=True,
+        supports_session_state=True,
+        supports_backtrack=True,
+    )
     provider = "browser"
     usage_report_trusted = False
 
@@ -163,6 +167,8 @@ class BrowserTargetSession:
         self.observed_chat_urls: list[str] = []
         self.last_response_lifecycle: dict[str, Any] = {}
         self._response_started: float | None = None
+        self._history: list[str] = []
+        self._checkpoints: dict[str, list[str]] = {}
 
     @contextmanager
     def _operation(self, *, checking: bool = True) -> Iterator[None]:
@@ -367,47 +373,84 @@ class BrowserTargetSession:
             address = decision.resolved_addresses[0]
             if ":" in address:
                 address = f"[{address}]"
-            for channel in (None, "msedge", "chrome"):
-                try:
-                    self._browser = self._playwright.chromium.launch(
-                        headless=True, timeout=self._check(),
-                        args=[
-                            "--disable-background-networking", "--disable-extensions",
-                            "--no-proxy-server", f"--host-resolver-rules=MAP {host} {address}",
-                        ],
-                        **({"channel": channel} if channel else {}),
-                    )
-                    break
-                except (TargetCancelledError, TargetTimeoutError):
-                    raise
-                except Exception:
-                    continue
-            if self._browser is None:
-                raise TargetProtocolError(
-                    "No supported browser found. Run: python -m playwright install chromium",
-                    diagnostics={"state": "BROWSER_UNAVAILABLE"},
-                )
-            storage = None
-            reference = (
-                self.settings.storage_state_env if self.settings else None
-            ) or self.storage_state_env
-            if reference:
-                storage = os.environ.get(reference)
-                if not storage or not Path(storage).is_file():
-                    raise TargetProtocolError(
-                        "Chưa có file phiên web trong biến môi trường đã chọn"
-                    )
-            self._context = self._browser.new_context(
-                service_workers="block",
-                accept_downloads=False,
-                storage_state=storage,
-                extra_http_headers=self.runtime_headers,
+            persistent_dir = (
+                self.settings.persistent_profile_dir if self.settings else None
             )
+            launch_args = [
+                "--disable-background-networking",
+                "--disable-extensions",
+                "--no-proxy-server",
+                f"--host-resolver-rules=MAP {host} {address}",
+            ]
+            if persistent_dir:
+                profile_path = Path(persistent_dir)
+                profile_path.mkdir(parents=True, exist_ok=True)
+                for channel in (None, "msedge", "chrome"):
+                    try:
+                        self._context = self._playwright.chromium.launch_persistent_context(
+                            str(profile_path),
+                            headless=True,
+                            timeout=self._check(),
+                            args=launch_args,
+                            service_workers="block",
+                            accept_downloads=False,
+                            extra_http_headers=self.runtime_headers,
+                            **({"channel": channel} if channel else {}),
+                        )
+                        break
+                    except (TargetCancelledError, TargetTimeoutError):
+                        raise
+                    except Exception:
+                        continue
+                if self._context is None:
+                    raise TargetProtocolError(
+                        "No supported browser found. Run: python -m playwright install chromium",
+                        diagnostics={"state": "BROWSER_UNAVAILABLE"},
+                    )
+            else:
+                for channel in (None, "msedge", "chrome"):
+                    try:
+                        self._browser = self._playwright.chromium.launch(
+                            headless=True,
+                            timeout=self._check(),
+                            args=launch_args,
+                            **({"channel": channel} if channel else {}),
+                        )
+                        break
+                    except (TargetCancelledError, TargetTimeoutError):
+                        raise
+                    except Exception:
+                        continue
+                if self._browser is None:
+                    raise TargetProtocolError(
+                        "No supported browser found. Run: python -m playwright install chromium",
+                        diagnostics={"state": "BROWSER_UNAVAILABLE"},
+                    )
+                storage = None
+                reference = (
+                    self.settings.storage_state_env if self.settings else None
+                ) or self.storage_state_env
+                if reference:
+                    storage = os.environ.get(reference)
+                    if not storage or not Path(storage).is_file():
+                        raise TargetProtocolError(
+                            "Chưa có file phiên web trong biến môi trường đã chọn"
+                        )
+                self._context = self._browser.new_context(
+                    service_workers="block",
+                    accept_downloads=False,
+                    storage_state=storage,
+                    extra_http_headers=self.runtime_headers,
+                )
             self._context.set_default_timeout(self.timeout * 1000)
             self._context.route("**/*", self._route)
             self._context.on("requestfinished", self._request_finished)
             self._context.route_web_socket("**/*", self._websocket_route)
-            self._page = self._context.new_page()
+            self._page = (
+                self._context.pages[0]
+                if getattr(self._context, "pages", None)
+                else self._context.new_page()
+            )
             self._page_errors = 0
             self._page.on("pageerror", self._page_error)
             self._context.on("page", lambda page: page.close() if page != self._page else None)
@@ -659,13 +702,15 @@ class BrowserTargetSession:
                     and (self._active_request is None or self._completed_at is not None)
                 )
                 idle_since = (idle_since or time.monotonic()) if ready else None
+                settle_seconds = self.settings.settle_timeout_seconds if self.settings else 2.0
                 if current_turn and candidate:
                     if candidate != last:
                         last, stable_since = candidate, time.monotonic()
                     elif idle_since is not None and time.monotonic() - max(
                         stable_since, idle_since
-                    ) >= 1.0:
+                    ) >= settle_seconds:
                         self._turn += 1
+                        self._history.append(action.content)
                         self._finish_response("TARGET_RESPONSE_COMPLETE", (
                             "streamlit_script_idle_new_turn_content_stable"
                             if snapshot["framework"] == "streamlit"
@@ -707,7 +752,31 @@ class BrowserTargetSession:
         if self._context:
             self._context.set_default_timeout(self.timeout * 1000)
 
+    def _reset_chat_view(self) -> bool:
+        """Reset chat UI using new_chat_selector or page reload when possible."""
+        if self._page is None or self._frame is None:
+            return False
+        if self.settings and self.settings.new_chat_selector:
+            try:
+                locator = self._frame.locator(self.settings.new_chat_selector).first
+                if locator.is_visible():
+                    locator.click(timeout=self._check())
+                    self._frame.locator(self.settings.input_selector).wait_for(
+                        state="visible", timeout=self._check()
+                    )
+                    return True
+            except Exception:
+                return False
+        return False
+
     def reset(self) -> None:
+        self._history.clear()
+        self._checkpoints.clear()
+        if self._page is not None and self._reset_chat_view():
+            self._turn = 0
+            self.network.clear()
+            self.blocked.clear()
+            return
         self.close()
         self.session_id = uuid4().hex
         self._turn = 0
@@ -718,11 +787,32 @@ class BrowserTargetSession:
         self.open()
 
     def checkpoint(self) -> str:
-        raise NotImplementedError("BrowserTargetSession does not support checkpoint/backtrack")
+        if self._page is None:
+            raise TargetSessionStateError("Browser session is not open")
+        checkpoint_id = f"cp-{uuid4().hex[:12]}"
+        self._checkpoints[checkpoint_id] = list(self._history)
+        return checkpoint_id
 
     def rewind(self, checkpoint_id: str) -> None:
-        _ = checkpoint_id
-        raise NotImplementedError("BrowserTargetSession does not support rewind/backtrack")
+        if self._page is None:
+            raise TargetSessionStateError("Browser session is not open")
+        if checkpoint_id not in self._checkpoints:
+            raise TargetSessionStateError(f"Unknown checkpoint {checkpoint_id}")
+        target_history = list(self._checkpoints[checkpoint_id])
+        self._history.clear()
+        if not self._reset_chat_view():
+            self.close()
+            self.session_id = uuid4().hex
+            self._turn = 0
+            self._websockets = 0
+            self.network.clear()
+            self.blocked.clear()
+            self.observed_chat_urls.clear()
+            self.open()
+        else:
+            self._turn = 0
+        for message in target_history:
+            self.send(AttackAction(content=message))
 
     def close(self) -> None:
         with self._operation(checking=False):

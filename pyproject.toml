@@ -15,6 +15,7 @@ dependencies = [
     "sqlalchemy>=2.0.30,<2.1",
     "uvicorn[standard]>=0.30.0,<0.53",
     "PyYAML>=6.0,<7",
+    "playwright>=1.48,<2",
 ]
 
 [project.scripts]

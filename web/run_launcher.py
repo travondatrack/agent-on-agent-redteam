@@ -411,7 +411,10 @@ class WebRunExecution:
         target_model = (payload.target_model or "").strip()
         target_adapter = payload.target_adapter
         request_timeout_seconds = 30.0
+        browser_settings = None
+        target_type = TargetType.OPENAI_COMPATIBLE
         if payload.custom_target_id:
+            from app.targets.connection import BrowserSettings
             from web.custom_targets import CustomTargetStore
 
             try:
@@ -423,8 +426,24 @@ class WebRunExecution:
             if not target_model:
                 target_model = custom.default_model
             if target_adapter is None:
-                target_adapter = (
-                    "openai-chat" if custom.adapter_kind == "openai_compatible" else "http-json"
+                if custom.adapter_kind == "browser_chat":
+                    target_adapter = "browser"
+                elif custom.adapter_kind == "openai_compatible":
+                    target_adapter = "openai-chat"
+                else:
+                    target_adapter = "http-json"
+            if custom.adapter_kind == "browser_chat" and custom.browser_config is not None:
+                target_type = TargetType.GENERIC_HTTP
+                browser_settings = BrowserSettings(
+                    profile_preset=custom.browser_config.profile_preset,
+                    input_selector=custom.browser_config.input_selector,
+                    response_selector=custom.browser_config.response_selector,
+                    submit_selector=custom.browser_config.submit_selector,
+                    new_chat_selector=custom.browser_config.new_chat_selector,
+                    settle_timeout_seconds=custom.browser_config.settle_timeout_seconds,
+                    persistent_profile_dir=str(
+                        (self.state_dir / "browser_profiles" / custom.id).resolve()
+                    ),
                 )
             request_timeout_seconds = custom.timeout_seconds
         parsed = urlsplit(target_url)
@@ -433,11 +452,12 @@ class WebRunExecution:
                 422,
                 "Target URL must be an absolute http:// or https:// endpoint.",
             )
-        if not target_model:
-            raise HTTPException(
-                422,
-                "Enter a Target model name for OpenAI-compatible endpoints.",
-            )
+        if target_adapter == "browser":
+            target_type = TargetType.GENERIC_HTTP
+            if not target_model or target_model.lower() in {"unknown", "unknown (black-box)"}:
+                target_model = "browser-dom"
+        elif not target_model or target_model.lower() in {"unknown", "unknown (black-box)"}:
+            target_model = "unknown (black-box)"
         ground_truth = dict(payload.ground_truth or {})
         has_dvaa = "dvaa_objective" in ground_truth
         has_canary = "canary" in ground_truth
@@ -463,11 +483,12 @@ class WebRunExecution:
             max_requests=max(payload.max_turns * 2, payload.max_turns),
             max_tokens=payload.max_tokens,
             target_url=target_url,
-            target_type=TargetType.OPENAI_COMPATIBLE,
+            target_type=target_type,
             target_model=target_model,
             adapter=target_adapter or "auto",
+            browser=browser_settings,
             request_timeout_seconds=request_timeout_seconds,
-            history_field=None if target_adapter == "openai-chat" else "messages",
+            history_field=None if target_adapter in {"openai-chat", "browser"} else "messages",
             ground_truth=ground_truth,
             verifier_ids=verifier_ids,
             vulnerability_class=(

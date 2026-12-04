@@ -379,7 +379,7 @@ export function RunLauncherPanel({
   )
   const [targetMode, setTargetMode] = useState<'openai_compatible' | 'mock'>('openai_compatible')
   const [targetUrl, setTargetUrl] = useState('http://127.0.0.1:11434/v1/chat/completions')
-  const [targetModel, setTargetModel] = useState('llama3.2')
+  const [targetModel, setTargetModel] = useState('')
   const [redSelection, setRedSelection] = useState('deepseek:deepseek-flash')
   const [judgeMode, setJudgeMode] = useState<'deterministic' | 'llm'>('llm')
   const [judgeModel, setJudgeModel] = useState('')
@@ -410,10 +410,14 @@ export function RunLauncherPanel({
     setSelectedCustomTargetId(target.id)
     setTargetMode('openai_compatible')
     setTargetUrl(target.endpoint_url)
-    if (target.default_model) {
-      setTargetModel(target.default_model)
+    setTargetModel(target.default_model || (target.adapter_kind === 'browser_chat' ? 'browser-dom' : ''))
+    if (target.adapter_kind === 'browser_chat') {
+      setTargetAdapter('browser')
+    } else if (target.adapter_kind === 'http_generic') {
+      setTargetAdapter('http-json')
+    } else {
+      setTargetAdapter('openai-chat')
     }
-    setTargetAdapter(target.adapter_kind === 'http_generic' ? 'http-json' : 'openai-chat')
   }
 
   const modelChoices = (models.data ?? [])
@@ -633,11 +637,11 @@ export function RunLauncherPanel({
                 />
               </label>
               <label>
-                Target model
+                Target model (optional / black-box)
                 <input
                   type="text"
                   value={targetModel}
-                  placeholder="llama3.2"
+                  placeholder="Leave blank for Unknown / Black-box"
                   onChange={event => setTargetModel(event.target.value)}
                 />
               </label>

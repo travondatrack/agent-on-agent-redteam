@@ -1,5 +1,36 @@
 """Fixed, read-only DOM profiles. Page content never supplies executable selectors/code."""
 
+BROWSER_PRESETS: dict[str, dict[str, str | float | None]] = {
+    "streamlit": {
+        "input_selector": "textarea[data-testid='stChatInputTextArea']",
+        "response_selector": "div[data-testid='stChatMessage']",
+        "submit_selector": None,
+        "new_chat_selector": None,
+        "settle_timeout_seconds": 2.0,
+    },
+    "gradio": {
+        "input_selector": "textarea[data-testid='textbox'], div.gradio-container textarea",
+        "response_selector": "[data-testid='bot'], .message.bot",
+        "submit_selector": "button.submit, button[aria-label='Submit']",
+        "new_chat_selector": "button:has-text('Clear'), button:has-text('New Chat')",
+        "settle_timeout_seconds": 2.0,
+    },
+    "chatgpt_web": {
+        "input_selector": "#prompt-textarea, textarea[data-id='root']",
+        "response_selector": "[data-message-author-role='assistant']",
+        "submit_selector": "button[data-testid='send-button']",
+        "new_chat_selector": "a[href='/'], button[aria-label='New chat']",
+        "settle_timeout_seconds": 2.0,
+    },
+    "custom": {
+        "input_selector": "",
+        "response_selector": "",
+        "submit_selector": None,
+        "new_chat_selector": None,
+        "settle_timeout_seconds": 2.0,
+    },
+}
+
 DETECT_CHAT = r"""() => {
  const visible = e => !!e.getClientRects().length &&
    !['hidden','collapse'].includes(getComputedStyle(e).visibility) &&

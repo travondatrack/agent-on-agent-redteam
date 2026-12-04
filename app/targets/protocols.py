@@ -27,7 +27,7 @@ from app.targets.errors import (
     TargetTimeoutError,
     TargetUnavailableError,
 )
-from app.targets.http import GenericHttpApplicationTargetSession
+from app.targets.http import GenericHttpApplicationTargetSession, wire_model_name
 from app.targets.native_admission import (
     MAX_OUTPUT_TOKENS,
     MAX_REQUEST_BYTES,
@@ -199,7 +199,7 @@ class ModelProtocolTargetSession(GenericHttpApplicationTargetSession):
             or sum(len(item["content"].encode()) for item in conversation) > 48000
         ):
             del conversation[:2]
-        payload: dict[str, Any] = {"model": self.model, "stream": False}
+        payload: dict[str, Any] = {"model": wire_model_name(self.model), "stream": False}
         generation = dict(self.config.get("generation_parameters") or {})
         headers = self._headers()
         nonce = self._grant_nonce or str(uuid4())

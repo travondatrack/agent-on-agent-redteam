@@ -40,11 +40,15 @@ def validate_adapter_config(adapter: str, value: dict[str, Any]) -> dict[str, An
 
 class BrowserSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    profile_preset: Literal["streamlit", "gradio", "chatgpt_web", "custom"] | None = None
     input_selector: str = Field(min_length=1, max_length=500)
     response_selector: str = Field(min_length=1, max_length=500)
     submit_selector: str | None = Field(default=None, min_length=1, max_length=500)
+    new_chat_selector: str | None = Field(default=None, min_length=1, max_length=500)
     launcher_selector: str | None = Field(default=None, min_length=1, max_length=500)
     frame_selector: str | None = Field(default=None, min_length=1, max_length=500)
+    settle_timeout_seconds: float = Field(default=2.0, ge=0.2, le=30.0)
+    persistent_profile_dir: str | None = Field(default=None, max_length=500)
     storage_state_env: str | None = None
 
     @model_validator(mode="after")
@@ -53,6 +57,7 @@ class BrowserSettings(BaseModel):
             self.input_selector,
             self.response_selector,
             self.submit_selector,
+            self.new_chat_selector,
             self.launcher_selector,
             self.frame_selector,
         ):

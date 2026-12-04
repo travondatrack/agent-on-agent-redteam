@@ -373,6 +373,14 @@ class GenericHttpApplicationTargetSession:
         self._opened = False
 
 
+def wire_model_name(model: str | None) -> str:
+    """Normalize black-box / unknown model placeholders to 'default' for wire payloads."""
+    cleaned = (model or "").strip()
+    if cleaned.lower() in {"", "unknown", "unknown (black-box)", "black-box", "blackbox"}:
+        return "default"
+    return cleaned
+
+
 class OpenAICompatibleTargetSession(GenericHttpApplicationTargetSession):
     usage_report_trusted = True
     capabilities = TargetCapabilities(
@@ -403,7 +411,7 @@ class OpenAICompatibleTargetSession(GenericHttpApplicationTargetSession):
             raise TargetSessionStateError("Target session is not open")
         self._messages.append({"role": "user", "content": action.content})
         payload = {
-            "model": self.model,
+            "model": wire_model_name(self.model),
             "messages": self._messages,
             **dict(self.config.get("generation_parameters") or {}),
         }

@@ -12,7 +12,8 @@ FROM python:3.12-slim AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
 WORKDIR /app
 
@@ -22,8 +23,10 @@ COPY web/*.py ./web/
 COPY --from=frontend /build/web/dist ./web/dist
 
 RUN pip install --no-cache-dir . \
+    && python -m playwright install chromium --with-deps \
     && useradd --create-home --uid 10001 aegis \
-    && mkdir -p /data \
+    && mkdir -p /data /ms-playwright \
+    && chmod -R a+rX /ms-playwright \
     && chown -R aegis:aegis /data /app
 
 USER aegis

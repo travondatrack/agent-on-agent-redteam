@@ -158,16 +158,25 @@ export type ProviderDiagnostic = {
   history_unavailable: boolean
 }
 export type Verification = { default_provider: string; providers: Data[]; verifiers: Data[]; limitations: string[] }
+export type BrowserTargetConfig = {
+  profile_preset: 'streamlit' | 'gradio' | 'chatgpt_web' | 'custom'
+  input_selector: string
+  response_selector: string
+  submit_selector: string | null
+  new_chat_selector: string | null
+  settle_timeout_seconds: number
+}
 export type CustomTarget = {
   id: string
   name: string
-  adapter_kind: 'openai_compatible' | 'http_generic'
+  adapter_kind: 'openai_compatible' | 'http_generic' | 'browser_chat'
   endpoint_url: string
   default_model: string
   auth_header_name: string
   auth_env_var: string | null
   timeout_seconds: number
   supports_backtrack: boolean
+  browser_config?: BrowserTargetConfig | null
   created_at: string
   updated_at: string
 }
@@ -179,6 +188,8 @@ export type CustomTargetProbeResult = {
   latency_ms: number
   detail: string
   checked_at: string
+  discovered_model?: string | null
+  blackbox_mode?: boolean
 }
 
 const OPERATOR_TOKEN_STORAGE = 'aegis-operator-token'

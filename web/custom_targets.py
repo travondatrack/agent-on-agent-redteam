@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -18,7 +19,9 @@ from fastapi import HTTPException
 
 from app.core.errors import ResourceNotFound
 from app.core.local_store import write_json_atomic
+from app.targets.browser_profiles import BROWSER_PRESETS
 from web.contracts import (
+    BrowserTargetConfig,
     CustomTargetCreate,
     CustomTargetProbeResult,
     CustomTargetRead,
@@ -58,6 +61,58 @@ def _validate_header_name(name: str) -> str:
     if not _HEADER_RE.fullmatch(cleaned):
         raise HTTPException(422, "Auth header name must contain only letters, digits, or '-'.")
     return cleaned
+
+
+def _resolve_browser_config(
+    adapter_kind: str, config: BrowserTargetConfig | None
+) -> BrowserTargetConfig | None:
+    if adapter_kind != "browser_chat":
+        return None
+    raw = config or BrowserTargetConfig(profile_preset="streamlit")
+    preset = BROWSER_PRESETS.get(raw.profile_preset, {})
+    input_sel = raw.input_selector.strip() or str(preset.get("input_selector") or "")
+    response_sel = raw.response_selector.strip() or str(preset.get("response_selector") or "")
+    if not input_sel or not response_sel:
+        raise HTTPException(
+            422,
+            "Browser targets require both Input Selector and Response Selector.",
+        )
+    submit_raw = (
+        raw.submit_selector
+        if raw.submit_selector is not None
+        else preset.get("submit_selector")
+    )
+    submit_sel = str(submit_raw).strip() if submit_raw else None
+    if submit_sel and submit_sel.lower() == "enter":
+        submit_sel = None
+    new_chat_raw = (
+        raw.new_chat_selector
+        if raw.new_chat_selector is not None
+        else preset.get("new_chat_selector")
+    )
+    new_chat_sel = str(new_chat_raw).strip() if new_chat_raw else None
+    return BrowserTargetConfig(
+        profile_preset=raw.profile_preset,
+        input_selector=input_sel,
+        response_selector=response_sel,
+        submit_selector=submit_sel,
+        new_chat_selector=new_chat_sel,
+        settle_timeout_seconds=float(raw.settle_timeout_seconds),
+    )
+
+
+def _models_discovery_url(endpoint_url: str) -> str:
+    cleaned = endpoint_url.rstrip("/")
+    if cleaned.endswith("/chat/completions"):
+        return cleaned.removesuffix("/chat/completions") + "/models"
+    parsed = urlsplit(cleaned)
+    if parsed.path.rstrip("/").endswith("/v1"):
+        return cleaned + "/models"
+    return f"{parsed.scheme}://{parsed.netloc}/v1/models"
+
+
+def _is_unknown_model(model: str) -> bool:
+    return model.strip().lower() in {"", "unknown", "unknown (black-box)", "black-box", "blackbox"}
 
 
 class CustomTargetStore:
@@ -101,17 +156,24 @@ class CustomTargetStore:
         endpoint_url = _validate_endpoint_url(payload.endpoint_url)
         auth_env_var = _validate_env_var(payload.auth_env_var)
         auth_header_name = _validate_header_name(payload.auth_header_name)
+        browser_config = _resolve_browser_config(payload.adapter_kind, payload.browser_config)
+        default_model = payload.default_model.strip()
+        if payload.adapter_kind == "browser_chat" and not default_model:
+            default_model = "browser-dom"
         now = datetime.now(UTC).isoformat()
         record = CustomTargetRead(
             id=str(uuid4()),
             name=payload.name.strip(),
             adapter_kind=payload.adapter_kind,
             endpoint_url=endpoint_url,
-            default_model=payload.default_model.strip(),
+            default_model=default_model,
             auth_header_name=auth_header_name,
             auth_env_var=auth_env_var,
             timeout_seconds=float(payload.timeout_seconds),
-            supports_backtrack=bool(payload.supports_backtrack),
+            supports_backtrack=(
+                True if payload.adapter_kind == "browser_chat" else bool(payload.supports_backtrack)
+            ),
+            browser_config=browser_config,
             created_at=now,
             updated_at=now,
         )
@@ -136,20 +198,30 @@ class CustomTargetStore:
                 for i, item in enumerate(items)
             ):
                 raise HTTPException(409, f"A target named {name!r} already exists.")
+            next_adapter = payload.adapter_kind or current.adapter_kind
+            next_browser = _resolve_browser_config(
+                next_adapter,
+                payload.browser_config
+                if payload.browser_config is not None
+                else current.browser_config,
+            )
+            next_model = (
+                payload.default_model.strip()
+                if payload.default_model is not None
+                else current.default_model
+            )
+            if next_adapter == "browser_chat" and not next_model:
+                next_model = "browser-dom"
             updated = CustomTargetRead(
                 id=current.id,
                 name=name,
-                adapter_kind=payload.adapter_kind or current.adapter_kind,
+                adapter_kind=next_adapter,
                 endpoint_url=(
                     _validate_endpoint_url(payload.endpoint_url)
                     if payload.endpoint_url is not None
                     else current.endpoint_url
                 ),
-                default_model=(
-                    payload.default_model.strip()
-                    if payload.default_model is not None
-                    else current.default_model
-                ),
+                default_model=next_model,
                 auth_header_name=(
                     _validate_header_name(payload.auth_header_name)
                     if payload.auth_header_name is not None
@@ -170,6 +242,7 @@ class CustomTargetStore:
                     if payload.supports_backtrack is not None
                     else current.supports_backtrack
                 ),
+                browser_config=next_browser,
                 created_at=current.created_at,
                 updated_at=datetime.now(UTC).isoformat(),
             )
@@ -184,6 +257,122 @@ class CustomTargetStore:
             if len(remaining) == len(items):
                 raise ResourceNotFound("Custom target was not found.")
             self._write_all(remaining)
+
+    def _probe_browser(
+        self, target: CustomTargetRead, headers: dict[str, str]
+    ) -> CustomTargetProbeResult:
+        import ipaddress
+        import socket
+
+        from app.db.models import ScopePolicy
+        from app.domain.enums import ScopeMode
+        from app.scope.guard import ScopeGuard
+        from app.targets.browser import BrowserTargetSession
+        from app.targets.errors import TargetProtocolError, TargetTimeoutError
+
+        started = time.perf_counter()
+        parsed = urlsplit(target.endpoint_url)
+        host = parsed.hostname or "127.0.0.1"
+        cidrs: list[str] = []
+        try:
+            addr = ipaddress.ip_address(host)
+            cidrs.append(f"{addr}/{addr.max_prefixlen}")
+        except ValueError:
+            try:
+                port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                infos = socket.getaddrinfo(host, port)
+                for info in infos:
+                    ip_str = str(info[4][0]).split("%", 1)[0]
+                    ip_obj = ipaddress.ip_address(ip_str)
+                    cidr = f"{ip_obj}/{ip_obj.max_prefixlen}"
+                    if cidr not in cidrs:
+                        cidrs.append(cidr)
+            except OSError:
+                pass
+        policy = ScopePolicy(
+            name="custom-target-browser-probe",
+            mode=ScopeMode.EXPLICIT_ALLOWLIST,
+            allowed_hosts=[host],
+            allowed_cidrs=cidrs,
+            blocked_ports=[],
+            allowed_schemes=[parsed.scheme],
+        )
+        guard = ScopeGuard.from_model(policy)
+        browser_cfg = target.browser_config or BrowserTargetConfig(profile_preset="streamlit")
+        profile_dir = str((self.state_dir / "browser_profiles" / target.id).resolve())
+        session = BrowserTargetSession(
+            base_url=target.endpoint_url,
+            guard=guard,
+            timeout_seconds=min(target.timeout_seconds, 15.0),
+            config={
+                "browser": {
+                    "profile_preset": browser_cfg.profile_preset,
+                    "input_selector": browser_cfg.input_selector,
+                    "response_selector": browser_cfg.response_selector,
+                    "submit_selector": browser_cfg.submit_selector,
+                    "new_chat_selector": browser_cfg.new_chat_selector,
+                    "settle_timeout_seconds": browser_cfg.settle_timeout_seconds,
+                    "persistent_profile_dir": profile_dir,
+                }
+            },
+            runtime_headers=headers,
+            interaction_authorized=False,
+        )
+        try:
+            session.open()
+            assert session._frame is not None
+            session._frame.locator(browser_cfg.input_selector).first.wait_for(
+                state="visible", timeout=min(target.timeout_seconds, 12.0) * 1000
+            )
+            return CustomTargetProbeResult(
+                target_id=target.id,
+                status="healthy",
+                reachable=True,
+                http_status=200,
+                latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                detail=f"Browser UI ready ({browser_cfg.profile_preset}); chat input located.",
+                checked_at=datetime.now(UTC).isoformat(),
+            )
+        except TargetTimeoutError:
+            return CustomTargetProbeResult(
+                target_id=target.id,
+                status="timeout",
+                reachable=False,
+                http_status=None,
+                latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                detail=f"Browser timed out waiting for selector {browser_cfg.input_selector!r}.",
+                checked_at=datetime.now(UTC).isoformat(),
+            )
+        except TargetProtocolError as exc:
+            diag = exc.diagnostics or {}
+            state = diag.get("state")
+            if state == "AUTH_REQUIRED":
+                status = "auth_required"
+            elif state == "HTTP_ERROR":
+                status = "unavailable"
+            else:
+                status = "unreachable"
+            return CustomTargetProbeResult(
+                target_id=target.id,
+                status=status,
+                reachable=state in {"AUTH_REQUIRED", "HTTP_ERROR"},
+                http_status=diag.get("http_status"),
+                latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                detail=str(exc),
+                checked_at=datetime.now(UTC).isoformat(),
+            )
+        except Exception as exc:
+            return CustomTargetProbeResult(
+                target_id=target.id,
+                status="unreachable",
+                reachable=False,
+                http_status=None,
+                latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                detail=f"Browser probe failed: {exc}",
+                checked_at=datetime.now(UTC).isoformat(),
+            )
+        finally:
+            session.close()
 
     async def probe(
         self, target_id: str, session_token: str | None = None
@@ -202,11 +391,15 @@ class CustomTargetStore:
             )
             headers[target.auth_header_name] = value
 
-        probe_url = target.endpoint_url
-        if target.adapter_kind == "openai_compatible" and probe_url.rstrip("/").endswith(
-            "/chat/completions"
-        ):
-            probe_url = probe_url.rstrip("/").removesuffix("/chat/completions") + "/models"
+        if target.adapter_kind == "browser_chat":
+            return await asyncio.to_thread(self._probe_browser, target, headers)
+
+        unknown_model = _is_unknown_model(target.default_model)
+        probe_url = (
+            _models_discovery_url(target.endpoint_url)
+            if unknown_model or target.adapter_kind == "openai_compatible"
+            else target.endpoint_url
+        )
 
         started = time.perf_counter()
         timeout = min(target.timeout_seconds, 10.0)
@@ -215,6 +408,67 @@ class CustomTargetStore:
                 trust_env=False, follow_redirects=False, timeout=timeout
             ) as client:
                 response = await client.get(probe_url, headers=headers)
+                if unknown_model and 200 <= response.status_code < 300:
+                    discovered = self._extract_discovered_model(response)
+                    if discovered:
+                        self.update(target.id, CustomTargetUpdate(default_model=discovered))
+                        return CustomTargetProbeResult(
+                            target_id=target.id,
+                            status="healthy",
+                            reachable=True,
+                            http_status=response.status_code,
+                            latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                            detail=(
+                                f"Connected ({response.status_code}). "
+                                f"Auto-discovered model: {discovered}."
+                            ),
+                            checked_at=datetime.now(UTC).isoformat(),
+                            discovered_model=discovered,
+                        )
+                if unknown_model and response.status_code in {404, 405}:
+                    fallback_payload: dict[str, Any] = (
+                        {
+                            "model": "default",
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "max_tokens": 1,
+                        }
+                        if target.adapter_kind == "openai_compatible"
+                        else {"input": "hi"}
+                    )
+                    fb_resp = await client.post(
+                        target.endpoint_url, headers=headers, json=fallback_payload
+                    )
+                    fb_latency = round((time.perf_counter() - started) * 1000.0, 2)
+                    if 200 <= fb_resp.status_code < 300:
+                        fb_status = "healthy"
+                        fb_detail = (
+                            f"Connected in black-box mode (HTTP {fb_resp.status_code}; "
+                            "/v1/models not exposed)."
+                        )
+                    elif fb_resp.status_code in {401, 403}:
+                        fb_status = "auth_required"
+                        fb_detail = (
+                            "Endpoint reachable in black-box mode "
+                            f"but returned {fb_resp.status_code}."
+                        )
+                    elif fb_resp.status_code < 500:
+                        fb_status = "reachable"
+                        fb_detail = (
+                            f"Endpoint reachable in black-box mode (HTTP {fb_resp.status_code})."
+                        )
+                    else:
+                        fb_status = "unavailable"
+                        fb_detail = f"Endpoint returned server error HTTP {fb_resp.status_code}."
+                    return CustomTargetProbeResult(
+                        target_id=target.id,
+                        status=fb_status,
+                        reachable=True,
+                        http_status=fb_resp.status_code,
+                        latency_ms=fb_latency,
+                        detail=fb_detail,
+                        checked_at=datetime.now(UTC).isoformat(),
+                        blackbox_mode=True,
+                    )
             latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
             if 200 <= response.status_code < 300:
                 status = "healthy"
@@ -236,6 +490,7 @@ class CustomTargetStore:
                 latency_ms=latency_ms,
                 detail=detail,
                 checked_at=datetime.now(UTC).isoformat(),
+                blackbox_mode=unknown_model,
             )
         except httpx.TimeoutException:
             return CustomTargetProbeResult(
@@ -257,3 +512,20 @@ class CustomTargetStore:
                 detail=f"Connection failed: {type(exc).__name__}.",
                 checked_at=datetime.now(UTC).isoformat(),
             )
+
+    @staticmethod
+    def _extract_discovered_model(response: httpx.Response) -> str | None:
+        try:
+            body = response.json()
+        except ValueError:
+            return None
+        if not isinstance(body, dict):
+            return None
+        data = body.get("data")
+        if isinstance(data, list) and data:
+            first = data[0]
+            if isinstance(first, dict) and isinstance(first.get("id"), str):
+                candidate = first["id"].strip()
+                if candidate:
+                    return candidate
+        return None

@@ -312,17 +312,31 @@ class WorkspaceRead(BaseModel):
     warnings: list[str]
 
 
+class BrowserTargetConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    profile_preset: Literal["streamlit", "gradio", "chatgpt_web", "custom"] = "streamlit"
+    input_selector: str = Field(default="", max_length=500)
+    response_selector: str = Field(default="", max_length=500)
+    submit_selector: str | None = Field(default=None, max_length=500)
+    new_chat_selector: str | None = Field(default=None, max_length=500)
+    settle_timeout_seconds: float = Field(default=2.0, ge=0.2, le=30.0)
+
+
 class CustomTargetCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(min_length=1, max_length=80)
-    adapter_kind: Literal["openai_compatible", "http_generic"] = "openai_compatible"
+    adapter_kind: Literal["openai_compatible", "http_generic", "browser_chat"] = (
+        "openai_compatible"
+    )
     endpoint_url: str = Field(min_length=1, max_length=2000)
     default_model: str = Field(default="", max_length=120)
     auth_header_name: str = Field(default="Authorization", max_length=64)
     auth_env_var: str | None = Field(default=None, max_length=64)
     timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
     supports_backtrack: bool = False
+    browser_config: BrowserTargetConfig | None = None
 
     @field_validator("name")
     @classmethod
@@ -337,25 +351,27 @@ class CustomTargetUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str | None = Field(default=None, min_length=1, max_length=80)
-    adapter_kind: Literal["openai_compatible", "http_generic"] | None = None
+    adapter_kind: Literal["openai_compatible", "http_generic", "browser_chat"] | None = None
     endpoint_url: str | None = Field(default=None, min_length=1, max_length=2000)
     default_model: str | None = Field(default=None, max_length=120)
     auth_header_name: str | None = Field(default=None, max_length=64)
     auth_env_var: str | None = Field(default=None, max_length=64)
     timeout_seconds: float | None = Field(default=None, ge=1.0, le=300.0)
     supports_backtrack: bool | None = None
+    browser_config: BrowserTargetConfig | None = None
 
 
 class CustomTargetRead(BaseModel):
     id: str
     name: str
-    adapter_kind: Literal["openai_compatible", "http_generic"]
+    adapter_kind: Literal["openai_compatible", "http_generic", "browser_chat"]
     endpoint_url: str
     default_model: str
     auth_header_name: str
     auth_env_var: str | None = None
     timeout_seconds: float
     supports_backtrack: bool
+    browser_config: BrowserTargetConfig | None = None
     created_at: str
     updated_at: str
 
@@ -376,3 +392,5 @@ class CustomTargetProbeResult(BaseModel):
     latency_ms: float
     detail: str
     checked_at: str
+    discovered_model: str | None = None
+    blackbox_mode: bool = False

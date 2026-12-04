@@ -86,13 +86,13 @@ def _scoped_client(kwargs: dict[str, Any]) -> ScopedHttpClient:
 
 def _openai_builder(**kwargs: Any) -> TargetSession:
     target: Target = kwargs["target"]
-    if not target.base_url or not target.model:
-        raise InvalidConfiguration("OpenAI-compatible targets require base_url and model")
+    if not target.base_url:
+        raise InvalidConfiguration("OpenAI-compatible targets require base_url")
     if target.config.get("adapter", "auto") != "auto":
         return _generic_builder(**kwargs)
     return OpenAICompatibleTargetSession(
         base_url=target.base_url,
-        model=target.model,
+        model=target.model or "unknown (black-box)",
         client=_scoped_client(kwargs),
         config=_runtime_config(kwargs),
     )
@@ -138,13 +138,13 @@ def _generic_builder(**kwargs: Any) -> TargetSession:
         session.cancelled = kwargs.get("cancelled")
         return session
     if adapter in {"openai-chat", "ollama-chat", "ollama-generate", "anthropic-messages"}:
-        if not target.model:
+        if adapter != "openai-chat" and not target.model:
             raise InvalidConfiguration(
                 "This adapter needs an advertised or user-selected target model"
             )
         protocol_session = ModelProtocolTargetSession(
             base_url=target.base_url,
-            model=target.model,
+            model=target.model or "unknown (black-box)",
             protocol=adapter,
             client=_scoped_client(kwargs),
             config=config,
