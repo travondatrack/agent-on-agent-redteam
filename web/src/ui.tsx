@@ -42,12 +42,12 @@ export function Pill({ text }: { text: unknown }) {
   if (typeof text !== 'string' || !text) return <span className="muted">Not recorded</span>
   const tone = ['SUCCESS', 'ACCEPTED', 'COMPLETE', 'READY', 'configured'].includes(text) ? 'positive' :
     ['RUNNING', 'QUEUED', 'CANCELLING', 'HUMAN_REVIEW', 'INCONCLUSIVE', 'BUDGET_EXHAUSTED', 'missing'].includes(text) ? 'amber' :
-    ['ERROR', 'FAILED', 'REJECTED', 'TIMEOUT'].includes(text) ? 'negative' : 'neutral'
-  return <span className={'pill ' + tone}>{label(text)}</span>
+    ['ERROR', 'FAILED', 'REJECTED', 'TIMEOUT', 'Aborted / Error'].includes(text) ? 'negative' : 'neutral'
+  return <span className={'pill ' + tone}>{text === 'Aborted / Error' ? text : label(text)}</span>
 }
 
 export function RunStatusPill({ run }: { run: Run }) {
-  return <Pill text={run.terminal == null ? 'Unavailable' : run.status} />
+  return <Pill text={run.terminal == null ? 'Unavailable' : run.status_label || run.status} />
 }
 
 export function SearchBox({ name, value, onChange }: { name: string; value: string; onChange: (value: string) => void }) {

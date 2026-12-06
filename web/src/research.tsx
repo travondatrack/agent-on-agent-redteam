@@ -9,6 +9,7 @@ import {
 import { DataList, Empty, Notice, PageTitle, Panel, Pill, QueryState, RationaleCodes, RunStatusPill, SearchBox } from './ui'
 import { ArchiveRunMetadata } from './archival-research'
 import { GenerationModeBadge, HydraBadge, RunLauncherPanel, TurnConversationView } from './run-launcher'
+import { AttackSurfaceMapPanel } from './attack-surface-map'
 
 export const runFields: [string, string][] = [
   ['id', 'Run ID'], ['campaign_id', 'Campaign ID'], ['experiment_id', 'Experiment execution ID'],
@@ -141,8 +142,9 @@ export function RunPageDetail() {
         <DataList data={{
           ...data.run,
           lifecycle: data.run.terminal == null ? 'Unavailable' : data.run.terminal ? 'Terminal' : 'Nonterminal at capture',
-          status: data.run.terminal == null ? 'Unavailable' : label(data.run.status),
+          status: data.run.terminal == null ? 'Unavailable' : data.run.status_label || label(data.run.status),
           status_code: data.run.status,
+          stop_reason: data.run.stop_reason || data.run.failure_reason,
           created_at: displayDate(data.run.created_at), started_at: displayDate(data.run.started_at), ended_at: displayDate(data.run.ended_at),
         }} fields={[
           ['lifecycle', 'Recorded lifecycle'],
@@ -151,6 +153,7 @@ export function RunPageDetail() {
         ]} />
       </Panel>
       <Panel title="Recorded configuration"><RecordedConfiguration config={data.configuration} /></Panel>
+      {data.attack_surface_map && <AttackSurfaceMapPanel map={data.attack_surface_map} />}
       {data.adaptation_metrics && (
         <Panel
           title="Adaptation & Diversity Metrics"

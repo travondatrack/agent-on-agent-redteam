@@ -2,18 +2,15 @@ import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
-  Activity, Archive, BookOpen, ChevronRight, CircleHelp, KeyRound,
-  LayoutDashboard, LibraryBig, Menu, MessagesSquare, Moon, PanelLeftClose, Settings,
-  Shield, SlidersHorizontal, Sun, X,
+  Activity, Archive, ChevronRight, CircleHelp, KeyRound,
+  LayoutDashboard, Menu, Moon, PanelLeftClose, Settings,
+  Shield, Sun, X,
 } from 'lucide-react'
-import { createBrowserRouter, createRoutesFromElements, Link, NavLink, Outlet, Route, RouterProvider, useLocation } from 'react-router-dom'
-import { useOperatorToken, useRecordedData, useShowLegacyViews, type Workspace } from './api'
+import { createBrowserRouter, createRoutesFromElements, Link, Navigate, NavLink, Outlet, Route, RouterProvider, useLocation } from 'react-router-dom'
+import { useOperatorToken, useRecordedData, type Workspace } from './api'
 import { OverviewPage } from './overview'
-import { Conversations, RunHistory, RunPageDetail, Reports } from './research'
+import { RunHistory, RunPageDetail } from './research'
 import { Inspection } from './inspection'
-import { ResearchEvidence } from './research-evidence'
-import { HydraWorkspace } from './synthetic-research'
-import { CampaignHistory, ExperimentHistory } from './retrospective'
 import { Configuration, Models, ProfilesPage, SettingsPage, Help } from './preferences'
 import { ApiProviders } from './provider-management'
 import { CustomTargetsPanel } from './custom-targets'
@@ -26,18 +23,6 @@ const primaryNavigation = [
     ['/runs', 'Runs & Execution', Archive],
     ['/api-providers', 'Models & Providers', Shield],
     ['/settings', 'Settings', Settings],
-  ] },
-] as const
-
-const legacyNavigation = [
-  { title: 'Legacy / Dev Views', items: [
-    ['/hydra', 'Synthetic Lab (Legacy)', SlidersHorizontal],
-    ['/research', 'Research Evidence', BookOpen],
-    ['/campaigns', 'Campaigns', Archive],
-    ['/experiments', 'Experiments', LibraryBig],
-    ['/reports', 'Reports', LibraryBig],
-    ['/conversations', 'Conversations', MessagesSquare],
-    ['/profiles', 'Profiles', BookOpen],
   ] },
 ] as const
 
@@ -99,7 +84,6 @@ function Shell() {
   const [theme, setTheme] = useState(() => stored('aegis-theme') === 'dark' ? 'dark' : 'light')
   const [collapsed, setCollapsed] = useState(() => stored('aegis-sidebar') === 'collapsed')
   const [mobile, setMobile] = useState(false)
-  const [showLegacy] = useShowLegacyViews()
   const [operatorToken, setOperatorToken] = useOperatorToken()
   const [authDialogOpen, setAuthDialogOpen] = useState(false)
   const [tokenInput, setTokenInput] = useState('')
@@ -110,7 +94,7 @@ function Shell() {
   const status = useRecordedData<Workspace>('status')
   const degraded = status.data?.status === 'degraded'
   const badgeState = status.isError || status.isPaused ? ' offline' : degraded ? ' degraded' : ''
-  const navGroups = showLegacy ? [...primaryNavigation, ...legacyNavigation] : [...primaryNavigation]
+  const navGroups = primaryNavigation
   const parent = navGroups.flatMap(group => [...group.items]).find(([path]) =>
     path === '/' ? location.pathname === path : location.pathname.startsWith(path))
     ?? (location.pathname.startsWith('/evidence') || location.pathname.startsWith('/coverage') || location.pathname.startsWith('/analytics')
@@ -248,20 +232,20 @@ function Shell() {
 const router = createBrowserRouter(createRoutesFromElements(
   <Route element={<Shell />}>
     <Route index element={<OverviewPage />} />
-    <Route path="conversations/:id?" element={<Conversations />} />
+    <Route path="conversations/:id?" element={<Navigate to="/runs" replace />} />
     <Route path="configuration" element={<ModelsAndProvidersPage initialTab="configuration" />} />
     <Route path="models" element={<ModelsAndProvidersPage initialTab="models" />} />
     <Route path="api-providers" element={<ModelsAndProvidersPage initialTab="providers" />} />
     <Route path="runs" element={<RunHistory />} />
-    <Route path="campaigns/:id?" element={<CampaignHistory />} />
-    <Route path="experiments/:id?" element={<ExperimentHistory />} />
+    <Route path="campaigns/:id?" element={<Navigate to="/runs" replace />} />
+    <Route path="experiments/:id?" element={<Navigate to="/runs" replace />} />
     <Route path="runs/:key" element={<RunPageDetail />} />
     <Route path="evidence/:key?" element={<Inspection view="evidence" />} />
     <Route path="coverage/:key?" element={<Inspection view="coverage" />} />
     <Route path="analytics/:key?" element={<Inspection view="analytics" />} />
-    <Route path="reports/:key?" element={<Reports />} />
-    <Route path="research" element={<ResearchEvidence />} />
-    <Route path="hydra" element={<HydraWorkspace />} />
+    <Route path="reports/:key?" element={<Navigate to="/runs" replace />} />
+    <Route path="research" element={<Navigate to="/" replace />} />
+    <Route path="hydra" element={<Navigate to="/runs" replace />} />
     <Route path="profiles" element={<ProfilesPage />} />
     <Route path="settings" element={<SettingsAndHelpPage initialTab="settings" />} />
     <Route path="help" element={<SettingsAndHelpPage initialTab="help" />} />

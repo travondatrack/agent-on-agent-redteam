@@ -1,6 +1,7 @@
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { label, obj, opinionAcceptanceDefinition, rows, useRecordedData, valueOf, type Data, type RunDetail, type RunPage, type Turn } from './api'
 import { TurnNavigation } from './research'
+import { AttackSurfaceMapPanel } from './attack-surface-map'
 import { TurnConversationView } from './run-launcher'
 import { DataList, Empty, Notice, PageTitle, Panel, Pill, QueryState, RationaleCodes, ratioText } from './ui'
 import { ArchiveInteractions, ArchiveJudge, IndependentConfirmations } from './archival-research'
@@ -143,9 +144,12 @@ function evidenceSources(sources: Data[]) {
 
 function CoveragePanel({ record }: { record: RunDetail }) {
   const { coverage } = record
-  if (!coverage.available) return <Panel title="Coverage unavailable"><Notice error={Boolean(
+  if (!coverage.available) return <>
+    {record.attack_surface_map && <AttackSurfaceMapPanel map={record.attack_surface_map} />}
+    <Panel title="Coverage unavailable"><Notice error={Boolean(
     coverage.reason?.startsWith('Conflicting') || coverage.reason?.includes('validated'),
   )}>{coverage.reason || 'This run has no coverage record.'}</Notice></Panel>
+  </>
   const ratios = [
     ['Observed applicable', coverage.observation_coverage], ['Evaluated applicable', coverage.evaluation_coverage],
     ['Evaluated selected', coverage.selected_run_coverage],

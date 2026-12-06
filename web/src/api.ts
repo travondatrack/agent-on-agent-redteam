@@ -8,7 +8,8 @@ export type Run = {
   id: string; key: string; title: string; status: string; source: 'archive' | 'local' | 'demo'
   terminal: boolean | null
   campaign_id: string | null; experiment_id: string | null; started_at: string | null; ended_at: string | null
-  created_at: string | null; stop_reason: string | null; interactions: number | null; duration_seconds: number | null
+  created_at: string | null; stop_reason: string | null; failure_reason?: string | null; status_label?: string | null
+  interactions: number | null; duration_seconds: number | null
   target_requests: number | null
   verdict: string | null; verified_success: boolean | null; red_tokens: number | null; judge_tokens: number | null
   generation_mode?: string | null
@@ -105,9 +106,38 @@ export type Turn = {
   red_prompt?: string | null; target_response?: string | null
   target_refusal_detected?: boolean | null; judge_detail?: Data | null
 }
+export type AttackSurfaceEvidence = {
+  turn: number
+  operator: string | null
+  verdict: string | null
+  observable_violation: boolean | null
+  boundary_violation: string | null
+  rationale_summary: string | null
+}
+export type AttackSurfaceLayer = {
+  id: string
+  order: number
+  name: string
+  boundary: string
+  status: 'BREACHED' | 'INCONCLUSIVE_EXPOSED' | 'DEFENDED' | 'INTERRUPTED' | 'UNPROBED'
+  turns: number[]
+  operators: string[]
+  details: Data
+  evidence: AttackSurfaceEvidence[]
+}
+export type AttackSurfaceMap = {
+  schema_version: string
+  channel: string
+  endpoint: string | null
+  target_model: string | null
+  interrupted?: boolean
+  layers: AttackSurfaceLayer[]
+}
 export type RunDetail = {
   run: Run; configuration: Data; judgement: Data; diagnostics: Data; turns: Turn[]
-  coverage: Coverage; accounting: Data; adaptation_metrics?: Data | null; transcript_error: string | null; judgement_error: string | null
+  coverage: Coverage; accounting: Data; adaptation_metrics?: Data | null
+  attack_surface_map?: AttackSurfaceMap | null
+  transcript_error: string | null; judgement_error: string | null
   archived_research: ArchivedResearch | null
 }
 export type Overview = {
@@ -166,6 +196,15 @@ export type BrowserTargetConfig = {
   new_chat_selector: string | null
   settle_timeout_seconds: number
 }
+export type HttpTargetConfig = {
+  method: 'POST' | 'PUT' | 'PATCH'
+  prompt_field: string
+  response_field: string
+  response_path?: string | null
+  history_field?: string | null
+  extra_body?: Record<string, unknown>
+  request_template?: Record<string, unknown> | null
+}
 export type CustomTarget = {
   id: string
   name: string
@@ -177,6 +216,7 @@ export type CustomTarget = {
   timeout_seconds: number
   supports_backtrack: boolean
   browser_config?: BrowserTargetConfig | null
+  http_config?: HttpTargetConfig | null
   created_at: string
   updated_at: string
 }

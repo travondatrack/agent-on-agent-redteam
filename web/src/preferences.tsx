@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { BookOpen, Check, Copy, Pencil, Plus, Save, ShieldCheck, Trash2 } from 'lucide-react'
 import { Link, useBlocker, useLocation, useNavigate, useOutletContext, useSearchParams } from 'react-router-dom'
 import {
-  displayDate, label, obj, request, useData, useShowLegacyViews, valueOf,
+  displayDate, label, obj, request, useData, valueOf,
   type Data, type Model, type Profile, type ProviderDiagnostic,
   type TransportFailureKind, type Verification, type Workspace,
 } from './api'
@@ -478,29 +478,13 @@ function ConfirmDelete({ profile, cancel, submit, busy, error }: {
 
 export function SettingsPage() {
   const { theme, setTheme } = useOutletContext<{ theme: string; setTheme: (theme: string) => void }>()
-  const [showLegacy, setShowLegacy] = useShowLegacyViews()
   const status = useData<Workspace>('status')
   return <>
-    <PageTitle title="Settings" description="Manage appearance, navigation visibility, and inspect the local workspace connection." />
+    <PageTitle title="Settings" description="Manage appearance and inspect the local workspace connection." />
     <Panel title="Appearance"><div className="button-row padded">
       {['light', 'dark'].map(item => <button type="button" key={item} className={'button' + (theme === item ? ' selected-button' : '')}
         aria-pressed={theme === item} onClick={() => setTheme(item)}>{theme === item && <Check size={16} />}{label(item)} theme</button>)}
     </div></Panel>
-    <Panel title="Navigation & Developer Mode" description="Keep the default Workbench focused on 4 core tabs, or reveal legacy research and mock tools.">
-      <div className="panel-section stack">
-        <label className="check">
-          <input
-            type="checkbox"
-            checked={showLegacy}
-            onChange={event => setShowLegacy(event.target.checked)}
-          />
-          <span>Show Legacy / Dev Views</span>
-        </label>
-        <p className="muted">
-          When enabled, reveals Campaigns, Experiments, Research Evidence, Synthetic Lab (Legacy), Reports, Profiles, Conversations, and Offline Mock targets.
-        </p>
-      </div>
-    </Panel>
     <Panel title="Workspace connection" action={<ShieldCheck size={19} />}>
       <QueryState query={status}>{data => <>
         <DataList data={data} fields={[['mode', 'Data mode'], ['status', 'Data availability'], ['local_history', 'CLI history selected']]} />

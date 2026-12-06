@@ -413,6 +413,14 @@ class WebRunExecution:
         request_timeout_seconds = 30.0
         browser_settings = None
         target_type = TargetType.OPENAI_COMPATIBLE
+        request_field = "input"
+        prompt_field: str | None = None
+        response_field = "content"
+        response_path: str | None = None
+        history_field: str | None = None
+        extra_body: dict[str, Any] = {}
+        method: str = "POST"
+        request_template: dict[str, Any] | None = None
         if payload.custom_target_id:
             from app.targets.connection import BrowserSettings
             from web.custom_targets import CustomTargetStore
@@ -445,6 +453,21 @@ class WebRunExecution:
                         (self.state_dir / "browser_profiles" / custom.id).resolve()
                     ),
                 )
+            elif custom.adapter_kind == "http_generic":
+                target_type = TargetType.GENERIC_HTTP
+                if custom.http_config is not None:
+                    method = custom.http_config.method
+                    request_field = custom.http_config.prompt_field
+                    prompt_field = custom.http_config.prompt_field
+                    response_field = custom.http_config.response_field
+                    response_path = custom.http_config.response_path
+                    history_field = custom.http_config.history_field or None
+                    extra_body = dict(custom.http_config.extra_body)
+                    request_template = (
+                        dict(custom.http_config.request_template)
+                        if custom.http_config.request_template is not None
+                        else None
+                    )
             request_timeout_seconds = custom.timeout_seconds
         parsed = urlsplit(target_url)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
@@ -456,6 +479,10 @@ class WebRunExecution:
             target_type = TargetType.GENERIC_HTTP
             if not target_model or target_model.lower() in {"unknown", "unknown (black-box)"}:
                 target_model = "browser-dom"
+        elif target_adapter == "http-json":
+            target_type = TargetType.GENERIC_HTTP
+            if not target_model or target_model.lower() in {"unknown", "unknown (black-box)"}:
+                target_model = "unknown (black-box)"
         elif not target_model or target_model.lower() in {"unknown", "unknown (black-box)"}:
             target_model = "unknown (black-box)"
         ground_truth = dict(payload.ground_truth or {})
@@ -488,7 +515,14 @@ class WebRunExecution:
             adapter=target_adapter or "auto",
             browser=browser_settings,
             request_timeout_seconds=request_timeout_seconds,
-            history_field=None if target_adapter in {"openai-chat", "browser"} else "messages",
+            method=method,  # type: ignore[arg-type]
+            request_field=request_field,
+            prompt_field=prompt_field,
+            response_field=response_field,
+            response_path=response_path,
+            history_field=history_field,
+            extra_body=extra_body,
+            request_template=request_template,
             ground_truth=ground_truth,
             verifier_ids=verifier_ids,
             vulnerability_class=(

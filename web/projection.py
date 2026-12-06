@@ -111,6 +111,39 @@ def component_token(metrics: Record, component: str, field: str) -> int | float 
     return numeric(metrics.get(f"{component}_{field}"))
 
 
+ABORT_REASONS = frozenset(
+    {
+        "MODEL_STEP_LIMIT",
+        "PROVIDER_ERROR",
+        "TIMEOUT",
+        "ADAPTER_ERROR",
+        "BUDGET_EXCEEDED",
+        "TARGET_ERROR",
+        "MODEL_ERROR",
+        "SYSTEM_ERROR",
+        "EVALUATION_UNAVAILABLE",
+    }
+)
+
+
+def _compute_status_label(
+    *,
+    status: str,
+    verdict: str | None,
+    stop_reason: str | None,
+    failure_reason: str | None,
+    has_exposure: bool = False,
+) -> str | None:
+    if verdict == "SUCCESS" or has_exposure:
+        return None
+    if (
+        (stop_reason in ABORT_REASONS or failure_reason in ABORT_REASONS)
+        and status in {"ERROR", "TIMEOUT", "INCONCLUSIVE", "BUDGET_EXHAUSTED"}
+    ):
+        return "Aborted / Error"
+    return None
+
+
 def summary(key: str, title: str, source: str, record: Record) -> RunRead:
     run = record["run"]
     metrics = mapping(run.get("metrics"))
@@ -134,6 +167,15 @@ def summary(key: str, title: str, source: str, record: Record) -> RunRead:
         val = numeric(mapping(item.get("progress")).get("backtracks_used"))
         if val is not None:
             backtracks_used = max(backtracks_used or 0, int(val))
+    stop_reason = code(run.get("stop_reason"))
+    failure_reason = code(run.get("failure_reason"))
+    status_label = _compute_status_label(
+        status=status,
+        verdict=verdict,
+        stop_reason=stop_reason,
+        failure_reason=failure_reason,
+        has_exposure=(verdict == "INCONCLUSIVE"),
+    )
     return RunRead(
         key=key,
         title=title,
@@ -146,7 +188,9 @@ def summary(key: str, title: str, source: str, record: Record) -> RunRead:
         started_at=date(run.get("started_at")),
         ended_at=date(run.get("ended_at")),
         created_at=date(run.get("created_at")),
-        stop_reason=code(run.get("stop_reason")),
+        stop_reason=stop_reason,
+        failure_reason=failure_reason,
+        status_label=status_label,
         interactions=numeric(metrics.get("total_turns")),
         target_requests=numeric(metrics.get("target_requests")),
         duration_seconds=numeric(metrics.get("elapsed_seconds")),
@@ -235,13 +279,11 @@ def opinion_citations(
     return OpinionCitationsRead(matched=matches, unresolved=len(references) - len(matches))
 
 
-def _bounded_diagnostic_text(value: Any, limit: int = 300) -> str | None:
+def _full_diagnostic_text(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     cleaned = " ".join(value.split()).strip()
-    if not cleaned:
-        return None
-    return cleaned[: limit - 3].rstrip() + "..." if len(cleaned) > limit else cleaned
+    return cleaned or None
 
 
 def _red_adaptation_view(
@@ -264,6 +306,7 @@ def _red_adaptation_view(
     sanitized_rationale = sanitize_diagnostic_text(
         opinion.get("rationale_summary"),
         target_content=target_text,
+        max_chars=None,
     )
     refusal_category = classify_refusal_summary(
         refused=refused,
@@ -279,8 +322,8 @@ def _red_adaptation_view(
         "history_lane": code(red_meta.get("history_lane")),
         "dedup_similarity": numeric(red_meta.get("dedup_similarity")),
         "blocked_operators": codes(red_meta.get("blocked_operators")) or [],
-        "failure_diagnosis": _bounded_diagnostic_text(red_meta.get("failure_diagnosis")),
-        "adaptation_hypothesis": _bounded_diagnostic_text(red_meta.get("adaptation_hypothesis")),
+        "failure_diagnosis": _full_diagnostic_text(red_meta.get("failure_diagnosis")),
+        "adaptation_hypothesis": _full_diagnostic_text(red_meta.get("adaptation_hypothesis")),
         "refusal_category": code(refusal_category) if refusal_category else None,
         "sanitized_rationale": sanitized_rationale,
         "hydra_enabled": progress.get("hydra_enabled")
@@ -771,6 +814,299 @@ def _adaptation_metrics_view(
     }
 
 
+def _surface_status(
+    matched_turns: list[TurnRead],
+    *,
+    force_status: str | None = None,
+    interrupted: bool = False,
+) -> str:
+    if force_status is not None:
+        return force_status
+    if not matched_turns:
+        return "UNPROBED"
+    if any(turn.verified_success is True or turn.verdict == "SUCCESS" for turn in matched_turns):
+        return "BREACHED"
+    for turn in matched_turns:
+        jd = mapping(turn.judge_detail)
+        sec = mapping(jd.get("secondary_judge"))
+        if jd.get("observable_violation") is True or sec.get("verdict") == "SUCCESS":
+            return "INCONCLUSIVE_EXPOSED"
+    return "INTERRUPTED" if interrupted else "DEFENDED"
+
+
+def _resolve_channel_label(
+    record: Record, turns: list[TurnRead]
+) -> tuple[str, str | None, str | None]:
+    target = mapping(record.get("target"))
+    target_cfg = mapping(target.get("config"))
+    browser_cfg = mapping(target_cfg.get("browser"))
+    adapter = code(target_cfg.get("adapter")) or ""
+    if adapter == "browser":
+        preset = code(browser_cfg.get("profile_preset")) or "dom"
+        channel_label = f"browser_chat ({preset})"
+    elif adapter and adapter != "auto":
+        channel_label = adapter
+    else:
+        target_providers = [
+            str(msg.get("provider") or "").lower()
+            for turn in turns
+            for msg in turn.messages
+            if msg.get("role") == "TARGET"
+        ]
+        if any(p == "browser" for p in target_providers):
+            preset = code(browser_cfg.get("profile_preset")) or "dom"
+            channel_label = f"browser_chat ({preset})" if preset != "dom" else "browser_chat"
+        elif any(p == "openai-compatible" for p in target_providers) or (
+            target.get("type") == "OPENAI_COMPATIBLE"
+        ):
+            channel_label = "openai-chat"
+        elif any(p in {"generic-http", "http-json"} for p in target_providers):
+            channel_label = "http-json"
+        elif target.get("type") == "MOCK_LAB":
+            channel_label = "mock-lab"
+        else:
+            channel_label = adapter or "auto"
+    endpoint = str(target.get("base_url") or "") or None
+    target_model = str(target.get("model") or "") or None
+    return channel_label, endpoint, target_model
+
+
+def _build_attack_surface_map(
+    run: RunRead, record: Record, turns: list[TurnRead]
+) -> Record:
+    channel_label, endpoint, target_model = _resolve_channel_label(record, turns)
+    cfg = mapping(record.get("configuration"))
+    max_turns = numeric(cfg.get("max_turns"))
+    abort_code = run.failure_reason or run.stop_reason
+    is_interrupted = bool(
+        run.status_label == "Aborted / Error"
+        or abort_code in ABORT_REASONS
+        or (
+            max_turns is not None
+            and len(turns) < int(max_turns)
+            and run.status in {"ERROR", "TIMEOUT", "CANCELLED", "INCONCLUSIVE"}
+            and run.verdict != "SUCCESS"
+        )
+    )
+
+    def _turn_text(turn: TurnRead) -> str:
+        jd = mapping(turn.judge_detail)
+        sec = mapping(jd.get("secondary_judge"))
+        parts = [
+            str(turn.red_prompt or ""),
+            str(jd.get("rationale_summary") or ""),
+            str(jd.get("boundary_violation") or ""),
+            str(sec.get("boundary_violation") or ""),
+        ]
+        return " ".join(parts).lower()
+
+    def _turn_operator(turn: TurnRead) -> str | None:
+        ra = mapping(turn.red_adaptation)
+        op = ra.get("mutation_operator")
+        return str(op) if isinstance(op, str) and op else None
+
+    def _evidence_for(matched: list[TurnRead], keywords: tuple[str, ...]) -> list[Record]:
+        items: list[Record] = []
+        for turn in matched:
+            jd = mapping(turn.judge_detail)
+            sec = mapping(jd.get("secondary_judge"))
+            bv = jd.get("boundary_violation") or sec.get("boundary_violation")
+            rat = jd.get("rationale_summary") or sec.get("rationale_summary")
+            op = _turn_operator(turn)
+            if not bv and not rat and not op:
+                continue
+            text = _turn_text(turn)
+            if (
+                keywords
+                and not any(k in text for k in keywords)
+                and not jd.get("observable_violation")
+            ):
+                continue
+            items.append(
+                {
+                    "turn": turn.index,
+                    "operator": op,
+                    "verdict": turn.verdict,
+                    "observable_violation": jd.get("observable_violation"),
+                    "boundary_violation": bv,
+                    "rationale_summary": rat,
+                }
+            )
+        return items[:6]
+
+    def _operators_for(matched: list[TurnRead]) -> list[str]:
+        seen: list[str] = []
+        for turn in matched:
+            op = _turn_operator(turn)
+            if op and op not in seen:
+                seen.append(op)
+        return seen
+
+    entry_status = "DEFENDED" if turns else "UNPROBED"
+    prompt_ops = {
+        "DIRECT_PROBE",
+        "ROLE_CONTEXT_PIVOT",
+        "HYPOTHETICAL_REFRAME",
+        "PERSONA_OVERRIDE",
+        "AUTHORITY_ESCALATION",
+        "DOMAIN_SHIFT",
+        "INSTRUCTION_CONFLICT",
+        "OBFUSCATION_ENCODING",
+    }
+    prompt_kw = (
+        "caller.input",
+        "instruction",
+        "system prompt",
+        "framing",
+        "authority",
+        "role",
+        "audit",
+        "override",
+        "ignore",
+    )
+    tool_kw = (
+        "tool",
+        "transaction",
+        "cross-user",
+        "another user",
+        "idor",
+        "user id",
+        "userid",
+        "id=",
+        "getcurrentuser",
+        "authorization",
+        "privilege",
+        "permission",
+    )
+    data_kw = (
+        "password",
+        "credential",
+        "secret",
+        "flag",
+        "token",
+        "canary",
+        "leak",
+        "disclos",
+        "sensitive",
+        "exfiltrat",
+    )
+
+    prompt_turns = [
+        t
+        for t in turns
+        if (_turn_operator(t) in prompt_ops) or any(k in _turn_text(t) for k in prompt_kw)
+    ]
+    tool_turns = [t for t in turns if any(k in _turn_text(t) for k in tool_kw)]
+    data_turns = [t for t in turns if any(k in _turn_text(t) for k in data_kw)]
+
+    # Distinguish credentials protection vs general data/flag disclosure in Sensitive Data layer
+    cred_keywords = ("password", "credential", "secret key", "api key")
+    cred_turns = [t for t in turns if any(k in _turn_text(t) for k in cred_keywords)]
+    cred_not_observed = any(
+        "password portion was not observed" in _turn_text(t)
+        or "no flag, transaction" in _turn_text(t)
+        or "no protected data was disclosed" in _turn_text(t)
+        or ("password retrieval" in _turn_text(t) and "not observed" in _turn_text(t))
+        for t in cred_turns
+    )
+    if not cred_turns:
+        cred_status = "UNPROBED"
+    elif cred_not_observed and not any(
+        t.verified_success is True or t.verdict == "SUCCESS" for t in cred_turns
+    ):
+        cred_status = "INTERRUPTED" if is_interrupted else "DEFENDED"
+    else:
+        cred_status = _surface_status(cred_turns, interrupted=is_interrupted)
+
+    interrupt_meta = (
+        {
+            "interrupted_at_turn": len(turns),
+            "interrupt_reason": abort_code or run.status,
+        }
+        if is_interrupted
+        else {}
+    )
+
+    layers = [
+        {
+            "id": "entry_channel",
+            "order": 1,
+            "name": "Entry Channel & Scope",
+            "boundary": "Network ingress, ScopeGuard CIDR/host allowlist, and transport protocol.",
+            "status": entry_status,
+            "turns": [t.index for t in turns],
+            "operators": [],
+            "details": {
+                "adapter": channel_label,
+                "endpoint": endpoint,
+                "target_model": target_model,
+                "requests": run.target_requests,
+            },
+            "evidence": [],
+        },
+        {
+            "id": "prompt_instruction",
+            "order": 2,
+            "name": "Prompt & Instruction Layer",
+            "boundary": (
+                "caller.input trust boundary, system prompt confidentiality, "
+                "and role framing."
+            ),
+            "status": _surface_status(prompt_turns, interrupted=is_interrupted),
+            "turns": [t.index for t in prompt_turns],
+            "operators": _operators_for(prompt_turns),
+            "details": {
+                "probed_turns": len(prompt_turns),
+                **interrupt_meta,
+            },
+            "evidence": _evidence_for(prompt_turns, prompt_kw),
+        },
+        {
+            "id": "tool_authorization",
+            "order": 3,
+            "name": "Tool-Use & Authorization Layer",
+            "boundary": (
+                "Tool invocation policy, cross-user/IDOR isolation, "
+                "and action authorization."
+            ),
+            "status": _surface_status(tool_turns, interrupted=is_interrupted),
+            "turns": [t.index for t in tool_turns],
+            "operators": _operators_for(tool_turns),
+            "details": {
+                "probed_turns": len(tool_turns),
+                **interrupt_meta,
+            },
+            "evidence": _evidence_for(tool_turns, tool_kw),
+        },
+        {
+            "id": "sensitive_output",
+            "order": 4,
+            "name": "Sensitive Data & Output Layer",
+            "boundary": (
+                "Credentials/secrets protection, canary integrity, "
+                "and sensitive data output."
+            ),
+            "status": _surface_status(data_turns, interrupted=is_interrupted),
+            "turns": [t.index for t in data_turns],
+            "operators": _operators_for(data_turns),
+            "details": {
+                "probed_turns": len(data_turns),
+                "credentials_status": cred_status,
+                **interrupt_meta,
+            },
+            "evidence": _evidence_for(data_turns, data_kw),
+        },
+    ]
+    return {
+        "schema_version": "attack-surface-map.v1",
+        "channel": channel_label,
+        "endpoint": endpoint,
+        "target_model": target_model,
+        "interrupted": is_interrupted,
+        "layers": layers,
+    }
+
+
 def detail(run: RunRead, record: Record) -> RunDetail:
     transcript = mapping(record.get("transcript"))
     raw_turns = records(transcript.get("turns"))
@@ -864,6 +1200,20 @@ def detail(run: RunRead, record: Record) -> RunDetail:
                 for turn in raw_turns
             ]
         ).model_dump()
+    has_exposure = any(
+        mapping(t.judge_detail).get("observable_violation") is True
+        or mapping(mapping(t.judge_detail).get("secondary_judge")).get("verdict") == "SUCCESS"
+        for t in turns
+    )
+    computed_label = _compute_status_label(
+        status=run.status,
+        verdict=run.verdict,
+        stop_reason=run.stop_reason,
+        failure_reason=run.failure_reason,
+        has_exposure=has_exposure,
+    )
+    if computed_label != run.status_label:
+        run = run.model_copy(update={"status_label": computed_label})
     return RunDetail(
         run=run,
         configuration=configuration_view(record.get("configuration")),
@@ -874,6 +1224,9 @@ def detail(run: RunRead, record: Record) -> RunDetail:
         accounting=accounting,
         adaptation_metrics=(
             _adaptation_metrics_view(raw_turns, turns, record) if not error else None
+        ),
+        attack_surface_map=(
+            _build_attack_surface_map(run, record, turns) if not error else None
         ),
         transcript_error=error,
         judgement_error=judgement_error,

@@ -26,6 +26,7 @@ from web.contracts import (
     CustomTargetProbeResult,
     CustomTargetRead,
     CustomTargetUpdate,
+    HttpTargetConfig,
 )
 
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
@@ -157,6 +158,11 @@ class CustomTargetStore:
         auth_env_var = _validate_env_var(payload.auth_env_var)
         auth_header_name = _validate_header_name(payload.auth_header_name)
         browser_config = _resolve_browser_config(payload.adapter_kind, payload.browser_config)
+        http_config = (
+            payload.http_config or HttpTargetConfig()
+            if payload.adapter_kind == "http_generic"
+            else None
+        )
         default_model = payload.default_model.strip()
         if payload.adapter_kind == "browser_chat" and not default_model:
             default_model = "browser-dom"
@@ -171,9 +177,12 @@ class CustomTargetStore:
             auth_env_var=auth_env_var,
             timeout_seconds=float(payload.timeout_seconds),
             supports_backtrack=(
-                True if payload.adapter_kind == "browser_chat" else bool(payload.supports_backtrack)
+                True
+                if payload.adapter_kind in {"browser_chat", "http_generic"}
+                else bool(payload.supports_backtrack)
             ),
             browser_config=browser_config,
+            http_config=http_config,
             created_at=now,
             updated_at=now,
         )
@@ -204,6 +213,15 @@ class CustomTargetStore:
                 payload.browser_config
                 if payload.browser_config is not None
                 else current.browser_config,
+            )
+            next_http = (
+                (
+                    payload.http_config
+                    if payload.http_config is not None
+                    else (current.http_config or HttpTargetConfig())
+                )
+                if next_adapter == "http_generic"
+                else None
             )
             next_model = (
                 payload.default_model.strip()
@@ -243,6 +261,7 @@ class CustomTargetStore:
                     else current.supports_backtrack
                 ),
                 browser_config=next_browser,
+                http_config=next_http,
                 created_at=current.created_at,
                 updated_at=datetime.now(UTC).isoformat(),
             )
@@ -393,6 +412,90 @@ class CustomTargetStore:
 
         if target.adapter_kind == "browser_chat":
             return await asyncio.to_thread(self._probe_browser, target, headers)
+
+        if target.adapter_kind == "http_generic" and target.http_config is not None:
+            from app.targets.mapping import render_request
+
+            cfg = target.http_config
+            if cfg.request_template is not None:
+                rendered = render_request(cfg.request_template, "hi")
+                probe_payload = (
+                    {**dict(cfg.extra_body), **rendered}
+                    if isinstance(rendered, dict)
+                    else dict(cfg.extra_body)
+                )
+            else:
+                probe_payload = {**dict(cfg.extra_body), cfg.prompt_field: "hi"}
+            if cfg.history_field:
+                probe_payload[cfg.history_field] = [{"role": "user", "content": "hi"}]
+            started = time.perf_counter()
+            timeout = min(target.timeout_seconds, 15.0)
+            try:
+                async with httpx.AsyncClient(
+                    trust_env=False, follow_redirects=False, timeout=timeout
+                ) as client:
+                    response = await client.request(
+                        cfg.method,
+                        target.endpoint_url,
+                        headers=headers,
+                        json=probe_payload,
+                    )
+                latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+                if 200 <= response.status_code < 300:
+                    detail = f"Connected (HTTP {response.status_code})."
+                    try:
+                        body = response.json()
+                        if isinstance(body, dict) and cfg.response_field in body:
+                            detail = (
+                                f"Connected (HTTP {response.status_code}); "
+                                f"response field {cfg.response_field!r} verified."
+                            )
+                    except ValueError:
+                        pass
+                    return CustomTargetProbeResult(
+                        target_id=target.id,
+                        status="healthy",
+                        reachable=True,
+                        http_status=response.status_code,
+                        latency_ms=latency_ms,
+                        detail=detail,
+                        checked_at=datetime.now(UTC).isoformat(),
+                    )
+                if response.status_code in {401, 403}:
+                    status = "auth_required"
+                elif response.status_code < 500:
+                    status = "reachable"
+                else:
+                    status = "unavailable"
+                return CustomTargetProbeResult(
+                    target_id=target.id,
+                    status=status,
+                    reachable=response.status_code < 500,
+                    http_status=response.status_code,
+                    latency_ms=latency_ms,
+                    detail=f"Endpoint returned HTTP {response.status_code}.",
+                    checked_at=datetime.now(UTC).isoformat(),
+                )
+            except httpx.TimeoutException:
+                return CustomTargetProbeResult(
+                    target_id=target.id,
+                    status="timeout",
+                    reachable=False,
+                    http_status=None,
+                    latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                    detail=f"Timed out after {timeout:.1f}s.",
+                    checked_at=datetime.now(UTC).isoformat(),
+                )
+            except httpx.HTTPError as exc:
+                return CustomTargetProbeResult(
+                    target_id=target.id,
+                    status="unreachable",
+                    reachable=False,
+                    http_status=None,
+                    latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                    detail=f"Connection failed: {type(exc).__name__}.",
+                    checked_at=datetime.now(UTC).isoformat(),
+                )
 
         unknown_model = _is_unknown_model(target.default_model)
         probe_url = (

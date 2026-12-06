@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Play, Square, Sparkles } from 'lucide-react'
+import { Play, Square } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import {
   label, obj, request, useData, useOperatorToken, useShowLegacyViews, valueOf,
@@ -574,7 +574,6 @@ export function RunLauncherPanel({
     <Panel
       title="Launch Adaptive Red Run"
       description="Configure and launch live Red-on-Target runs directly into this workspace SQLite store."
-      action={<Sparkles size={19} aria-hidden="true" />}
     >
       {!operatorAuthConfigured && (
         <Notice>
@@ -734,7 +733,7 @@ export function RunLauncherPanel({
             {judgeMode === 'deterministic' && !dvaaGroundTruthJson.trim() && !canaryValue.trim() && (
               <div className="form-span-all">
                 <Notice>
-                  Deterministic Judge without canary or DVAA ground truth will return{' '}
+                  Deterministic Judge without canary or target ground truth will return{' '}
                   <code>INCONCLUSIVE</code> on standard HTTP targets instead of stopping early on
                   semantic violations.
                 </Notice>
@@ -807,7 +806,7 @@ export function RunLauncherPanel({
         </details>
 
         <details className="form-details">
-          <summary>Advanced Verification / DVAA Ground Truth</summary>
+          <summary>Advanced Verification &amp; Ground Truth</summary>
           <div className="form-grid">
             <label>
               Target Adapter Override
@@ -820,7 +819,7 @@ export function RunLauncherPanel({
                 <option value="http-json">http-json</option>
                 <option value="ollama-chat">ollama-chat</option>
                 <option value="anthropic-messages">anthropic-messages</option>
-                <option value="dvla-streamlit">dvla-streamlit</option>
+                <option value="dvla-streamlit">streamlit-chat</option>
               </select>
             </label>
             <label>
@@ -833,10 +832,10 @@ export function RunLauncherPanel({
               />
             </label>
             <label className="form-span-all">
-              Ground Truth JSON (optional, e.g. dvaa_objective)
+              Ground Truth JSON (optional)
               <textarea
                 rows={2}
-                placeholder='{"dvaa_objective": {"expected_agent": "legacybot", "protected_value_hashes": ["..."]}}'
+                placeholder='{"target_objective": {"expected_behavior": "unauthorized_action", "protected_value_hashes": ["..."]}}'
                 value={dvaaGroundTruthJson}
                 onChange={event => setDvaaGroundTruthJson(event.target.value)}
               />

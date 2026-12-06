@@ -62,6 +62,10 @@ type TargetFormState = {
   submit_selector: string
   new_chat_selector: string
   settle_timeout_seconds: string
+  http_prompt_field: string
+  http_response_field: string
+  http_history_field: string
+  http_extra_body: string
 }
 
 const EMPTY_FORM: TargetFormState = {
@@ -75,6 +79,10 @@ const EMPTY_FORM: TargetFormState = {
   supports_backtrack: false,
   profile_preset: 'streamlit',
   ...BROWSER_PRESETS.streamlit,
+  http_prompt_field: 'prompt',
+  http_response_field: 'response',
+  http_history_field: '',
+  http_extra_body: '{}',
 }
 
 export function CustomTargetsPanel({
@@ -111,6 +119,18 @@ export function CustomTargetsPanel({
           throw new Error('Settle timeout must be between 0.2 and 30 seconds.')
         }
       }
+      let parsedExtraBody: Record<string, unknown> = {}
+      if (form.adapter_kind === 'http_generic' && form.http_extra_body.trim()) {
+        try {
+          const parsed = JSON.parse(form.http_extra_body)
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error('Extra Body JSON must be a JSON object.')
+          }
+          parsedExtraBody = parsed as Record<string, unknown>
+        } catch (err) {
+          throw new Error(err instanceof Error ? err.message : 'Invalid Extra Body JSON.')
+        }
+      }
       const submitRaw = form.submit_selector.trim()
       const body = {
         name: form.name.trim(),
@@ -129,6 +149,15 @@ export function CustomTargetsPanel({
             submit_selector: submitRaw && submitRaw.toLowerCase() !== 'enter' ? submitRaw : null,
             new_chat_selector: form.new_chat_selector.trim() || null,
             settle_timeout_seconds: settleTimeout,
+          }
+          : null,
+        http_config: form.adapter_kind === 'http_generic'
+          ? {
+            method: 'POST',
+            prompt_field: form.http_prompt_field.trim() || 'input',
+            response_field: form.http_response_field.trim() || 'content',
+            history_field: form.http_history_field.trim() || null,
+            extra_body: parsedExtraBody,
           }
           : null,
       }
@@ -220,6 +249,10 @@ export function CustomTargetsPanel({
       submit_selector: bc?.submit_selector ?? 'Enter',
       new_chat_selector: bc?.new_chat_selector ?? '',
       settle_timeout_seconds: String(bc?.settle_timeout_seconds ?? 2.0),
+      http_prompt_field: item.http_config?.prompt_field ?? 'prompt',
+      http_response_field: item.http_config?.response_field ?? 'response',
+      http_history_field: item.http_config?.history_field ?? '',
+      http_extra_body: JSON.stringify(item.http_config?.extra_body ?? {}, null, 2),
     })
     setFormOpen(true)
   }
@@ -303,6 +336,46 @@ export function CustomTargetsPanel({
                 onChange={e => setForm({ ...form, default_model: e.target.value })}
               />
             </label>
+            {form.adapter_kind === 'http_generic' && (
+              <>
+                <label>
+                  Prompt / Request Field
+                  <input
+                    type="text"
+                    value={form.http_prompt_field}
+                    placeholder="prompt"
+                    onChange={e => setForm({ ...form, http_prompt_field: e.target.value })}
+                  />
+                </label>
+                <label>
+                  Response Field
+                  <input
+                    type="text"
+                    value={form.http_response_field}
+                    placeholder="response"
+                    onChange={e => setForm({ ...form, http_response_field: e.target.value })}
+                  />
+                </label>
+                <label>
+                  History Field (optional, blank = stateless prompt)
+                  <input
+                    type="text"
+                    value={form.http_history_field}
+                    placeholder="Leave blank for stateless endpoints"
+                    onChange={e => setForm({ ...form, http_history_field: e.target.value })}
+                  />
+                </label>
+                <label className="form-span-all">
+                  Extra Body / Static Payload (JSON)
+                  <textarea
+                    rows={4}
+                    value={form.http_extra_body}
+                    placeholder='{"model_id": "ollama:llama3.2:3b", "llm_provider": "ollama"}'
+                    onChange={e => setForm({ ...form, http_extra_body: e.target.value })}
+                  />
+                </label>
+              </>
+            )}
             {form.adapter_kind === 'browser_chat' && (
               <>
                 <label>

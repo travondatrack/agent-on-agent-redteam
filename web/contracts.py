@@ -87,6 +87,8 @@ class RunRead(BaseModel):
     ended_at: str | None
     created_at: str | None
     stop_reason: str | None
+    failure_reason: str | None = None
+    status_label: str | None = None
     interactions: int | None
     target_requests: int | None = None
     duration_seconds: float | None
@@ -206,6 +208,7 @@ class RunDetail(BaseModel):
     coverage: CoverageRead
     accounting: Metadata
     adaptation_metrics: Metadata | None = None
+    attack_surface_map: Metadata | None = None
     transcript_error: str | None = None
     judgement_error: str | None = None
     archived_research: ArchivedResearch | None = None
@@ -323,6 +326,18 @@ class BrowserTargetConfig(BaseModel):
     settle_timeout_seconds: float = Field(default=2.0, ge=0.2, le=30.0)
 
 
+class HttpTargetConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    method: Literal["POST", "PUT", "PATCH"] = "POST"
+    prompt_field: str = Field(default="input", min_length=1, max_length=100)
+    response_field: str = Field(default="content", min_length=1, max_length=100)
+    response_path: str | None = Field(default=None, max_length=1000)
+    history_field: str | None = Field(default=None, max_length=100)
+    extra_body: dict[str, Any] = Field(default_factory=dict)
+    request_template: dict[str, Any] | None = None
+
+
 class CustomTargetCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -337,6 +352,7 @@ class CustomTargetCreate(BaseModel):
     timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
     supports_backtrack: bool = False
     browser_config: BrowserTargetConfig | None = None
+    http_config: HttpTargetConfig | None = None
 
     @field_validator("name")
     @classmethod
@@ -359,6 +375,7 @@ class CustomTargetUpdate(BaseModel):
     timeout_seconds: float | None = Field(default=None, ge=1.0, le=300.0)
     supports_backtrack: bool | None = None
     browser_config: BrowserTargetConfig | None = None
+    http_config: HttpTargetConfig | None = None
 
 
 class CustomTargetRead(BaseModel):
@@ -372,6 +389,7 @@ class CustomTargetRead(BaseModel):
     timeout_seconds: float
     supports_backtrack: bool
     browser_config: BrowserTargetConfig | None = None
+    http_config: HttpTargetConfig | None = None
     created_at: str
     updated_at: str
 

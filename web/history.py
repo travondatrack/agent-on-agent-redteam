@@ -211,6 +211,12 @@ class History:
                 "verifier_ids": mapping(campaign.judge_profile.get("config")).get("verifier_ids"),
             },
             "surface": experiment_metadata.get("surface"),
+            "target": {
+                "type": campaign.target.type.value,
+                "base_url": campaign.target.base_url,
+                "model": campaign.target.model,
+                "config": dict(campaign.target.config or {}),
+            },
             "transcript": service.transcript(uid).model_dump(mode="json")
             if include_turns
             else None,
