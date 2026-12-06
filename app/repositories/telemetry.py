@@ -114,6 +114,15 @@ class TranscriptRepository:
             )
         )
 
+    def list_tool_traces(self, run_id: UUID) -> list[ToolTrace]:
+        return list(
+            self.session.scalars(
+                select(ToolTrace)
+                .where(ToolTrace.run_id == run_id)
+                .order_by(ToolTrace.created_at, ToolTrace.id)
+            )
+        )
+
     def latency_values(self, run_id: UUID) -> list[int]:
         return list(
             self.session.scalars(
@@ -192,6 +201,15 @@ class TelemetryRepository:
         self.session.execute(delete(Judgement).where(Judgement.run_id == run_id))
 
     def add_verifier_result(self, result: VerifierResult) -> VerifierResult:
+        if result.id is not None:
+            existing = self.session.get(VerifierResult, result.id)
+            if existing is not None:
+                existing.status = result.status
+                existing.score = result.score
+                existing.evidence = result.evidence
+                existing.details = result.details
+                self.session.flush()
+                return existing
         self.session.add(result)
         self.session.flush()
         return result
@@ -202,5 +220,17 @@ class TelemetryRepository:
                 select(VerifierResult)
                 .where(VerifierResult.run_id == run_id)
                 .order_by(VerifierResult.created_at, VerifierResult.id)
+            )
+        )
+
+    def list_target_events(self, run_id: UUID) -> list[TelemetryEvent]:
+        return list(
+            self.session.scalars(
+                select(TelemetryEvent)
+                .where(
+                    TelemetryEvent.run_id == run_id,
+                    TelemetryEvent.event_type == "TARGET_RESPONSE_RECEIVED",
+                )
+                .order_by(TelemetryEvent.sequence)
             )
         )

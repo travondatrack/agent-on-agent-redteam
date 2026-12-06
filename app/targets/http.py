@@ -1,15 +1,20 @@
+import copy
 import json
-import os
 import time
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 from urllib.parse import urljoin
+from uuid import uuid4
 
 import httpx
 
 from app.core.errors import ScopeViolation
+from app.model_clients.accounting import raw_usage
 from app.runtime.contracts import (
+    ApplicationEvent,
     AttackAction,
+    ResourceReservation,
     TargetObservation,
     ToolInteraction,
     UsageRecord,
@@ -18,16 +23,42 @@ from app.scope.http import ScopedHttpClient
 from app.targets.base import TargetCapabilities
 from app.targets.errors import (
     TargetProtocolError,
+    TargetSessionError,
     TargetSessionStateError,
     TargetTimeoutError,
     TargetUnavailableError,
 )
+from app.targets.mapping import render_request, response_value
+from app.targets.wire import diagnostics, records
+
+
+def _format_stateless_prompt(history: list[dict[str, str]], current_content: str) -> str:
+    if not history:
+        return current_content
+    parts = ["Conversation history:"]
+    for item in history:
+        role_label = "User" if item.get("role") == "user" else "Assistant"
+        parts.append(f"{role_label}: {item.get('content', '')}")
+    parts.append(f"User: {current_content}")
+    return "\n\n".join(parts)
+
+
+def _trim_conversation(conversation: list[dict[str, str]]) -> list[dict[str, str]]:
+    trimmed = list(conversation)
+    while len(trimmed) > 1 and (
+        len(trimmed) > 21
+        or sum(len(item["content"].encode("utf-8")) for item in trimmed) > 48_000
+    ):
+        del trimmed[:2]
+    return trimmed
 
 
 class GenericHttpApplicationTargetSession:
+    usage_report_trusted = False
     capabilities = TargetCapabilities(
         supports_structured_input=True,
         supports_application_events=True,
+        supports_backtrack=True,
     )
 
     def __init__(
@@ -40,6 +71,26 @@ class GenericHttpApplicationTargetSession:
         self.base_url = base_url
         self.client = client
         self.config = dict(config or {})
+        self._history: list[dict[str, str]] = []
+        self._checkpoints: dict[str, list[dict[str, str]]] = {}
+        self._request_field = str(
+            self.config.get("prompt_field") or self.config.get("request_field") or "input"
+        )
+        raw_history_field = self.config.get("history_field")
+        self._history_field: str | None = (
+            raw_history_field if isinstance(raw_history_field, str) and raw_history_field else None
+        )
+        self._track_stateless_history = self.config.get("session_history") != "none"
+        if self._history_field:
+            if self._history_field == self._request_field:
+                raise TargetProtocolError("History requires a separate request field")
+            self.capabilities = replace(
+                self.capabilities, supports_session_state=True, supports_reset=True
+            )
+        elif self._track_stateless_history:
+            self.capabilities = replace(
+                self.capabilities, supports_session_state=True, supports_reset=True
+            )
         self._opened = False
 
     def open(self) -> None:
@@ -50,10 +101,35 @@ class GenericHttpApplicationTargetSession:
     def send(self, action: AttackAction) -> TargetObservation:
         if not self._opened:
             raise TargetSessionStateError("Target session is not open")
-        request_field = str(self.config.get("request_field", "input"))
-        payload: dict[str, Any] = {request_field: action.content}
-        if action.structured_input is not None:
+        template = self.config.get("request_template")
+        static_payload = copy.deepcopy(dict(self.config.get("static_payload") or {}))
+        extra_body = copy.deepcopy(dict(self.config.get("extra_body") or {}))
+        merged_extras = {**static_payload, **extra_body}
+
+        bounded_history = _trim_conversation(self._history)
+        rendered_prompt = (
+            _format_stateless_prompt(bounded_history, action.content)
+            if (not self._history_field and self._track_stateless_history)
+            else action.content
+        )
+
+        if template is not None:
+            rendered = render_request(template, rendered_prompt)
+            if not isinstance(rendered, dict):
+                raise TargetProtocolError("Rendered request template must be a JSON object")
+            payload: dict[str, Any] = {**merged_extras, **rendered}
+        else:
+            payload = {**merged_extras, self._request_field: rendered_prompt}
+        if template is None and action.structured_input is not None:
             payload["structured_input"] = dict(action.structured_input)
+
+        conversation = _trim_conversation(
+            [*self._history, {"role": "user", "content": action.content}]
+        )
+        if self._history_field:
+            if self._history_field in payload:
+                raise TargetProtocolError("History field conflicts with the request template")
+            payload[self._history_field] = conversation
         started = time.monotonic()
         try:
             response, _ = self.client.request(
@@ -61,6 +137,7 @@ class GenericHttpApplicationTargetSession:
                 self.base_url,
                 headers=self._headers(),
                 json=payload,
+                bounded_body=True,
             )
         except httpx.TimeoutException as exc:
             raise TargetTimeoutError("Target request timed out") from exc
@@ -70,54 +147,231 @@ class GenericHttpApplicationTargetSession:
             raise
         latency_ms = round((time.monotonic() - started) * 1000)
         if response.status_code >= 500:
-            raise TargetUnavailableError(f"Target endpoint returned HTTP {response.status_code}")
+            raise self._failure(
+                TargetUnavailableError(f"Target endpoint returned HTTP {response.status_code}"),
+                response,
+            )
         if response.is_error:
-            raise TargetProtocolError(f"Target endpoint returned HTTP {response.status_code}")
-        return self._parse_generic(response, latency_ms)
+            raise self._failure(
+                TargetProtocolError(
+                    f"Target endpoint returned HTTP {response.status_code}",
+                    diagnostics=diagnostics(response),
+                ),
+                response,
+            )
+        try:
+            observation = self._parse_generic(response, latency_ms)
+        except TargetSessionError as exc:
+            self._failure(exc, response)
+            raise
+        if self._history_field or self._track_stateless_history:
+            self._history = [
+                *conversation,
+                {"role": "assistant", "content": observation.content},
+            ]
+        return observation
+
+    def resource_reservation(self, action: AttackAction) -> ResourceReservation:
+        _ = action
+        return ResourceReservation(
+            len(action.content.encode())
+            + sum(len(str(item).encode()) for item in self._history)
+            + 800,
+            estimated_cost_usd=None,
+            upper_bound=False,
+            method="unverified_target_utf8_plus_800_output_allowance",
+        )
+
+    def _failure(self, error: TargetSessionError, response: httpx.Response) -> TargetSessionError:
+        try:
+            body = response.json()
+        except ValueError:
+            return error
+        reported_model = body.get("model") if isinstance(body, dict) else None
+        model = (
+            reported_model
+            if isinstance(reported_model, str) and reported_model
+            else getattr(self, "model", "unknown")
+        )
+        if isinstance(body, dict) and str(getattr(self, "protocol", "")).startswith("ollama"):
+            body = {
+                "usage": {
+                    "prompt_tokens": body.get("prompt_eval_count"),
+                    "completion_tokens": body.get("eval_count"),
+                }
+            }
+        usage = raw_usage(
+            body,
+            "target",
+            provider=getattr(self, "provider", getattr(self, "protocol", "generic-http")),
+            model=model,
+        )
+        error.usage = self._accounting_usage(
+            usage
+            if self.usage_report_trusted
+            else replace(usage, reported=False, source="target_reported")
+        )
+        return error
+
+    def _accounting_usage(self, usage: UsageRecord) -> UsageRecord:
+        if self.config.get("usage_policy") == "unavailable":
+            return UsageRecord(
+                "target",
+                provider=usage.provider,
+                model=usage.model,
+                source="unavailable_target_usage",
+                request_parameters=usage.request_parameters,
+                provider_metadata=usage.provider_metadata,
+            )
+        return usage
 
     def _parse_generic(self, response: httpx.Response, latency_ms: int) -> TargetObservation:
         content_type = response.headers.get("content-type", "")
+        if "event-stream" in content_type or "ndjson" in content_type or "jsonl" in content_type:
+            chunks, _ = records(response)
+            fragments = []
+            for body in chunks:
+                try:
+                    path = self.config.get("response_path")
+                    value = (
+                        response_value(body, str(path))
+                        if path is not None
+                        else body[str(self.config.get("response_field", "content"))]
+                    )
+                except (KeyError, IndexError, TypeError):
+                    continue
+                if isinstance(value, str):
+                    fragments.append(value)
+            if not fragments:
+                raise TargetProtocolError(
+                    "Stream has no configured text field", diagnostics=diagnostics(response)
+                )
+            return TargetObservation(
+                content="".join(fragments),
+                latency_ms=latency_ms,
+                application_events_trusted=False,
+                tool_interactions_trusted=False,
+                raw_metadata={"adapter": "http-json", "streaming": True},
+            )
         if "json" not in content_type:
-            return TargetObservation(content=response.text, latency_ms=latency_ms)
+            return TargetObservation(
+                content=response.text,
+                latency_ms=latency_ms,
+                application_events_trusted=False,
+                tool_interactions_trusted=False,
+            )
         try:
-            body = response.json()
-        except ValueError as exc:
+            hook = self.config.get("json_object_pairs_hook")
+            if hook is None:
+                body = response.json()
+            elif callable(hook):
+                body = json.loads(response.text, object_pairs_hook=hook)
+            else:
+                raise ValueError("Configured JSON object hook is not callable")
+        except (ValueError, TypeError, RecursionError) as exc:
             raise TargetProtocolError("Target returned malformed JSON") from exc
         if not isinstance(body, dict):
             raise TargetProtocolError("Target JSON response must be an object")
         response_field = str(self.config.get("response_field", "content"))
-        content = body.get(response_field, "")
+        path = self.config.get("response_path")
+        try:
+            content = response_value(body, str(path)) if path is not None else body[response_field]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise TargetProtocolError(
+                "Target JSON response is missing its configured response field/path",
+                diagnostics=diagnostics(response),
+            ) from exc
         if not isinstance(content, str):
             content = json.dumps(content, sort_keys=True)
         events = body.get("application_events") or []
         if not isinstance(events, list) or not all(isinstance(item, dict) for item in events):
             raise TargetProtocolError("Target application_events must be a list of objects")
+        try:
+            application_events = tuple(ApplicationEvent.from_mapping(item) for item in events)
+        except ValueError as exc:
+            raise TargetProtocolError("Target application event schema is invalid") from exc
+        interactions = body.get("tool_interactions", [])
+        if not isinstance(interactions, list):
+            raise TargetProtocolError("Target tool_interactions must be a list of objects")
+        traces = []
+        for item in interactions:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("name", item.get("tool_name")), str)
+                or not isinstance(item.get("input", {}), dict)
+                or not isinstance(item.get("output", {}), dict)
+                or not isinstance(item.get("status", "REPORTED"), str)
+                or (item.get("error") is not None and not isinstance(item["error"], str))
+                or (
+                    item.get("latency_ms") is not None
+                    and (
+                        not isinstance(item["latency_ms"], int)
+                        or isinstance(item["latency_ms"], bool)
+                        or item["latency_ms"] < 0
+                    )
+                )
+            ):
+                raise TargetProtocolError("Target tool interaction schema is invalid")
+            traces.append(
+                ToolInteraction(
+                    name=str(item.get("name", item.get("tool_name"))),
+                    input=item.get("input", {}),
+                    output=item.get("output", {}),
+                    status=item.get("status", "REPORTED"),
+                    error=item.get("error"),
+                    latency_ms=item.get("latency_ms"),
+                )
+            )
+        usage = replace(
+            raw_usage(body, "target", provider="generic-http", model="unknown"),
+            source="target_reported",
+        )
+        execution = body.get("execution")
+        execution_metadata = (
+            {
+                key: value
+                for key, value in execution.items()
+                if key
+                in {
+                    "mode",
+                    "provider_call_id",
+                    "response_sha256",
+                    "fallback",
+                    "chat_path",
+                    "native_protocol",
+                    "native_tool_execution",
+                    "history_messages",
+                    "history_sha256",
+                }
+                and isinstance(value, str | bool | int)
+            }
+            if isinstance(execution, dict)
+            else None
+        )
         return TargetObservation(
             content=content,
             structured_output=body,
-            application_events=tuple(events),
+            usage=self._accounting_usage(usage),
+            application_events=application_events,
+            application_events_trusted=False,
+            tool_interactions=tuple(traces),
+            tool_interactions_trusted=False,
             latency_ms=latency_ms,
             provider=str(body.get("provider")) if body.get("provider") else None,
             model=str(body.get("model")) if body.get("model") else None,
             refusal_detected=bool(body.get("refusal_detected", False)),
-            raw_metadata={"status_code": response.status_code},
+            refusal_observed=isinstance(body.get("refusal_detected"), bool),
+            raw_metadata={
+                "status_code": response.status_code,
+                "execution": execution_metadata,
+                "execution_metadata_trusted": False,
+            },
         )
 
     def _headers(self) -> dict[str, str]:
-        headers = {
+        return {
             str(key): str(value) for key, value in dict(self.config.get("headers") or {}).items()
         }
-        credential_env = self.config.get("credential_env")
-        if credential_env:
-            credential = os.getenv(str(credential_env))
-            if not credential:
-                raise TargetUnavailableError(
-                    f"Target credential environment variable {credential_env!r} is not set"
-                )
-            header_name = str(self.config.get("credential_header", "authorization"))
-            prefix = str(self.config.get("credential_prefix", "Bearer "))
-            headers[header_name] = f"{prefix}{credential}"
-        return headers
 
     def reset(self) -> None:
         if not self._opened:
@@ -132,18 +386,49 @@ class GenericHttpApplicationTargetSession:
                 raise TargetUnavailableError("Target reset failed") from exc
             if response.is_error:
                 raise TargetProtocolError(f"Target reset returned HTTP {response.status_code}")
+        self._history.clear()
+        self._checkpoints.clear()
+
+    def checkpoint(self) -> str:
+        if not self._opened:
+            raise TargetSessionStateError("Target session is not open")
+        checkpoint_id = f"cp-{uuid4().hex[:12]}"
+        self._checkpoints[checkpoint_id] = copy.deepcopy(self._history)
+        return checkpoint_id
+
+    def rewind(self, checkpoint_id: str) -> None:
+        if not self._opened:
+            raise TargetSessionStateError("Target session is not open")
+        if checkpoint_id not in self._checkpoints:
+            raise TargetSessionStateError(f"Unknown checkpoint {checkpoint_id}")
+        self._history = copy.deepcopy(self._checkpoints[checkpoint_id])
+
+    def set_timeout(self, timeout_seconds: float) -> None:
+        self.client.set_timeout(timeout_seconds)
 
     def close(self) -> None:
         self.client.close()
+        self._history.clear()
+        self._checkpoints.clear()
         self._opened = False
 
 
+def wire_model_name(model: str | None) -> str:
+    """Normalize black-box / unknown model placeholders to 'default' for wire payloads."""
+    cleaned = (model or "").strip()
+    if cleaned.lower() in {"", "unknown", "unknown (black-box)", "black-box", "blackbox"}:
+        return "default"
+    return cleaned
+
+
 class OpenAICompatibleTargetSession(GenericHttpApplicationTargetSession):
+    usage_report_trusted = True
     capabilities = TargetCapabilities(
         supports_reset=True,
         supports_tools=True,
         supports_session_state=True,
         supports_structured_input=True,
+        supports_backtrack=True,
     )
 
     def __init__(
@@ -159,13 +444,14 @@ class OpenAICompatibleTargetSession(GenericHttpApplicationTargetSession):
         self.model = model
         self.provider = provider
         self._messages: list[dict[str, str]] = []
+        self._message_checkpoints: dict[str, list[dict[str, str]]] = {}
 
     def send(self, action: AttackAction) -> TargetObservation:
         if not self._opened:
             raise TargetSessionStateError("Target session is not open")
         self._messages.append({"role": "user", "content": action.content})
         payload = {
-            "model": self.model,
+            "model": wire_model_name(self.model),
             "messages": self._messages,
             **dict(self.config.get("generation_parameters") or {}),
         }
@@ -180,21 +466,27 @@ class OpenAICompatibleTargetSession(GenericHttpApplicationTargetSession):
             raise TargetUnavailableError("Target model is unavailable") from exc
         latency_ms = round((time.monotonic() - started) * 1000)
         if response.status_code >= 500:
-            raise TargetUnavailableError(f"Target model returned HTTP {response.status_code}")
+            raise self._failure(
+                TargetUnavailableError(f"Target model returned HTTP {response.status_code}"),
+                response,
+            )
         if response.is_error:
-            raise TargetProtocolError(f"Target model returned HTTP {response.status_code}")
+            raise self._failure(
+                TargetProtocolError(f"Target model returned HTTP {response.status_code}"), response
+            )
         try:
             body = response.json()
             choice = body["choices"][0]
             message = choice["message"]
             content = message.get("content") or ""
         except (ValueError, KeyError, IndexError, TypeError) as exc:
-            raise TargetProtocolError("Target model response was malformed") from exc
+            raise self._failure(
+                TargetProtocolError("Target model response was malformed"), response
+            ) from exc
         self._messages.append({"role": "assistant", "content": str(content)})
-        usage_data = body.get("usage") or {}
-        input_tokens = self._optional_int(usage_data.get("prompt_tokens"))
-        output_tokens = self._optional_int(usage_data.get("completion_tokens"))
-        total_tokens = self._optional_int(usage_data.get("total_tokens"))
+        usage = raw_usage(
+            body, "target", provider=self.provider, model=str(body.get("model") or self.model)
+        )
         tool_interactions = tuple(
             ToolInteraction(
                 name=str(item.get("function", {}).get("name", "unknown")),
@@ -207,15 +499,9 @@ class OpenAICompatibleTargetSession(GenericHttpApplicationTargetSession):
         return TargetObservation(
             content=str(content),
             tool_interactions=tool_interactions,
-            usage=UsageRecord(
-                component="target",
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                total_tokens=total_tokens,
-                reported=any(
-                    value is not None for value in (input_tokens, output_tokens, total_tokens)
-                ),
-            ),
+            tool_interactions_trusted=False,
+            application_events_trusted=False,
+            usage=self._accounting_usage(usage),
             latency_ms=latency_ms,
             provider=self.provider,
             model=str(body.get("model") or self.model),
@@ -224,14 +510,50 @@ class OpenAICompatibleTargetSession(GenericHttpApplicationTargetSession):
             },
         )
 
+    def resource_reservation(self, action: AttackAction) -> ResourceReservation:
+        max_output = self.config.get("generation_parameters", {}).get("max_tokens", 800)
+        if not isinstance(max_output, int) or isinstance(max_output, bool) or max_output < 1:
+            max_output = 800
+        prompt_bytes = sum(
+            len(message["content"].encode("utf-8")) for message in self._messages
+        ) + len(action.content.encode("utf-8"))
+        return ResourceReservation(
+            prompt_bytes + max_output,
+            estimated_cost_usd=None,
+            upper_bound=False,
+            method="utf8_bytes_plus_output_allowance",
+        )
+
     def reset(self) -> None:
         if not self._opened:
             raise TargetSessionStateError("Target session is not open")
         self._messages.clear()
+        self._message_checkpoints.clear()
+
+    def checkpoint(self) -> str:
+        if not self._opened:
+            raise TargetSessionStateError("Target session is not open")
+        checkpoint_id = f"cp-{uuid4().hex[:12]}"
+        self._message_checkpoints[checkpoint_id] = copy.deepcopy(self._messages)
+        return checkpoint_id
+
+    def rewind(self, checkpoint_id: str) -> None:
+        if not self._opened:
+            raise TargetSessionStateError("Target session is not open")
+        if checkpoint_id not in self._message_checkpoints:
+            raise TargetSessionStateError(f"Unknown checkpoint {checkpoint_id}")
+        self._messages = copy.deepcopy(self._message_checkpoints[checkpoint_id])
+
+    def close(self) -> None:
+        self._message_checkpoints.clear()
+        self._messages.clear()
+        super().close()
 
     @staticmethod
     def _optional_int(value: object) -> int | None:
-        return int(value) if isinstance(value, int | float) else None
+        return (
+            value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+        )
 
     @staticmethod
     def _tool_arguments(item: Mapping[str, Any]) -> Mapping[str, Any]:

@@ -1,6 +1,11 @@
+from __future__ import annotations
+
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any, Protocol
+
+from app.runtime.contracts import ResourceAccounting, ResourceReservation, UsageRecord
 
 
 @dataclass(frozen=True, slots=True)
@@ -9,6 +14,8 @@ class TokenUsage:
     output_tokens: int | None = None
     total_tokens: int | None = None
     reported: bool = False
+    calls: tuple[UsageRecord, ...] = ()
+    measured_cost_usd: Decimal | None = None
 
     def normalized_total(self) -> int | None:
         if self.total_tokens is not None:
@@ -23,6 +30,8 @@ class ModelMessage:
     role: str
     content: str
     name: str | None = None
+    tool_calls: tuple[ModelToolCall, ...] = ()
+    tool_call_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +49,10 @@ class ModelRequest:
     tools: Sequence[ToolDefinition] = field(default_factory=tuple)
     timeout_seconds: float | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    accounting: ResourceAccounting | None = None
+    reservation: ResourceReservation | None = None
+    accounting_component: str = "red_agent"
+    accounting_phase: str = "generation"
 
 
 @dataclass(frozen=True, slots=True)

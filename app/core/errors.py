@@ -42,3 +42,8 @@ class ScopeViolation(ApplicationError):
 class DependencyUnavailable(ApplicationError):
     status_code = 503
     code = "dependency_unavailable"
+
+
+class AuthenticationRequired(ApplicationError):
+    status_code = 401
+    code = "authentication_required"

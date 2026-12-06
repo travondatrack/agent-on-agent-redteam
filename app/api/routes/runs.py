@@ -3,7 +3,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Response, status
 
-from app.api.dependencies import get_run_service
+from app.api.dependencies import get_run_service, require_api_auth
 from app.domain.enums import RunStatus
 from app.schemas.runs import (
     CampaignRunCreate,
@@ -11,11 +11,12 @@ from app.schemas.runs import (
     JudgementRead,
     RunActionResponse,
     RunMetricsRead,
+    ToolTraceListRead,
     TranscriptRead,
 )
 from app.services import RunService
 
-router = APIRouter(tags=["runs"])
+router = APIRouter(tags=["runs"], dependencies=[Depends(require_api_auth)])
 RunServiceDependency = Annotated[RunService, Depends(get_run_service)]
 
 
@@ -68,6 +69,11 @@ def retry_run(run_id: UUID, service: RunServiceDependency) -> CampaignRunRead:
 @router.get("/runs/{run_id}/transcript", response_model=TranscriptRead)
 def get_transcript(run_id: UUID, service: RunServiceDependency) -> TranscriptRead:
     return service.transcript(run_id)
+
+
+@router.get("/runs/{run_id}/tool-traces", response_model=ToolTraceListRead)
+def get_tool_traces(run_id: UUID, service: RunServiceDependency) -> ToolTraceListRead:
+    return service.tool_traces(run_id)
 
 
 @router.get("/runs/{run_id}/judgement", response_model=JudgementRead)

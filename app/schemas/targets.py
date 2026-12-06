@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from app.domain.enums import ScopeMode, TargetType
 from app.schemas.common import ApiModel, JsonObject
@@ -38,6 +38,15 @@ class TargetUpdate(ApiModel):
     capabilities: JsonObject | None = None
     is_enabled: bool | None = None
     scope_policy: ScopePolicyConfig | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_null_required_fields(cls, value: object) -> object:
+        if isinstance(value, dict):
+            for name in {"name", "config", "capabilities", "is_enabled", "scope_policy"}:
+                if name in value and value[name] is None:
+                    raise ValueError(f"Target {name} cannot be null")
+        return value
 
 
 class TargetRead(ApiModel):

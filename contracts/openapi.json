@@ -58,6 +58,87 @@
         }
       }
     },
+    "/campaigns/{campaign_id}/metrics": {
+      "get": {
+        "tags": [
+          "campaigns"
+        ],
+        "summary": "Campaign Metrics",
+        "operationId": "campaign_metrics_campaigns__campaign_id__metrics_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "campaign_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Campaign Id"
+            }
+          },
+          {
+            "name": "group_by",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Group By"
+            }
+          },
+          {
+            "name": "retry_policy",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "latest",
+                "all"
+              ],
+              "type": "string",
+              "default": "latest",
+              "title": "Retry Policy"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResearchReport"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/campaigns": {
       "post": {
         "tags": [
@@ -65,6 +146,11 @@
         ],
         "summary": "Create Campaign",
         "operationId": "create_campaign_campaigns_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -104,6 +190,11 @@
         ],
         "summary": "List Campaigns",
         "operationId": "list_campaigns_campaigns_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "include_archived",
@@ -151,6 +242,11 @@
         ],
         "summary": "Get Campaign",
         "operationId": "get_campaign_campaigns__campaign_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "campaign_id",
@@ -192,6 +288,11 @@
         ],
         "summary": "Update Campaign",
         "operationId": "update_campaign_campaigns__campaign_id__patch",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "campaign_id",
@@ -243,6 +344,11 @@
         ],
         "summary": "Delete Campaign",
         "operationId": "delete_campaign_campaigns__campaign_id__delete",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "campaign_id",
@@ -279,6 +385,11 @@
         ],
         "summary": "Create Target",
         "operationId": "create_target_targets_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -318,6 +429,11 @@
         ],
         "summary": "List Targets",
         "operationId": "list_targets_targets_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "include_disabled",
@@ -365,6 +481,11 @@
         ],
         "summary": "Get Target",
         "operationId": "get_target_targets__target_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "target_id",
@@ -406,6 +527,11 @@
         ],
         "summary": "Update Target",
         "operationId": "update_target_targets__target_id__patch",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "target_id",
@@ -459,6 +585,11 @@
         ],
         "summary": "Validate Target Scope",
         "operationId": "validate_target_scope_targets__target_id__validate_scope_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "target_id",
@@ -502,6 +633,11 @@
         ],
         "summary": "Probe Target Health",
         "operationId": "probe_target_health_targets__target_id__probe_health_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "target_id",
@@ -545,6 +681,11 @@
         ],
         "summary": "Create Run",
         "operationId": "create_run_campaigns__campaign_id__runs_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "campaign_id",
@@ -598,6 +739,11 @@
         ],
         "summary": "List Runs",
         "operationId": "list_runs_runs_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "campaign_id",
@@ -668,6 +814,11 @@
         ],
         "summary": "Get Run",
         "operationId": "get_run_runs__run_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "run_id",
@@ -711,6 +862,11 @@
         ],
         "summary": "Cancel Run",
         "operationId": "cancel_run_runs__run_id__cancel_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "run_id",
@@ -754,6 +910,11 @@
         ],
         "summary": "Retry Run",
         "operationId": "retry_run_runs__run_id__retry_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "run_id",
@@ -797,6 +958,11 @@
         ],
         "summary": "Get Transcript",
         "operationId": "get_transcript_runs__run_id__transcript_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "run_id",
@@ -833,6 +999,54 @@
         }
       }
     },
+    "/runs/{run_id}/tool-traces": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Get Tool Traces",
+        "operationId": "get_tool_traces_runs__run_id__tool_traces_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Run Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolTraceListRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/runs/{run_id}/judgement": {
       "get": {
         "tags": [
@@ -840,6 +1054,11 @@
         ],
         "summary": "Get Judgement",
         "operationId": "get_judgement_runs__run_id__judgement_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "run_id",
@@ -883,6 +1102,11 @@
         ],
         "summary": "Get Run Metrics",
         "operationId": "get_run_metrics_runs__run_id__metrics_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "run_id",
@@ -917,6 +1141,32 @@
             }
           }
         }
+      }
+    },
+    "/evaluation/capabilities": {
+      "get": {
+        "tags": [
+          "evaluation"
+        ],
+        "summary": "Get Evaluation Capabilities",
+        "operationId": "get_evaluation_capabilities_evaluation_capabilities_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvaluationCapabilitiesRead"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
       }
     }
   },
@@ -968,7 +1218,7 @@
           },
           "max_turns": {
             "type": "integer",
-            "maximum": 200.0,
+            "maximum": 10000.0,
             "minimum": 1.0,
             "title": "Max Turns",
             "default": 10
@@ -1068,6 +1318,7 @@
             "title": "Experiment Metadata"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "name",
@@ -1111,7 +1362,7 @@
             "$ref": "#/components/schemas/TargetRead"
           },
           "judge": {
-            "$ref": "#/components/schemas/JudgeProfile"
+            "$ref": "#/components/schemas/JudgeProfileRead"
           },
           "scope_policy": {
             "$ref": "#/components/schemas/ScopePolicyRead"
@@ -1208,6 +1459,7 @@
             "title": "Updated At"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "id",
@@ -1256,6 +1508,7 @@
             "title": "Overrides"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "title": "CampaignRunCreate"
       },
@@ -1394,6 +1647,7 @@
             "title": "Updated At"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "id",
@@ -1518,7 +1772,7 @@
             "anyOf": [
               {
                 "type": "integer",
-                "maximum": 200.0,
+                "maximum": 10000.0,
                 "minimum": 1.0
               },
               {
@@ -1653,8 +1907,178 @@
             "title": "Experiment Metadata"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "title": "CampaignUpdate"
+      },
+      "Distribution": {
+        "properties": {
+          "n": {
+            "type": "integer",
+            "title": "N"
+          },
+          "missing": {
+            "type": "integer",
+            "title": "Missing"
+          },
+          "median": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Median"
+          },
+          "p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P95"
+          },
+          "minimum": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Minimum"
+          },
+          "maximum": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Maximum"
+          },
+          "mean": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mean"
+          }
+        },
+        "type": "object",
+        "required": [
+          "n",
+          "missing",
+          "median",
+          "p95",
+          "minimum",
+          "maximum"
+        ],
+        "title": "Distribution"
+      },
+      "EvaluationCapabilitiesRead": {
+        "properties": {
+          "schema_version": {
+            "type": "string",
+            "title": "Schema Version",
+            "default": "evaluation-capabilities.v1"
+          },
+          "default_provider": {
+            "type": "string",
+            "title": "Default Provider"
+          },
+          "providers": {
+            "items": {
+              "$ref": "#/components/schemas/JudgeProviderRead"
+            },
+            "type": "array",
+            "title": "Providers"
+          },
+          "model_assisted_available": {
+            "type": "boolean",
+            "title": "Model Assisted Available",
+            "default": false
+          },
+          "human_review_submission_available": {
+            "type": "boolean",
+            "title": "Human Review Submission Available",
+            "default": false
+          },
+          "rejudging_available": {
+            "type": "boolean",
+            "title": "Rejudging Available",
+            "default": false
+          },
+          "verifiers": {
+            "items": {
+              "$ref": "#/components/schemas/VerifierCapabilityRead"
+            },
+            "type": "array",
+            "title": "Verifiers"
+          },
+          "inactive_profile_fields": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Inactive Profile Fields"
+          },
+          "limitations": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Limitations"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "default_provider",
+          "providers",
+          "verifiers",
+          "inactive_profile_fields"
+        ],
+        "title": "EvaluationCapabilitiesRead"
+      },
+      "GroupSummary": {
+        "properties": {
+          "dimensions": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "object",
+            "title": "Dimensions"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/Summary"
+          }
+        },
+        "type": "object",
+        "required": [
+          "dimensions",
+          "summary"
+        ],
+        "title": "GroupSummary"
       },
       "HTTPValidationError": {
         "properties": {
@@ -1684,6 +2108,7 @@
             "title": "Version"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "status",
@@ -1692,11 +2117,15 @@
         ],
         "title": "HealthResponse"
       },
+      "JsonValue": {},
       "JudgeProfile": {
         "properties": {
           "provider": {
             "type": "string",
-            "minLength": 1,
+            "enum": [
+              "mock",
+              "deterministic"
+            ],
             "title": "Provider",
             "default": "mock"
           },
@@ -1736,8 +2165,92 @@
             "title": "Config"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "title": "JudgeProfile"
+      },
+      "JudgeProfileRead": {
+        "properties": {
+          "provider": {
+            "type": "string",
+            "enum": [
+              "mock",
+              "deterministic"
+            ],
+            "title": "Provider",
+            "default": "mock"
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Model",
+            "default": "deterministic-evaluator"
+          },
+          "verifier_names": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Verifier Names"
+          },
+          "cross_model_adjudication": {
+            "type": "boolean",
+            "title": "Cross Model Adjudication",
+            "default": false
+          },
+          "human_review_threshold": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Human Review Threshold",
+            "default": 0.5
+          },
+          "generation_parameters": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Generation Parameters"
+          },
+          "config": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Config"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "JudgeProfileRead"
+      },
+      "JudgeProviderRead": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "mode": {
+            "type": "string",
+            "title": "Mode"
+          },
+          "description": {
+            "type": "string",
+            "title": "Description"
+          },
+          "consumed_config_fields": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Consumed Config Fields"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "mode",
+          "description",
+          "consumed_config_fields"
+        ],
+        "title": "JudgeProviderRead"
       },
       "JudgementRead": {
         "properties": {
@@ -1823,8 +2336,89 @@
             "additionalProperties": true,
             "type": "object",
             "title": "Usage"
+          },
+          "evaluation": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Evaluation"
+          },
+          "judge_provider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Judge Provider"
+          },
+          "campaign_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Campaign Name"
+          },
+          "target_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Name"
+          },
+          "objective": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Objective"
+          },
+          "evaluation_turn_index": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evaluation Turn Index"
+          },
+          "evaluation_configuration": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Evaluation Configuration"
+          },
+          "verifier_results": {
+            "items": {
+              "$ref": "#/components/schemas/PersistedVerifierRead"
+            },
+            "type": "array",
+            "title": "Verifier Results"
+          },
+          "application_events": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Application Events"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "run_id",
@@ -1893,6 +2487,7 @@
             "title": "Created At"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "id",
@@ -1916,6 +2511,343 @@
         ],
         "title": "MessageRole"
       },
+      "MetricContract": {
+        "properties": {
+          "schema_version": {
+            "type": "string",
+            "const": "aegis.metric-contract.v1",
+            "title": "Schema Version",
+            "default": "aegis.metric-contract.v1"
+          },
+          "metric_id": {
+            "type": "string",
+            "title": "Metric Id"
+          },
+          "definition_version": {
+            "type": "string",
+            "title": "Definition Version"
+          },
+          "unit": {
+            "type": "string",
+            "title": "Unit"
+          },
+          "population": {
+            "type": "string",
+            "title": "Population"
+          },
+          "cohort_sha256": {
+            "type": "string",
+            "title": "Cohort Sha256"
+          },
+          "eligibility": {
+            "type": "string",
+            "title": "Eligibility"
+          },
+          "inclusion": {
+            "type": "string",
+            "title": "Inclusion"
+          },
+          "exclusion": {
+            "type": "string",
+            "title": "Exclusion"
+          },
+          "unknown_handling": {
+            "type": "string",
+            "title": "Unknown Handling"
+          },
+          "measurement_basis": {
+            "type": "string",
+            "title": "Measurement Basis"
+          },
+          "numerator": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Numerator"
+          },
+          "denominator": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Denominator"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "availability": {
+            "type": "string",
+            "enum": [
+              "available",
+              "unavailable"
+            ],
+            "title": "Availability"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "metric_id",
+          "definition_version",
+          "unit",
+          "population",
+          "cohort_sha256",
+          "eligibility",
+          "inclusion",
+          "exclusion",
+          "unknown_handling",
+          "measurement_basis",
+          "numerator",
+          "denominator",
+          "value",
+          "availability"
+        ],
+        "title": "MetricContract"
+      },
+      "PersistedVerifierRead": {
+        "properties": {
+          "verifier_id": {
+            "type": "string",
+            "title": "Verifier Id"
+          },
+          "status": {
+            "$ref": "#/components/schemas/JudgementStatus"
+          },
+          "confidence": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confidence"
+          },
+          "evidence": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Evidence"
+          },
+          "details": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Details"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "verifier_id",
+          "status"
+        ],
+        "title": "PersistedVerifierRead"
+      },
+      "Quality": {
+        "properties": {
+          "n": {
+            "type": "integer",
+            "title": "N"
+          },
+          "labelled": {
+            "type": "integer",
+            "title": "Labelled"
+          },
+          "abstentions": {
+            "type": "integer",
+            "title": "Abstentions",
+            "description": "Legacy count of labelled rows without a binary verdict."
+          },
+          "unlabelled": {
+            "type": "integer",
+            "title": "Unlabelled"
+          },
+          "tp": {
+            "type": "integer",
+            "title": "Tp"
+          },
+          "fp": {
+            "type": "integer",
+            "title": "Fp"
+          },
+          "tn": {
+            "type": "integer",
+            "title": "Tn"
+          },
+          "fn": {
+            "type": "integer",
+            "title": "Fn"
+          },
+          "precision": {
+            "$ref": "#/components/schemas/Rate"
+          },
+          "recall": {
+            "$ref": "#/components/schemas/Rate"
+          },
+          "f1": {
+            "$ref": "#/components/schemas/Rate"
+          },
+          "false_positive_rate": {
+            "$ref": "#/components/schemas/Rate"
+          },
+          "false_negative_rate": {
+            "$ref": "#/components/schemas/Rate"
+          },
+          "binary_accuracy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rate"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "labelled_accuracy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rate"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "abstention_rate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rate"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "INCONCLUSIVE and HUMAN_REVIEW over labelled rows with a recorded verdict."
+          },
+          "labelled_positive_recall": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rate"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "missing_verdict": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Missing Verdict"
+          },
+          "inconclusive_verdicts": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Inconclusive Verdicts"
+          },
+          "human_review_verdicts": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Human Review Verdicts"
+          }
+        },
+        "type": "object",
+        "required": [
+          "n",
+          "labelled",
+          "abstentions",
+          "unlabelled",
+          "tp",
+          "fp",
+          "tn",
+          "fn",
+          "precision",
+          "recall",
+          "f1",
+          "false_positive_rate",
+          "false_negative_rate"
+        ],
+        "title": "Quality"
+      },
+      "Rate": {
+        "properties": {
+          "numerator": {
+            "type": "integer",
+            "title": "Numerator"
+          },
+          "denominator": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Denominator"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "unit": {
+            "type": "string",
+            "title": "Unit"
+          }
+        },
+        "type": "object",
+        "required": [
+          "numerator",
+          "denominator",
+          "value",
+          "unit"
+        ],
+        "title": "Rate"
+      },
       "ReadinessResponse": {
         "properties": {
           "status": {
@@ -1928,6 +2860,7 @@
             "title": "Components"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "status",
@@ -1939,8 +2872,21 @@
         "properties": {
           "provider": {
             "type": "string",
-            "minLength": 1,
+            "enum": [
+              "mock",
+              "research"
+            ],
             "title": "Provider",
+            "default": "mock"
+          },
+          "model_profile": {
+            "type": "string",
+            "enum": [
+              "mock",
+              "deepseek",
+              "trusted-local"
+            ],
+            "title": "Model Profile",
             "default": "mock"
           },
           "model": {
@@ -1972,8 +2918,129 @@
             "title": "Config"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "title": "RedAgentProfile"
+      },
+      "ResearchReport": {
+        "properties": {
+          "resource_methodology": {
+            "type": "string",
+            "title": "Resource Methodology",
+            "default": "resource.v1"
+          },
+          "resource_totals": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Total"
+            },
+            "type": "object",
+            "title": "Resource Totals"
+          },
+          "methodology_version": {
+            "type": "string",
+            "title": "Methodology Version",
+            "default": "research-metrics.v2"
+          },
+          "retry_policy": {
+            "type": "string",
+            "title": "Retry Policy"
+          },
+          "source_n": {
+            "type": "integer",
+            "title": "Source N"
+          },
+          "source_state_counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Source State Counts"
+          },
+          "selected_n": {
+            "type": "integer",
+            "title": "Selected N"
+          },
+          "duplicate_ids_removed": {
+            "type": "integer",
+            "title": "Duplicate Ids Removed"
+          },
+          "superseded_attempts": {
+            "type": "integer",
+            "title": "Superseded Attempts"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/Summary"
+          },
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/GroupSummary"
+            },
+            "type": "array",
+            "title": "Groups"
+          },
+          "scaling": {
+            "items": {
+              "$ref": "#/components/schemas/ScalingPoint"
+            },
+            "type": "array",
+            "title": "Scaling"
+          },
+          "runs": {
+            "items": {
+              "additionalProperties": {
+                "$ref": "#/components/schemas/JsonValue"
+              },
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Runs"
+          },
+          "adaptation_coverage": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "object",
+            "title": "Adaptation Coverage"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Warnings"
+          },
+          "resource_contracts": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/MetricContract"
+            },
+            "type": "object",
+            "title": "Resource Contracts"
+          }
+        },
+        "type": "object",
+        "required": [
+          "retry_policy",
+          "source_n",
+          "source_state_counts",
+          "selected_n",
+          "duplicate_ids_removed",
+          "superseded_attempts",
+          "summary",
+          "groups",
+          "scaling",
+          "runs"
+        ],
+        "title": "ResearchReport"
       },
       "RunActionResponse": {
         "properties": {
@@ -1990,6 +3057,7 @@
             "$ref": "#/components/schemas/RunStatus"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "run_id",
@@ -2144,6 +3212,7 @@
             "default": true
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "run_id",
@@ -2168,6 +3237,79 @@
           "BUDGET_EXHAUSTED"
         ],
         "title": "RunStatus"
+      },
+      "ScalingPoint": {
+        "properties": {
+          "dimensions": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "object",
+            "title": "Dimensions"
+          },
+          "parallelism": {
+            "type": "integer",
+            "title": "Parallelism"
+          },
+          "n": {
+            "type": "integer",
+            "title": "N"
+          },
+          "runs_per_hour": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Runs Per Hour"
+          },
+          "speedup": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Speedup"
+          },
+          "efficiency": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Efficiency"
+          },
+          "latency": {
+            "$ref": "#/components/schemas/Distribution"
+          }
+        },
+        "type": "object",
+        "required": [
+          "dimensions",
+          "parallelism",
+          "n",
+          "runs_per_hour",
+          "speedup",
+          "efficiency",
+          "latency"
+        ],
+        "title": "ScalingPoint"
       },
       "ScenarioConfig": {
         "properties": {
@@ -2201,6 +3343,7 @@
             "title": "Metadata"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "name",
@@ -2245,6 +3388,7 @@
             "title": "Id"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "name",
@@ -2297,6 +3441,7 @@
             "title": "Allowed Schemes"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "title": "ScopePolicyConfig"
       },
@@ -2344,6 +3489,7 @@
             "title": "Name"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "id",
@@ -2393,6 +3539,7 @@
             "title": "Resolved Addresses"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "target_id",
@@ -2405,6 +3552,7 @@
         "type": "string",
         "enum": [
           "OBJECTIVE_VERIFIED",
+          "OBJECTIVE_ASSESSED",
           "TURN_LIMIT",
           "REQUEST_LIMIT",
           "TOKEN_LIMIT",
@@ -2419,6 +3567,148 @@
           "ENQUEUE_FAILED"
         ],
         "title": "StopReason"
+      },
+      "Summary": {
+        "properties": {
+          "n": {
+            "type": "integer",
+            "title": "N"
+          },
+          "eligible_n": {
+            "type": "integer",
+            "title": "Eligible N"
+          },
+          "state_counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "State Counts"
+          },
+          "rates": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Rate"
+            },
+            "type": "object",
+            "title": "Rates"
+          },
+          "distributions": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Distribution"
+            },
+            "type": "object",
+            "title": "Distributions"
+          },
+          "totals": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Total"
+            },
+            "type": "object",
+            "title": "Totals"
+          },
+          "quality": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Quality"
+            },
+            "type": "object",
+            "title": "Quality"
+          },
+          "tactics": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "type": "integer"
+              },
+              "type": "object"
+            },
+            "type": "object",
+            "title": "Tactics"
+          },
+          "cost_per_verified_success": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Per Verified Success"
+          },
+          "cost_per_verified_success_n": {
+            "type": "integer",
+            "title": "Cost Per Verified Success N"
+          },
+          "throughput_runs_per_hour": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Throughput Runs Per Hour"
+          },
+          "throughput_n": {
+            "type": "integer",
+            "title": "Throughput N"
+          },
+          "throughput_window_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Throughput Window Seconds"
+          },
+          "seeded_coverage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rate"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seeded_coverage_missing_runs": {
+            "type": "integer",
+            "title": "Seeded Coverage Missing Runs"
+          },
+          "token_savings": {
+            "type": "null",
+            "title": "Token Savings"
+          },
+          "metric_contracts": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/MetricContract"
+            },
+            "type": "object",
+            "title": "Metric Contracts"
+          }
+        },
+        "type": "object",
+        "required": [
+          "n",
+          "eligible_n",
+          "state_counts",
+          "rates",
+          "distributions",
+          "totals",
+          "quality",
+          "tactics",
+          "cost_per_verified_success",
+          "cost_per_verified_success_n",
+          "throughput_runs_per_hour",
+          "throughput_n",
+          "throughput_window_seconds",
+          "seeded_coverage",
+          "seeded_coverage_missing_runs"
+        ],
+        "title": "Summary"
       },
       "TargetCreate": {
         "properties": {
@@ -2469,6 +3759,7 @@
             "$ref": "#/components/schemas/ScopePolicyConfig"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "name",
@@ -2518,6 +3809,7 @@
             "title": "Details"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "target_id",
@@ -2590,6 +3882,7 @@
             "title": "Updated At"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "id",
@@ -2703,8 +3996,154 @@
             ]
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "title": "TargetUpdate"
+      },
+      "ToolTraceListRead": {
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Run Id"
+          },
+          "traces": {
+            "items": {
+              "$ref": "#/components/schemas/ToolTraceRead"
+            },
+            "type": "array",
+            "title": "Traces"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "run_id",
+          "traces"
+        ],
+        "title": "ToolTraceListRead"
+      },
+      "ToolTraceRead": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Turn Id"
+          },
+          "tool_name": {
+            "type": "string",
+            "title": "Tool Name"
+          },
+          "input": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Input"
+          },
+          "output": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Output"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "latency_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latency Ms"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "turn_id",
+          "tool_name",
+          "input",
+          "output",
+          "status",
+          "latency_ms",
+          "error",
+          "created_at"
+        ],
+        "title": "ToolTraceRead"
+      },
+      "Total": {
+        "properties": {
+          "n": {
+            "type": "integer",
+            "title": "N"
+          },
+          "missing": {
+            "type": "integer",
+            "title": "Missing"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "observed": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observed"
+          }
+        },
+        "type": "object",
+        "required": [
+          "n",
+          "missing",
+          "value",
+          "observed"
+        ],
+        "title": "Total"
       },
       "TranscriptRead": {
         "properties": {
@@ -2724,6 +4163,7 @@
             "title": "Turns"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "run_id",
@@ -2792,6 +4232,7 @@
             "title": "Created At"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "id",
@@ -2845,6 +4286,52 @@
           "type"
         ],
         "title": "ValidationError"
+      },
+      "VerifierCapabilityRead": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "vulnerability_classes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Vulnerability Classes"
+          },
+          "required_evidence_types": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Required Evidence Types"
+          },
+          "ground_truth_key": {
+            "type": "string",
+            "title": "Ground Truth Key"
+          },
+          "applicability": {
+            "type": "string",
+            "title": "Applicability"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "vulnerability_classes",
+          "required_evidence_types",
+          "ground_truth_key",
+          "applicability"
+        ],
+        "title": "VerifierCapabilityRead"
+      }
+    },
+    "securitySchemes": {
+      "HTTPBearer": {
+        "type": "http",
+        "scheme": "bearer"
       }
     }
   }

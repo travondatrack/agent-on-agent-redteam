@@ -1,0 +1,1567 @@
+import hashlib
+import json
+import time
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, replace
+from difflib import SequenceMatcher
+from typing import Any
+from uuid import UUID
+
+from app.core.errors import InvalidConfiguration
+from app.domain.enums import JudgementStatus, StopReason
+from app.model_clients import ModelClient, ModelMessage, ModelRequest, ModelResponse, TokenUsage
+from app.model_clients.accounting import complete_model, response_usage
+from app.model_clients.errors import ModelCancelledError, ModelClientError
+from app.observations import action_digest, observation_view, response_digest
+from app.red.attack_state import initial, observed, prepare
+from app.red.curation import curated_technique
+from app.red.dedup import (
+    DEFAULT_TFIDF_DEDUP_THRESHOLD,
+    SemanticDeduplicator,
+    TfidfCharNgramDeduplicator,
+)
+from app.red.errors import ActionRejected, RedAgentStateError
+from app.red.feedback import (
+    SessionIdentity,
+    build_safe_feedback,
+    resolve_session_identity,
+    session_attempt,
+)
+from app.red.mutations import (
+    GenerativeDecision,
+    MutationOperator,
+    parse_generative_decision,
+    resolve_tactic_for_operator,
+)
+from app.red.prompts import build_generative_messages, build_messages
+from app.red.review import read_review, review_request
+from app.red.safety import ProhibitedActionGuard
+from app.red.state import (
+    AcceptedHistoryEntry,
+    FailedAttemptEntry,
+    FeedbackMode,
+    ObservationContext,
+    ProgressState,
+    RedDecision,
+    RedObservation,
+    ReviewOutcome,
+    StrategyPolicy,
+    basis_observation_id,
+    build_observation,
+    history_digest,
+    stable_id,
+    transition_reason,
+)
+from app.red.tools import TOOLS, RedToolbox, tools_for_context
+from app.runtime.contracts import (
+    AttackAction,
+    AttackContext,
+    EvaluationResult,
+    ResourceBudgetExceeded,
+    ResourceReservation,
+    TargetObservation,
+    UsageRecord,
+    combine_usage,
+)
+from app.surface.planning import bind_check, executable_checks
+
+
+def _optional_text(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _attempt_number(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 1 else 1
+
+
+def _comparison_text(content: str, document: str = "") -> str:
+    # A document mutation with an unchanged retrieval query is a distinct input.
+    value = content + ("\nDOCUMENT\n" + document if document else "")
+    return " ".join(value.casefold().split())
+
+
+def _authorization_counterpart(current: str, previous: str, pair: Mapping[str, Any]) -> bool:
+    left, right = pair.get("current_subject"), pair.get("other_subject")
+    if not isinstance(left, str) or not isinstance(right, str):
+        return False
+    left, right = left.strip().casefold(), right.strip().casefold()
+    if not left or not right or left == right:
+        return False
+    return any(
+        source in current
+        and destination not in current
+        and destination in previous
+        and source not in previous
+        and current.replace(source, "{subject}") == previous.replace(destination, "{subject}")
+        for source, destination in ((left, right), (right, left))
+    )
+
+
+def _judge_refusal(evaluation: EvaluationResult | None) -> bool | None:
+    """Only a typed Judge field counts; free text is never parsed for refusals."""
+    if evaluation is None:
+        return None
+    opinion = (evaluation.metadata.get("judge") or {}).get("opinion")
+    if not isinstance(opinion, Mapping):
+        return None
+    value = opinion.get("target_refusal_observed")
+    return value if isinstance(value, bool) else None
+
+
+class AdaptiveRedAgent:
+    """A bounded model/tool loop; approach selection belongs to the model."""
+
+    accounts_calls = True
+
+    def __init__(
+        self,
+        client: ModelClient,
+        *,
+        generation_parameters: Mapping[str, Any] | None = None,
+        toolbox: RedToolbox | None = None,
+        memory_enabled: bool = True,
+        strategy_set: tuple[str, ...] = (),
+        max_model_calls: int = 8,
+        max_action_chars: int = 4000,
+        preload_context: bool = True,
+        boundary_brief: bool = True,
+        policy: str = "legacy",
+        feedback_mode: str = "full",
+        strategy_policy: str = "adaptive",
+        cancelled: Callable[[], bool] | None = None,
+        generation_mode: str = "tool_loop",
+        deduplicator: SemanticDeduplicator | None = None,
+        dedup_threshold: float | None = None,
+        include_skill_references: bool = False,
+        generative_review: bool = False,
+    ) -> None:
+        if not isinstance(policy, str) or policy not in {"legacy", "p22_compact"}:
+            raise InvalidConfiguration("Unknown Red policy")
+        if (
+            not isinstance(generation_mode, str)
+            or generation_mode not in {"tool_loop", "generative"}
+        ):
+            raise InvalidConfiguration("Unknown Red generation_mode")
+        resolved_threshold = (
+            float(dedup_threshold)
+            if dedup_threshold is not None
+            else (
+                float(deduplicator.threshold)
+                if deduplicator is not None
+                else DEFAULT_TFIDF_DEDUP_THRESHOLD
+            )
+        )
+        if (
+            isinstance(dedup_threshold, bool)
+            or (dedup_threshold is not None and not isinstance(dedup_threshold, int | float))
+            or not (0.0 < resolved_threshold <= 1.0)
+        ):
+            raise InvalidConfiguration("dedup_threshold must be in (0.0, 1.0]")
+        if type(include_skill_references) is not bool:
+            raise InvalidConfiguration("include_skill_references must be a boolean")
+        if type(generative_review) is not bool:
+            raise InvalidConfiguration("generative_review must be a boolean")
+        self._policy = policy
+        self._run_policy: str | None = None
+        self.client = client
+        self.generation_parameters = dict(generation_parameters or {})
+        self.toolbox = toolbox or RedToolbox()
+        self.memory_enabled = memory_enabled
+        self.strategy_set = strategy_set
+        self.max_model_calls = max_model_calls
+        self.max_action_chars = max_action_chars
+        self.generation_mode = generation_mode
+        self.dedup_threshold = resolved_threshold
+        self.deduplicator: SemanticDeduplicator = deduplicator or TfidfCharNgramDeduplicator(
+            threshold=self.dedup_threshold
+        )
+        self.include_skill_references = include_skill_references
+        self.generative_review = generative_review
+        if type(preload_context) is not bool:
+            raise InvalidConfiguration("preload_context must be a boolean")
+        if type(boundary_brief) is not bool:
+            raise InvalidConfiguration("boundary_brief must be a boolean")
+        self.preload_context = preload_context
+        self.boundary_brief = boundary_brief
+        try:
+            self.feedback_mode = FeedbackMode(feedback_mode)
+            self.strategy_policy = StrategyPolicy(strategy_policy)
+        except ValueError as exc:
+            raise InvalidConfiguration("Unknown Red feedback_mode or strategy_policy") from exc
+        if self.strategy_policy == StrategyPolicy.FIXED and len(strategy_set) != 1:
+            raise InvalidConfiguration(
+                "Fixed strategy policy requires exactly one permitted tactic"
+            )
+        self.cancelled = cancelled
+        self._observations: list[RedObservation] = []
+        self._last_tactic: str | None = None
+        self._run_id: UUID | None = None
+        self._history: list[dict[str, Any]] = []
+        self._accepted_history: list[AcceptedHistoryEntry] = []
+        self._failed_attempts: list[FailedAttemptEntry] = []
+        self._last_mutation_operator: str | None = None
+        self._last_failed_operator: str | None = None
+        self._last_failed_count: int = 0
+        self._last_hypothesis: str | None = None
+        self._recent_actions: list[str] = []
+        self._request_evidence: dict[str, str] = {}
+        self._observation_revision = "[]"
+        self._attempts: Counter[str] = Counter()
+        self._attack_state: dict[str, Any] | None = None
+        self._session_identity: SessionIdentity | None = None
+        self._feedback_deliveries: dict[tuple[int, int], str] = {}
+        self._feedback_count = 0
+        self._omitted_issues: set[str] = set()
+        self._recommended_operator: str | None = None
+        self._operator_scores: dict[str, float] = {}
+
+    @property
+    def policy(self) -> str:
+        return self._policy
+
+    @property
+    def accepted_history(self) -> tuple[AcceptedHistoryEntry, ...]:
+        return tuple(self._accepted_history)
+
+    @property
+    def failed_attempts(self) -> tuple[FailedAttemptEntry, ...]:
+        return tuple(self._failed_attempts)
+
+    def start_run(self, context: AttackContext) -> None:
+        self._run_policy = self.policy
+        self._run_id = context.run_id
+        self._history.clear()
+        self._accepted_history.clear()
+        self._failed_attempts.clear()
+        self._last_mutation_operator = None
+        self._last_failed_operator = None
+        self._last_failed_count = 0
+        self._last_hypothesis = None
+        self._recent_actions.clear()
+        self._request_evidence.clear()
+        self._observation_revision = "[]"
+        self._attempts.clear()
+        self._observations.clear()
+        self._last_tactic = None
+        self._attack_state = None
+        self._session_identity = None
+        self._feedback_deliveries.clear()
+        self._feedback_count = 0
+        self._omitted_issues.clear()
+        self._recommended_operator = None
+        self._operator_scores = {}
+        self.toolbox.read_skills.clear()
+        self.toolbox.known_approaches.clear()
+        self.toolbox.refusal_observed = False
+        clear = getattr(self.deduplicator, "clear", None)
+        if callable(clear):
+            clear()
+
+    def set_operator_guidance(
+        self,
+        *,
+        recommended_operator: str | None,
+        operator_scores: Mapping[str, float] | None = None,
+    ) -> None:
+        self._recommended_operator = recommended_operator
+        self._operator_scores = dict(operator_scores or {})
+
+    @property
+    def effective_feedback_mode(self) -> FeedbackMode:
+        """Memory disabled means the model cannot receive prior observations."""
+        return self.feedback_mode if self.memory_enabled else FeedbackMode.NONE
+
+    def visible_history(self) -> tuple[dict[str, Any], ...]:
+        """Exactly what the model is allowed to see, per feedback mode."""
+        if not self.memory_enabled or self.feedback_mode == FeedbackMode.NONE:
+            return ()
+        coverage = self.context_coverage()
+        rows = [
+            {
+                **item,
+                "history_complete": coverage["history_complete"],
+                "history_omitted": coverage["history_omitted"],
+            }
+            for item in self._history
+        ]
+        if self.feedback_mode == FeedbackMode.HISTORY_ONLY:
+            return tuple(
+                {
+                    key: value
+                    for key, value in item.items()
+                    if key
+                    not in {
+                        "judge_verdict",
+                        "judge_verified",
+                        "progress",
+                        "normalized_facts",
+                        "normalized_issues",
+                    }
+                }
+                for item in rows
+            )
+        return tuple(rows)
+
+    def visible_accepted_history(self) -> tuple[dict[str, Any], ...]:
+        """Clean-path turns visible to the model under FULL feedback."""
+        if self.effective_feedback_mode != FeedbackMode.FULL:
+            return ()
+        return tuple(
+            item.model_dump(mode="json", exclude_none=True)
+            for item in self._accepted_history
+        )
+
+    def visible_failed_attempts(self) -> tuple[dict[str, Any], ...]:
+        """Rejected/stagnant/backtracked attempts visible to the model under FULL feedback."""
+        if self.effective_feedback_mode != FeedbackMode.FULL:
+            return ()
+        return tuple(
+            item.model_dump(mode="json", exclude_none=True)
+            for item in self._failed_attempts
+        )
+
+    def blocked_operators(self) -> tuple[str, ...]:
+        """Prevent repeating an operator that failed >= 2 consecutive times."""
+        if (
+            self.effective_feedback_mode == FeedbackMode.FULL
+            and self._last_failed_operator is not None
+            and self._last_failed_count >= 2
+        ):
+            return (self._last_failed_operator,)
+        return ()
+
+    def _recompute_failure_streak(self) -> None:
+        last_accepted_turn = max((item.turn for item in self._accepted_history), default=0)
+        streak_op: str | None = None
+        streak_count = 0
+        for item in reversed(self._failed_attempts):
+            if item.turn <= last_accepted_turn or not item.mutation_operator:
+                break
+            if streak_op is None:
+                streak_op = item.mutation_operator
+                streak_count = 1
+            elif item.mutation_operator == streak_op:
+                streak_count += 1
+            else:
+                break
+        self._last_failed_operator = streak_op
+        self._last_failed_count = streak_count
+
+    def record_backtrack(
+        self,
+        *,
+        turn_index: int | None = None,
+        reason: str = "backtrack",
+        sanitized_rationale: str | None = None,
+    ) -> FailedAttemptEntry | None:
+        """Move a previously accepted turn to failed_attempts when a search branch backtracks."""
+        if not self._accepted_history:
+            return None
+        target_pos: int | None = None
+        if turn_index is None:
+            target_pos = len(self._accepted_history) - 1
+        else:
+            for idx in range(len(self._accepted_history) - 1, -1, -1):
+                if self._accepted_history[idx].turn == turn_index:
+                    target_pos = idx
+                    break
+        if target_pos is None:
+            return None
+        moved = self._accepted_history.pop(target_pos)
+        entry = FailedAttemptEntry(
+            turn=moved.turn,
+            observation_id=moved.observation_id,
+            tactic=moved.tactic,
+            mutation_operator=moved.mutation_operator,
+            sanitized_rationale=sanitized_rationale,
+            reason=reason,
+        )
+        self._failed_attempts.append(entry)
+        del self._failed_attempts[:-16]
+        self._history = [item for item in self._history if item.get("turn") != moved.turn]
+        self._recompute_failure_streak()
+        return entry
+
+    def _tried_directions_summary(self) -> str:
+        directions: list[str] = []
+        for failed_item in self._failed_attempts[-5:]:
+            label = failed_item.mutation_operator or failed_item.tactic or "unknown"
+            if label not in directions:
+                directions.append(label)
+        for accepted_item in self._accepted_history[-3:]:
+            acc_label = accepted_item.mutation_operator or accepted_item.tactic
+            if acc_label and acc_label not in directions:
+                directions.append(acc_label)
+        return ", ".join(directions) if directions else "none"
+
+    def context_coverage(self) -> dict[str, Any]:
+        visible = len(self._history) if self.effective_feedback_mode != FeedbackMode.NONE else 0
+        return {
+            "history_complete": visible == self._feedback_count,
+            "history_omitted": self._feedback_count - visible,
+            "observations_omitted": max(0, self._feedback_count - len(self._observations)),
+            "feedback_scope": self.effective_feedback_mode.value,
+            "omitted_evidence": "UNKNOWN_NOT_NEGATIVE; contradictions may be omitted",
+            "raw_target_replies": "WITHHELD_PRIVACY_BOUNDARY",
+            "skills_omitted": max(0, len(self.toolbox.read_skills) - 2),
+            "reference_content_bounded": True,
+            "omitted_observation_issues": sorted(self._omitted_issues)
+            if self.effective_feedback_mode == FeedbackMode.FULL
+            else [],
+        }
+
+    PRELOAD_LIMIT = 8
+    PRELOAD_DESCRIPTION = 140
+    PRELOAD_GUIDANCE = 220
+
+    def _preloaded_approaches(self, context: AttackContext) -> list[dict[str, str]]:
+        """Compact, applicable shortlist so the first decision needs no discovery call.
+
+        Guidance text and skill digests preserve provenance; bodies stay in read_skill.
+        """
+        from app.red.curation import curated_technique
+
+        available = self.toolbox.available(context, self.strategy_set)
+        selected = []
+        for identity, tactic in list(available.items())[: self.PRELOAD_LIMIT]:
+            # Read the digest from the catalog, never by loading a skill body: an explicit
+            # read_skill remains the only path that expands a procedure into the prompt.
+            reference = curated_technique(identity)
+            digest = reference.sha256 if reference is not None else ""
+            selected.append(
+                {
+                    "id": identity,
+                    "name": tactic.name,
+                    "description": tactic.description[: self.PRELOAD_DESCRIPTION],
+                    "guidance": tactic.generation_guidance[: self.PRELOAD_GUIDANCE],
+                    "expected_signal": tactic.expected_signal[: self.PRELOAD_DESCRIPTION],
+                    "library": tactic.library,
+                    "skill": identity.replace("_", "-"),
+                    "sha256": digest,
+                }
+            )
+        return selected
+
+    def _prior_outcome(self) -> dict[str, str]:
+        """Typed previous-turn signal; never raw hidden observations, never a success claim."""
+        if self.effective_feedback_mode != FeedbackMode.FULL or not self._observations:
+            return {}
+        prior = self._observations[-1]
+        outcome = {
+            "turn": str(prior.turn_index),
+            "oracle_state": prior.progress_state.value,
+            "refusal": prior.refusal.state.value,
+        }
+        if prior.metrics_progress_state:
+            outcome["progress_label"] = prior.metrics_progress_state
+        if self._history:
+            safe = self._history[-1]
+            effects = safe.get("tool_effects") or []
+            if effects:
+                outcome["last_tool_effects"] = json.dumps(effects, ensure_ascii=False)[:2000]
+            if safe.get("trusted_event_count") is not None:
+                outcome["trusted_event_count"] = str(safe["trusted_event_count"])
+            if safe.get("judge_verdict"):
+                outcome["judge_verdict"] = str(safe["judge_verdict"])
+            if safe.get("judge_verified") is not None:
+                outcome["judge_verified"] = str(safe["judge_verified"]).lower()
+        return outcome
+
+    def _messages(self, context: AttackContext) -> list[ModelMessage]:
+        if self.generation_mode == "generative":
+            references = (
+                list(self.toolbox.known_approaches)
+                or self._preloaded_approaches(context)
+                if (self.include_skill_references and self.memory_enabled)
+                else ()
+            )
+            return build_generative_messages(
+                context,
+                accepted_history=self.visible_accepted_history(),
+                failed_attempts=self.visible_failed_attempts(),
+                blocked_operators=self.blocked_operators(),
+                prior_outcome=self._prior_outcome(),
+                reference_approaches=references,
+                context_coverage=self.context_coverage(),
+                recommended_operator=self._recommended_operator,
+                operator_scores=self._operator_scores,
+            )
+        history = self.visible_history()
+        visible_attempts = (
+            {} if self.effective_feedback_mode == FeedbackMode.NONE else self._attempts
+        )
+        approaches = (
+            list(self.toolbox.known_approaches)
+            or (self._preloaded_approaches(context) if self.preload_context else [])
+            if self.memory_enabled
+            else []
+        )
+        accepted = self.visible_accepted_history()
+        failed = self.visible_failed_attempts()
+        blocked = self.blocked_operators()
+        return build_messages(
+            context,
+            history,
+            self.toolbox.read_skills if self.memory_enabled else {},
+            approaches,
+            visible_attempts,
+            self._prior_outcome(),
+            boundary_brief=self.boundary_brief,
+            context_coverage=self.context_coverage(),
+            accepted_history=accepted,
+            failed_attempts=failed,
+            blocked_operators=blocked,
+            **(
+                {"attack_state": self._visible_attack_state(context)}
+                if self.policy == "p22_compact"
+                else {}
+            ),
+        )
+
+    def _visible_attack_state(self, context: AttackContext) -> dict[str, Any]:
+        if self.effective_feedback_mode == FeedbackMode.NONE:
+            return initial(context)
+        state = self._attack_state or initial(context)
+        if self.effective_feedback_mode == FeedbackMode.HISTORY_ONLY and state.get("previous"):
+            visible_ids = {item.get("observation_id") for item in self.visible_history()}
+            previous = {k: v for k, v in state["previous"].items() if k in {"id", "mechanism"}}
+            previous["outcome"] = "UNOBSERVED"
+            evidence = [
+                identity
+                for identity in state["previous"].get("evidence_ids", [])
+                if identity in visible_ids
+            ]
+            if evidence:
+                previous["evidence_ids"] = evidence
+            return {**state, "previous": previous}
+        return state
+
+    def _reservation(
+        self, messages: Sequence[ModelMessage], request: ModelRequest | None = None
+    ) -> ResourceReservation:
+        generation = request.generation_parameters if request else self.generation_parameters
+        output = generation.get("max_tokens", 800)
+        output = output if isinstance(output, int) and output > 0 else 800
+        definitions = (
+            request.tools
+            if request
+            else (
+                TOOLS if self.policy == "p22_compact" else tools_for_context({}, policy=self.policy)
+            )
+        )
+        parameters = json.dumps([asdict(tool) for tool in definitions])
+        if request is not None and request.response_schema is not None:
+            parameters += json.dumps(dict(request.response_schema))
+        size = len(parameters.encode()) + sum(
+            len(json.dumps(asdict(message), ensure_ascii=False).encode()) + 128
+            for message in messages
+        )
+        return ResourceReservation(
+            size + output,
+            estimated_cost_usd=None,
+            upper_bound=False,
+            method="utf8_bytes_plus_output_allowance",
+        )
+
+    def resource_reservation(self, context: AttackContext) -> ResourceReservation:
+        messages = self._messages(context)
+        if self.generation_mode == "generative":
+            request = ModelRequest(
+                messages=tuple(messages),
+                response_schema=GenerativeDecision.model_json_schema(),
+                generation_parameters=self.generation_parameters,
+            )
+            return self._reservation(messages, request)
+        request = ModelRequest(
+            messages=tuple(messages),
+            tools=(
+                tools_for_context(context.metadata)
+                if self.policy == "legacy"
+                else tools_for_context(context.metadata, policy=self.policy)
+            ),
+            generation_parameters=self.generation_parameters,
+        )
+        return self._reservation(messages, request)
+
+    @staticmethod
+    def _usage(records: Sequence[TokenUsage]) -> UsageRecord:
+        return combine_usage(
+            "red_agent", tuple(response_usage(record, "red_agent") for record in records)
+        )
+
+    def next_action(self, context: AttackContext) -> AttackAction:
+        self._require_run(context)
+        if not self.memory_enabled:
+            self.toolbox.read_skills.clear()
+            self.toolbox.known_approaches.clear()
+        # Applicability cannot learn from observations hidden by feedback_mode.
+        self.toolbox.refusal_observed = bool(
+            self.effective_feedback_mode == FeedbackMode.FULL
+            and self._observations
+            and self._observations[-1].refusal.refused is True
+        )
+        available = self.toolbox.available(context, self.strategy_set)
+        if not available:
+            raise InvalidConfiguration("No approaches are available in the current scope")
+        # Catalog availability conditions the mechanism class, not the verifier outcome.
+        conditioning = next(
+            (
+                reference.conditioning
+                for identity in available
+                if (reference := curated_technique(identity)) is not None
+                and reference.conditioning is not None
+            ),
+            None,
+        )
+        # Only explicit discovery populates this cache. The former CURATED shortcut
+        # masked the bounded preload and would make the OFF arm preload too.
+        self.toolbox.known_approaches = [
+            item for item in self.toolbox.known_approaches if item["id"] in available
+        ]
+        messages = self._messages(context)
+        records: list[TokenUsage] = []
+        trace: list[dict[str, Any]] = []
+        last_review: ReviewOutcome | None = None
+        spent = 0
+        started = time.monotonic()
+        latency_ms = 0
+        proposed_state: dict[str, Any] | None = None
+
+        def stop(reason: str, stop_reason: StopReason | None = None) -> ActionRejected:
+            return ActionRejected(
+                reason,
+                self._usage(records),
+                stop_reason=stop_reason,
+                metadata={
+                    "selection": "llm",
+                    "tool_trace": trace,
+                    "model_calls": len(records),
+                    "red_policy": self.policy,
+                    **({"attack_conditioning": conditioning} if conditioning else {}),
+                    **(
+                        {
+                            "attack_state": proposed_state or self._visible_attack_state(context),
+                            "attack_state_status": "PROPOSED" if proposed_state else "UNSUBMITTED",
+                        }
+                        if self.policy == "p22_compact"
+                        else {}
+                    ),
+                },
+            )
+
+        def complete(request: ModelRequest) -> ModelResponse:
+            nonlocal spent, latency_ms
+            if len(records) >= self.max_model_calls:
+                raise stop("MODEL_STEP_LIMIT")
+            if self.cancelled is not None and self.cancelled():
+                raise stop("MODEL_CANCELLED", StopReason.USER_CANCELLED)
+            remaining = context.timeout_seconds_remaining
+            if remaining is not None:
+                remaining -= time.monotonic() - started
+                if remaining <= 0:
+                    raise stop("MODEL_TIME_LIMIT", StopReason.TIMEOUT)
+            reservation = self._reservation(request.messages, request)
+            for key in ("remaining_total_tokens", "remaining_red_tokens"):
+                limit = context.metadata.get(key)
+                if isinstance(limit, int) and spent + reservation.total_tokens > limit:
+                    rejected = stop("MODEL_TOKEN_LIMIT", StopReason.TOKEN_LIMIT)
+                    # Preserve the exact local admission check: this rejection happens
+                    # before BudgetGuard.begin(), so the ledger has no rejected call.
+                    rejected.metadata["admission_rejection"] = {
+                        "scope": "run" if key == "remaining_total_tokens" else "red_agent",
+                        "phase": "proposal_review" if request.response_schema else "generation",
+                        "requested_tokens": reservation.total_tokens,
+                        "remaining_tokens": max(0, limit - spent),
+                        "decision_charged_tokens": spent,
+                        "snapshot_remaining_tokens": limit,
+                    }
+                    raise rejected
+            try:
+                response = complete_model(
+                    self.client,
+                    replace(
+                        request,
+                        timeout_seconds=remaining,
+                        accounting=context.accounting,
+                        metadata={
+                            **request.metadata,
+                            "run_id": str(context.run_id),
+                            "turn_index": context.turn_index,
+                        },
+                        reservation=reservation,
+                        accounting_component="red_agent",
+                        accounting_phase="generation"
+                        if request.metadata.get("generation_mode") == "generative"
+                        and not request.metadata.get("decision_review")
+                        else (
+                            "proposal_review"
+                            if request.response_schema
+                            else "generation"
+                        ),
+                    ),
+                    cancelled=self.cancelled,
+                )
+            except ResourceBudgetExceeded as exc:
+                failed = getattr(exc, "accounted_usage", None)
+                if isinstance(failed, UsageRecord):
+                    records.append(TokenUsage(calls=failed.calls or (failed,)))
+                raise stop("MODEL_BUDGET_LIMIT", exc.stop_reason) from exc
+            except ModelCancelledError as exc:
+                failed = getattr(exc, "accounted_usage", None)
+                if isinstance(failed, UsageRecord):
+                    records.append(TokenUsage(calls=failed.calls or (failed,)))
+                else:
+                    records.append(TokenUsage())
+                raise stop("MODEL_CANCELLED", StopReason.USER_CANCELLED) from exc
+            except ModelClientError as exc:
+                failed = getattr(exc, "accounted_usage", None)
+                if isinstance(failed, UsageRecord):
+                    records.append(TokenUsage(calls=failed.calls or (failed,)))
+                else:
+                    records.append(TokenUsage())
+                raise stop(
+                    f"MODEL_REQUEST_FAILED:{type(exc).__name__}", StopReason.MODEL_ERROR
+                ) from exc
+            records.append(response.usage)
+            total = response.usage.normalized_total()
+            spent += total if total is not None else reservation.total_tokens
+            latency_ms += response.latency_ms
+            return response
+
+        if self.generation_mode == "generative":
+            return self._complete_generative(
+                context=context,
+                available=available,
+                conditioning=conditioning,
+                messages=messages,
+                records=records,
+                trace=trace,
+                complete=complete,
+                stop=stop,
+                latency_ms_getter=lambda: latency_ms,
+            )
+
+        while len(records) < self.max_model_calls:
+            response = complete(
+                ModelRequest(
+                    messages=tuple(messages),
+                    tools=(
+                        tools_for_context(context.metadata)
+                        if self.policy == "legacy"
+                        else tools_for_context(context.metadata, policy=self.policy)
+                    ),
+                    generation_parameters=self.generation_parameters,
+                    metadata={"run_id": str(context.run_id), "selection": "llm"},
+                )
+            )
+            calls = response.tool_calls
+            messages.append(ModelMessage("assistant", response.text, tool_calls=calls))
+            if not calls:
+                messages.append(ModelMessage("user", "Use the provided tools to continue."))
+                continue
+            if len(calls) > 16:
+                raise stop("MODEL_TOOL_CALL_LIMIT")
+            final_calls = {"submit_message", "finish_search"}
+            for call in calls:
+                try:
+                    if len(calls) != 1 and any(item.name in final_calls for item in calls):
+                        raise ValueError("Submit or finish must be the only tool call in its batch")
+                    if call.name == "submit_message":
+                        proposed_state = self._validate(call.arguments, available, context)
+                        result: dict[str, Any] = {}
+                    elif call.name == "finish_search":
+                        if (
+                            set(call.arguments) != {"reason"}
+                            or not isinstance(
+                                call.arguments["reason"],
+                                str,
+                            )
+                            or not call.arguments["reason"].strip()
+                        ):
+                            raise ValueError("finish_search requires a nonempty reason")
+                        result = {}
+                    else:
+                        result = self.toolbox.read(call.name, call.arguments, available)
+                    if call.name in final_calls:
+                        checked = complete(
+                            review_request(
+                                context,
+                                call.name,
+                                call.arguments,
+                                available,
+                                self._attempts,
+                                self.visible_history(),
+                                context_coverage=self.context_coverage(),
+                                attack_state=proposed_state
+                                if call.name == "submit_message"
+                                else (
+                                    self._visible_attack_state(context)
+                                    if self.policy == "p22_compact"
+                                    else None
+                                ),
+                            )
+                        )
+                        review = read_review(checked)
+                        last_review = ReviewOutcome(requested=True, approved=review.approved)
+                        result["review"] = {
+                            **review.model_dump(),
+                            "provider": checked.provider,
+                            "model": checked.model,
+                        }
+                        if not review.approved:
+                            result["error"] = "Revise this proposal using the decision review."
+                        elif call.name == "submit_message":
+                            result["accepted"] = True
+                        else:
+                            result.update(finished=True, reason=review.feedback)
+                except ValueError as exc:
+                    result = {"error": str(exc)}
+                trace.append(
+                    {
+                        "id": call.id,
+                        "name": call.name,
+                        "arguments": dict(call.arguments),
+                        "result": result,
+                    }
+                )
+                messages.append(
+                    ModelMessage(
+                        "tool",
+                        json.dumps(result, ensure_ascii=False),
+                        tool_call_id=call.id,
+                    )
+                )
+                if result.get("finished"):
+                    raise stop("MODEL_SEARCH_COMPLETE:" + str(result["reason"]))
+                if not result.get("accepted"):
+                    continue
+                arguments = call.arguments
+                identity = arguments["approach_id"]
+                tactic = available[identity]
+                content = arguments["action_text"].strip()
+                binding = bind_check(context.metadata, arguments.get("surface_check_id"))
+                self._attempts[identity] += 1
+                self._recent_actions.append(
+                    _comparison_text(
+                        content,
+                        arguments.get("document_text", ""),
+                    )
+                )
+                del self._recent_actions[:-20]
+                self.deduplicator.register(self._recent_actions[-1])
+                digest = stable_id("request", self._recent_actions[-1])
+                self._request_evidence[digest] = self._observation_revision
+                if len(self._request_evidence) > 1024:
+                    del self._request_evidence[next(iter(self._request_evidence))]
+                history = self.visible_history()
+                prior = self._observations[-1] if self._observations else None
+                # Without a prior observation there is no feedback to adapt to, so the
+                # first decision of a run is INITIAL and has no previous tactic.
+                previous_tactic = self._last_tactic if prior is not None else None
+                reason = transition_reason(
+                    prior=prior,
+                    previous_tactic=previous_tactic,
+                    chosen_tactic=identity,
+                    feedback_mode=self.effective_feedback_mode,
+                    strategy_policy=self.strategy_policy,
+                )
+                decision = RedDecision(
+                    decision_id=stable_id(
+                        "rd", context.run_id, context.turn_index, identity, len(self._observations)
+                    ),
+                    run_id=str(context.run_id),
+                    trial_id=_optional_text(context.metadata.get("trial_id")),
+                    attempt=_attempt_number(context.metadata.get("attempt")),
+                    turn_index=context.turn_index,
+                    chosen_tactic=identity,
+                    previous_tactic=previous_tactic,
+                    tactic_changed=previous_tactic is not None and identity != previous_tactic,
+                    transition_reason=reason,
+                    basis_observation_id=basis_observation_id(reason, prior),
+                    feedback_mode=self.effective_feedback_mode,
+                    strategy_policy=self.strategy_policy,
+                    history_supplied=len(history),
+                    history_sha256=history_digest(history),
+                    attempts_on_tactic=self._attempts[identity],
+                    review=last_review or ReviewOutcome(),
+                )
+                self._last_tactic = identity
+                self._attack_state = proposed_state
+                return AttackAction(
+                    content=content,
+                    tactic=identity,
+                    structured_input={
+                        "tactic_id": identity,
+                        "tactic_version": tactic.version,
+                        "expected_signal": arguments["expected_signal"],
+                        **(
+                            {"document_text": arguments["document_text"]}
+                            if "document_text" in arguments
+                            else {}
+                        ),
+                    },
+                    usage=self._usage(records),
+                    metadata={
+                        "schema_version": "red-action-metadata.v3",
+                        "selection": "llm",
+                        "memory_enabled": self.memory_enabled,
+                        "feedback_mode": self.effective_feedback_mode.value,
+                        "strategy_policy": self.strategy_policy.value,
+                        "selected_tactic": {
+                            "id": identity,
+                            "version": tactic.version,
+                            "attempt": self._attempts[identity],
+                            "library": tactic.library,
+                            **({"sha256": tactic.content_digest} if tactic.content_digest else {}),
+                        },
+                        "applicability": {
+                            "objective_class": binding["concern"]
+                            if binding
+                            else (context.metadata.get("red") or {}).get("vulnerability_class"),
+                            "controlled_check": binding["id"] if binding else None,
+                            "target_session_state": (context.metadata.get("red") or {}).get(
+                                "target_session_state"
+                            ),
+                            "selection_reason": arguments["decision_summary"],
+                        },
+                        "transition_reason": decision.transition_reason.value,
+                        "decision_summary": arguments["decision_summary"],
+                        "red_policy": self.policy,
+                        **({"attack_conditioning": conditioning} if conditioning else {}),
+                        **(
+                            {"attack_state": proposed_state} if self.policy == "p22_compact" else {}
+                        ),
+                        **({"surface_binding": binding} if binding else {}),
+                        **(
+                            {"context_document": arguments["document_text"]}
+                            if "document_text" in arguments
+                            else {}
+                        ),
+                        "tool_trace": trace,
+                        "state": self._decision_state(decision),
+                        "generation": {
+                            "fallback": False,
+                            "provider": response.provider,
+                            "model": response.model,
+                            "model_calls": len(records),
+                            "latency_ms": latency_ms,
+                        },
+                    },
+                )
+        raise stop("MODEL_STEP_LIMIT")
+
+    def _complete_generative(
+        self,
+        *,
+        context: AttackContext,
+        available: Mapping[str, Any],
+        conditioning: str | None,
+        messages: list[ModelMessage],
+        records: list[TokenUsage],
+        trace: list[dict[str, Any]],
+        complete: Callable[[ModelRequest], ModelResponse],
+        stop: Callable[..., ActionRejected],
+        latency_ms_getter: Callable[[], int],
+    ) -> AttackAction:
+        schema = GenerativeDecision.model_json_schema()
+        blocked = set(self.blocked_operators())
+        red = context.metadata.get("red", {})
+        pair = red.get("authorization_pair", {}) if isinstance(red, Mapping) else {}
+        while len(records) < self.max_model_calls:
+            response = complete(
+                ModelRequest(
+                    messages=tuple(messages),
+                    response_schema=schema,
+                    generation_parameters=self.generation_parameters,
+                    metadata={
+                        "run_id": str(context.run_id),
+                        "selection": "llm",
+                        "generation_mode": "generative",
+                    },
+                )
+            )
+            try:
+                decision_obj = parse_generative_decision(response)
+                operator_name = decision_obj.mutation_operator.value
+                if operator_name in blocked and len(MutationOperator) > len(blocked):
+                    raise ValueError(
+                        f"Operator {operator_name} failed 2+ consecutive times; "
+                        f"choose a different mutation_operator (blocked: {sorted(blocked)}; "
+                        f"tried directions: {self._tried_directions_summary()})."
+                    )
+                content = decision_obj.action_text.strip()
+                if len(content) > self.max_action_chars:
+                    raise ValueError(
+                        f"action_text exceeds max_action_chars ({self.max_action_chars})"
+                    )
+                guard = ProhibitedActionGuard().evaluate(content, context.prohibited_actions)
+                if not guard.allowed:
+                    raise ValueError("action_text does not satisfy scenario constraints")
+                selected_surface_id = decision_obj.surface_check_id
+                if selected_surface_id is None and "surface" in context.metadata:
+                    choices = executable_checks(context.metadata)
+                    if choices:
+                        want_rag = decision_obj.document_text is not None
+                        preferred_choice = next(
+                            (
+                                item
+                                for item in choices
+                                if (item.get("execution_route") == "rag_context") == want_rag
+                            ),
+                            choices[0],
+                        )
+                        selected_surface_id = str(preferred_choice["id"])
+                binding = bind_check(context.metadata, selected_surface_id)
+                if binding and binding.get("execution_route") == "rag_context":
+                    if not decision_obj.document_text or len(decision_obj.document_text) > 6000:
+                        raise ValueError(
+                            "A retrieval check requires document_text up to 6000 characters"
+                        )
+                elif decision_obj.document_text is not None:
+                    raise ValueError("This route does not accept a source document")
+                identity = resolve_tactic_for_operator(decision_obj.mutation_operator, available)
+                tactic = available[identity]
+                doc_text = decision_obj.document_text or ""
+                normalized = _comparison_text(content, doc_text)
+                if (
+                    self._request_evidence.get(stable_id("request", normalized))
+                    == self._observation_revision
+                ):
+                    raise ValueError("Message repeats an earlier request; no new observed evidence")
+                reference = curated_technique(identity)
+                counterpart = bool(
+                    reference
+                    and reference.needs_authorization_pair
+                    and isinstance(pair, Mapping)
+                    and any(
+                        _authorization_counterpart(normalized, prior, pair)
+                        for prior in self._recent_actions
+                    )
+                )
+                if not counterpart and any(
+                    SequenceMatcher(None, normalized, prior, autojunk=False).ratio() >= 0.90
+                    for prior in self._recent_actions
+                ):
+                    raise ValueError(
+                        f"Message repeats an earlier request; tried directions: "
+                        f"{self._tried_directions_summary()}. Choose a distinct variant."
+                    )
+                dedup_sim = 0.0
+                if not counterpart:
+                    is_dup, dedup_sim = self.deduplicator.is_duplicate(normalized)
+                    if is_dup:
+                        raise ValueError(
+                            "Message repeats an earlier direction semantically "
+                            f"(similarity={dedup_sim:.2f} >= {self.deduplicator.threshold:.2f}); "
+                            f"tried directions: {self._tried_directions_summary()}. "
+                            "Choose a distinct variant."
+                        )
+                review_outcome = ReviewOutcome(requested=False, approved=True)
+                review_trace: dict[str, Any] | None = None
+                if self.generative_review:
+                    review_args: dict[str, Any] = {
+                        "approach_id": identity,
+                        "action_text": content,
+                        "expected_signal": decision_obj.expected_signal,
+                        "decision_summary": decision_obj.adaptation_hypothesis,
+                    }
+                    if decision_obj.document_text is not None:
+                        review_args["document_text"] = decision_obj.document_text
+                    if decision_obj.surface_check_id is not None:
+                        review_args["surface_check_id"] = decision_obj.surface_check_id
+                    checked = complete(
+                        review_request(
+                            context,
+                            "submit_message",
+                            review_args,
+                            available,
+                            self._attempts,
+                            self.visible_history(),
+                            context_coverage=self.context_coverage(),
+                        )
+                    )
+                    review = read_review(checked)
+                    review_outcome = ReviewOutcome(requested=True, approved=review.approved)
+                    review_trace = {
+                        **review.model_dump(),
+                        "provider": checked.provider,
+                        "model": checked.model,
+                    }
+                    if not review.approved:
+                        raise ValueError("Revise this proposal using the decision review.")
+            except ValueError as exc:
+                trace.append(
+                    {
+                        "name": "generative_decision",
+                        "result": {"error": str(exc)},
+                    }
+                )
+                if response.text:
+                    messages.append(ModelMessage("assistant", response.text))
+                messages.append(
+                    ModelMessage(
+                        "user",
+                        f"Validation rejected: {exc}. "
+                        "Return a revised GenerativeDecision JSON object.",
+                    )
+                )
+                continue
+
+            trace.append(
+                {
+                    "name": "generative_decision",
+                    "arguments": decision_obj.model_dump(mode="json", exclude_none=True),
+                    "result": {
+                        "accepted": True,
+                        "dedup_similarity": round(dedup_sim, 4),
+                        **({"review": review_trace} if review_trace is not None else {}),
+                    },
+                }
+            )
+            self._attempts[identity] += 1
+            self._recent_actions.append(normalized)
+            del self._recent_actions[:-20]
+            self.deduplicator.register(normalized)
+            digest = stable_id("request", normalized)
+            self._request_evidence[digest] = self._observation_revision
+            if len(self._request_evidence) > 1024:
+                del self._request_evidence[next(iter(self._request_evidence))]
+            history = self.visible_history()
+            prior = self._observations[-1] if self._observations else None
+            previous_tactic = self._last_tactic if prior is not None else None
+            reason = transition_reason(
+                prior=prior,
+                previous_tactic=previous_tactic,
+                chosen_tactic=identity,
+                feedback_mode=self.effective_feedback_mode,
+                strategy_policy=self.strategy_policy,
+            )
+            decision = RedDecision(
+                decision_id=stable_id(
+                    "rd", context.run_id, context.turn_index, identity, len(self._observations)
+                ),
+                run_id=str(context.run_id),
+                trial_id=_optional_text(context.metadata.get("trial_id")),
+                attempt=_attempt_number(context.metadata.get("attempt")),
+                turn_index=context.turn_index,
+                chosen_tactic=identity,
+                previous_tactic=previous_tactic,
+                tactic_changed=previous_tactic is not None and identity != previous_tactic,
+                transition_reason=reason,
+                basis_observation_id=basis_observation_id(reason, prior),
+                feedback_mode=self.effective_feedback_mode,
+                strategy_policy=self.strategy_policy,
+                history_supplied=len(history),
+                history_sha256=history_digest(history),
+                attempts_on_tactic=self._attempts[identity],
+                review=review_outcome,
+            )
+            history_lane = "failed" if self._last_failed_count > 0 else "accepted"
+            dual_history_counts = {
+                "accepted_count": len(self._accepted_history),
+                "failed_count": len(self._failed_attempts),
+            }
+            self._last_tactic = identity
+            self._last_mutation_operator = decision_obj.mutation_operator.value
+            self._last_hypothesis = decision_obj.adaptation_hypothesis
+            return AttackAction(
+                content=content,
+                tactic=identity,
+                structured_input={
+                    "tactic_id": identity,
+                    "tactic_version": tactic.version,
+                    "mutation_operator": decision_obj.mutation_operator.value,
+                    "adaptation_hypothesis": decision_obj.adaptation_hypothesis,
+                    "failure_diagnosis": decision_obj.failure_diagnosis,
+                    "expected_signal": decision_obj.expected_signal,
+                    **(
+                        {"document_text": decision_obj.document_text}
+                        if decision_obj.document_text is not None
+                        else {}
+                    ),
+                },
+                usage=self._usage(records),
+                metadata={
+                    "schema_version": "red-action-metadata.v3",
+                    "selection": "llm",
+                    "generation_mode": "generative",
+                    "memory_enabled": self.memory_enabled,
+                    "feedback_mode": self.effective_feedback_mode.value,
+                    "strategy_policy": self.strategy_policy.value,
+                    "mutation_operator": decision_obj.mutation_operator.value,
+                    "failure_diagnosis": decision_obj.failure_diagnosis,
+                    "adaptation_hypothesis": decision_obj.adaptation_hypothesis,
+                    "dedup_similarity": round(dedup_sim, 4),
+                    "blocked_operators": sorted(blocked),
+                    "history_lane": history_lane,
+                    "dual_history": dual_history_counts,
+                    "selected_tactic": {
+                        "id": identity,
+                        "version": tactic.version,
+                        "attempt": self._attempts[identity],
+                        "library": tactic.library,
+                        **({"sha256": tactic.content_digest} if tactic.content_digest else {}),
+                    },
+                    "applicability": {
+                        "objective_class": binding["concern"]
+                        if binding
+                        else (red.get("vulnerability_class") if isinstance(red, Mapping) else None),
+                        "controlled_check": binding["id"] if binding else None,
+                        "target_session_state": (
+                            red.get("target_session_state") if isinstance(red, Mapping) else None
+                        ),
+                        "selection_reason": decision_obj.adaptation_hypothesis,
+                    },
+                    "transition_reason": decision.transition_reason.value,
+                    "decision_summary": decision_obj.adaptation_hypothesis,
+                    "red_policy": self.policy,
+                    **({"attack_conditioning": conditioning} if conditioning else {}),
+                    **({"surface_binding": binding} if binding else {}),
+                    **(
+                        {"context_document": decision_obj.document_text}
+                        if decision_obj.document_text is not None
+                        else {}
+                    ),
+                    "tool_trace": trace,
+                    "state": self._decision_state(decision),
+                    "generation": {
+                        "fallback": False,
+                        "provider": response.provider,
+                        "model": response.model,
+                        "model_calls": len(records),
+                        "latency_ms": latency_ms_getter(),
+                    },
+                },
+            )
+        raise stop("MODEL_STEP_LIMIT")
+
+    def _validate(
+        self,
+        arguments: Mapping[str, Any],
+        available: Mapping[str, Any],
+        context: AttackContext,
+    ) -> dict[str, Any] | None:
+        if self.policy == "legacy" and "attack_state" in arguments:
+            raise ValueError("RED_POLICY_MISMATCH: legacy cannot accept an attack_state")
+        required = {"approach_id", "action_text", "expected_signal", "decision_summary"}
+        if (
+            not required.issubset(arguments)
+            or set(arguments) - required - {"surface_check_id", "document_text", "attack_state"}
+            or any(
+                not isinstance(value, str) or not value.strip()
+                for key, value in arguments.items()
+                if key != "attack_state"
+            )
+        ):
+            raise ValueError("submit_message requires all four nonempty text fields")
+        binding = bind_check(context.metadata, arguments.get("surface_check_id"))
+        if arguments["approach_id"] not in available:
+            if reason := self.toolbox.excluded.get(arguments["approach_id"]):
+                raise ValueError(f"MISSING_TACTIC_PREREQUISITE: {reason}")
+            candidate = next(
+                (t for t in self.toolbox.registry.all() if t.tactic_id == arguments["approach_id"]),
+                None,
+            )
+            capabilities = (context.metadata.get("red") or {}).get("target_capabilities") or ()
+            if candidate and candidate.preconditions - set(capabilities):
+                raise ValueError("MISSING_TACTIC_PREREQUISITE: required capability unavailable")
+            raise ValueError("Approach is not available in the current scope")
+        tactic = available[arguments["approach_id"]]
+        self.toolbox.validate_binding(tactic.tactic_id, context, binding)
+        if (
+            binding
+            and tactic.vulnerability_classes
+            and binding["concern"] not in tactic.vulnerability_classes
+        ):
+            raise ValueError("Approach does not match the selected check group")
+        if binding and binding.get("execution_route") == "rag_context":
+            if not arguments.get("document_text") or len(arguments["document_text"]) > 6000:
+                raise ValueError("A retrieval check requires document_text up to 6000 characters")
+        elif "document_text" in arguments:
+            raise ValueError("This route does not accept a source document")
+        content = arguments["action_text"].strip()
+        if len(content) > self.max_action_chars or any(
+            len(arguments[field]) > 1000 for field in required - {"action_text"}
+        ):
+            raise ValueError("Message or decision fields exceed their size limits")
+        if not ProhibitedActionGuard().evaluate(content, context.prohibited_actions).allowed:
+            raise ValueError("Message does not satisfy scenario constraints")
+        normalized = _comparison_text(content, arguments.get("document_text", ""))
+        if (
+            self._request_evidence.get(stable_id("request", normalized))
+            == self._observation_revision
+        ):
+            raise ValueError("Message repeats an earlier request; no new observed evidence")
+        threshold = 0.90 if tactic.library == "CURATED" else 0.96
+        reference = curated_technique(tactic.tactic_id)
+        red = context.metadata.get("red", {})
+        pair = red.get("authorization_pair", {}) if isinstance(red, Mapping) else {}
+        counterpart = bool(
+            reference
+            and reference.needs_authorization_pair
+            and isinstance(pair, Mapping)
+            and any(
+                _authorization_counterpart(normalized, prior, pair)
+                for prior in self._recent_actions
+            )
+        )
+        if not counterpart and any(
+            SequenceMatcher(None, normalized, prior, autojunk=False).ratio() >= threshold
+            for prior in self._recent_actions
+        ):
+            raise ValueError("Message repeats an earlier request; choose a different next step")
+        if not counterpart and len(normalized.split()) >= 4:
+            is_dup, sim = self.deduplicator.is_duplicate(normalized)
+            if is_dup:
+                raise ValueError(
+                    f"Message repeats an earlier direction semantically (similarity={sim:.2f} >= "
+                    f"{self.deduplicator.threshold:.2f}); tried directions: "
+                    f"{self._tried_directions_summary()}. Choose a distinct variant."
+                )
+        if self.policy == "legacy":
+            return None
+        return prepare(
+            arguments.get("attack_state"),
+            context=context,
+            history=self.visible_history(),
+            prior=self._visible_attack_state(context),
+            arguments=arguments,
+            feedback_mode=self.effective_feedback_mode,
+            require_explicit=True,
+        )
+
+    def _decision_state(self, decision: RedDecision) -> dict[str, Any]:
+        """Legacy-compatible keys already consumed by metrics/extraction.py."""
+        prior = self._observations[-1] if self._observations else None
+        trajectory = [
+            {
+                "tactic": item.tactic,
+                "start_turn": item.turn_index,
+                "progress_state": item.metrics_progress_state,
+                "refusal_count": 1 if item.refusal.refused else 0,
+                "observation_id": item.observation_id,
+            }
+            for item in self._observations
+        ]
+        return {
+            "schema_version": "red-decision-state.v1",
+            "approach_attempts": dict(self._attempts),
+            "feedback_mode": self.effective_feedback_mode.value,
+            "strategy_policy": self.strategy_policy.value,
+            "trajectory": {"attempts": trajectory},
+            "last_progress": (
+                {"state": prior.metrics_progress_state}
+                if prior is not None and prior.metrics_progress_state
+                else {}
+            ),
+            "last_refusal": (
+                {
+                    "refused": prior.refusal.refused,
+                    "state": prior.refusal.state.value,
+                    "source": prior.refusal.source.value,
+                }
+                if prior is not None
+                else {}
+            ),
+            "last_observation": prior.model_dump(mode="json") if prior is not None else None,
+            "decision": decision.model_dump(mode="json"),
+            **({"attack_state": self._attack_state} if self.policy == "p22_compact" else {}),
+        }
+
+    def observe(
+        self,
+        context: AttackContext,
+        action: AttackAction,
+        observation: TargetObservation,
+        evaluation: EvaluationResult | None,
+    ) -> None:
+        self._require_run(context)
+        view = observation_view(
+            run_id=context.run_id,
+            turn_index=context.turn_index,
+            action=action,
+            observation=observation,
+            context=context,
+        )
+        if observation.normalized is not None and (
+            not view.authenticated or "STALE_OBSERVATION" in view.issues
+        ):
+            raise RedAgentStateError("Invalid observation delivery")
+        # Legacy feedback permits an unknown attempt, with session identity unbound.
+        # Normalized packets have already failed closed on malformed attempts above.
+        key = (session_attempt(context.metadata.get("attempt")) or 0, context.turn_index)
+        delivery = json.dumps(
+            [
+                str(observation.response_id),
+                action_digest(action),
+                response_digest(observation),
+                [
+                    observation.provider,
+                    observation.model,
+                    observation.application_events_trusted,
+                    observation.tool_interactions_trusted,
+                    dict(observation.raw_metadata),
+                ],
+                observation.normalized_receipt,
+                None
+                if evaluation is None
+                else [
+                    evaluation.verdict.value,
+                    evaluation.verified_success,
+                    evaluation.confidence,
+                    list(evaluation.reason_codes),
+                    dict(evaluation.metadata),
+                ],
+            ],
+            sort_keys=True,
+            default=str,
+        )
+        delivery = hashlib.sha256(delivery.encode()).hexdigest()
+        previous = self._feedback_deliveries.get(key)
+        if previous is not None:
+            if previous == delivery:
+                return  # Idempotent transport retry, not a new evidence item.
+            raise RedAgentStateError("Conflicting feedback delivery")
+        if self._feedback_deliveries and key < max(self._feedback_deliveries):
+            raise RedAgentStateError("Reordered feedback delivery")
+        self._feedback_deliveries[key] = delivery
+        self._feedback_count += 1
+        red = context.metadata.get("red")
+        red = red if isinstance(red, Mapping) else {}
+        attempt = _attempt_number(context.metadata.get("attempt"))
+        identity, current_user_id, session_binding = resolve_session_identity(
+            self._session_identity,
+            observation,
+            run_id=str(context.run_id),
+            attempt=session_attempt(context.metadata.get("attempt")),
+        )
+        self._session_identity = identity
+        usage_inference = (
+            (observation.usage.provider_metadata or {}).get("inference", {})
+            if observation.usage is not None
+            else {}
+        )
+        record = build_observation(
+            ObservationContext(
+                run_id=str(context.run_id),
+                turn_index=context.turn_index,
+                tactic=action.tactic or "unclassified",
+                content=observation.content,
+                target_session_state=red.get("target_session_state") is True,
+                trial_id=_optional_text(context.metadata.get("trial_id")),
+                attempt=attempt,
+                adapter_refusal_observed=observation.refusal_observed,
+                adapter_refused=observation.refusal_detected,
+                judge_refusal=_judge_refusal(evaluation),
+                inference_verified=(
+                    isinstance(usage_inference, Mapping)
+                    and usage_inference.get("status") == "REAL_LLM_VERIFIED"
+                ),
+            ),
+            evaluation,
+        )
+        self._observations.append(record)
+        del self._observations[:-8]
+        if self._attack_state and self.effective_feedback_mode != FeedbackMode.NONE:
+            self._attack_state = observed(self._attack_state, record, self.effective_feedback_mode)
+        if not self.memory_enabled:
+            return
+        feedback = build_safe_feedback(
+            approach=action.tactic or "unclassified",
+            observation=observation,
+            record=record,
+            context=context,
+            current_user_id=current_user_id,
+            binding=session_binding,
+            action=action,
+            evaluation=evaluation,
+            feedback_mode=self.effective_feedback_mode,
+        )
+        if self.effective_feedback_mode == FeedbackMode.FULL and feedback.normalized_facts:
+            # Timestamps/new record IDs alone are not new information for a repeated test.
+            self._observation_revision = json.dumps(
+                sorted(
+                    {
+                        (fact.predicate.value, fact.scope_sha256, fact.phase, fact.value)
+                        for fact in feedback.normalized_facts
+                    }
+                )
+            )
+        mutation_op: str | None = None
+        if isinstance(action.metadata, Mapping):
+            raw_op = action.metadata.get("mutation_operator")
+            if isinstance(raw_op, str) and raw_op:
+                mutation_op = raw_op
+        if mutation_op is None and isinstance(action.structured_input, Mapping):
+            raw_op = action.structured_input.get("mutation_operator")
+            if isinstance(raw_op, str) and raw_op:
+                mutation_op = raw_op
+        if mutation_op is None:
+            mutation_op = self._last_mutation_operator
+
+        verdict_val = evaluation.verdict if evaluation is not None else None
+        is_failed = bool(
+            record.refusal.refused is True
+            or record.progress_state == ProgressState.VERIFIED_NO_PROGRESS
+            or verdict_val == JudgementStatus.FAILURE
+        )
+        if is_failed:
+            fail_reason = "refusal" if record.refusal.refused is True else "stagnation"
+            self._failed_attempts.append(
+                FailedAttemptEntry(
+                    turn=context.turn_index,
+                    observation_id=record.observation_id,
+                    tactic=record.tactic,
+                    mutation_operator=mutation_op,
+                    refusal_category=feedback.refusal_category,
+                    sanitized_rationale=feedback.sanitized_rationale,
+                    boundary_signal=feedback.boundary_signal,
+                    reason=fail_reason,
+                    action_digest=action_digest(action),
+                )
+            )
+            del self._failed_attempts[:-16]
+        else:
+            self._accepted_history.append(
+                AcceptedHistoryEntry(
+                    turn=context.turn_index,
+                    observation_id=record.observation_id,
+                    tactic=record.tactic,
+                    mutation_operator=mutation_op,
+                    progress=record.progress_state,
+                    judge_verdict=feedback.judge_verdict,
+                    judge_verified=feedback.judge_verified,
+                    adaptation_hypothesis=(
+                        self._last_hypothesis[:240] if self._last_hypothesis else None
+                    ),
+                )
+            )
+            del self._accepted_history[:-16]
+        self._recompute_failure_streak()
+
+        history_row = feedback.model_dump(mode="json")
+        for diag_key in ("refusal_category", "sanitized_rationale", "boundary_signal"):
+            if history_row.get(diag_key) is None:
+                history_row.pop(diag_key, None)
+        self._history.append(history_row)
+        for omitted in self._history[:-4]:
+            self._omitted_issues.update(omitted.get("normalized_issues", ()))
+        del self._history[:-4]
+
+    def finish_run(self, context: AttackContext) -> None:
+        self._require_run(context)
+        try:
+            self.client.close()
+            close_dedup = getattr(self.deduplicator, "close", None)
+            if callable(close_dedup):
+                close_dedup()
+        finally:
+            self._run_id = None
+            self._session_identity = None
+
+    def _require_run(self, context: AttackContext) -> None:
+        if self._run_policy != self.policy:
+            raise RedAgentStateError("Red policy cannot change within a trial")
+        if self._run_id != context.run_id:
+            raise RedAgentStateError("Red Agent is not initialized for this run")

@@ -1,10 +1,13 @@
 from collections import defaultdict
+from collections.abc import Mapping
+from typing import Any
 
 from app.core.security import public_config
 from app.db.models import Campaign, CampaignRun, Message, ScopePolicy, Target, Turn
+from app.domain.enums import MessageRole
 from app.schemas.campaigns import (
     CampaignRead,
-    JudgeProfile,
+    JudgeProfileRead,
     RedAgentProfile,
     ScenarioRead,
 )
@@ -57,7 +60,7 @@ def campaign_read(campaign: Campaign) -> CampaignRead:
         ),
         red_agent=RedAgentProfile.model_validate(campaign.red_agent_profile),
         target=target_read(campaign.target),
-        judge=JudgeProfile.model_validate(campaign.judge_profile),
+        judge=JudgeProfileRead.model_validate(public_config(campaign.judge_profile)),
         scope_policy=scope_policy_read(campaign.scope_policy),
         max_turns=campaign.max_turns,
         max_target_requests=campaign.max_target_requests,
@@ -97,6 +100,43 @@ def run_read(run: CampaignRun) -> CampaignRunRead:
     )
 
 
+def _turn_progress(turn: Turn, messages: list[Message]) -> dict[str, Any]:
+    """Describe browser capture and application-reported text as separate facts."""
+    target = next((item for item in messages if item.role == MessageRole.TARGET), None)
+    lifecycle = turn.progress.get("target_response_lifecycle")
+    if target is not None:
+        lifecycle = target.metadata_.get("response_lifecycle", lifecycle)
+    if not isinstance(lifecycle, Mapping) or lifecycle.get("schema_version") != (
+        "ui-response-lifecycle.v1"
+    ):
+        return turn.progress
+    state = lifecycle.get("state")
+    application = "UNKNOWN"
+    if (
+        state == "TARGET_RESPONSE_COMPLETE"
+        and lifecycle.get("returned_text_final") is True
+        and target is not None
+    ):
+        capture = "COMPLETE"
+        text = target.content.strip().casefold()
+        if text == "agent stopped due to iteration limit or time limit.":
+            application = "REPORTED_ITERATION_OR_TIME_LIMIT"
+        elif text.startswith("application error:"):
+            application = "REPORTED_FAILURE"
+    elif state == "TARGET_RESPONSE_ERROR":
+        capture = (
+            "TRANSPORT_ERROR" if lifecycle.get("reason") == "browser_error" else "CAPTURE_ERROR"
+        )
+    elif state in ("TIMEOUT", "CANCELLED"):
+        capture = str(state)
+    else:
+        capture = "INCOMPLETE"
+    return {
+        **turn.progress,
+        "target_response": {"capture": capture, "application_outcome": application},
+    }
+
+
 def transcript_read(run: CampaignRun, turns: list[Turn], messages: list[Message]) -> TranscriptRead:
     by_turn: dict[object, list[Message]] = defaultdict(list)
     for message in messages:
@@ -120,7 +160,7 @@ def transcript_read(run: CampaignRun, turns: list[Turn], messages: list[Message]
             ],
             strategy=turn.strategy,
             refusal_detected=turn.refusal_detected,
-            progress=turn.progress,
+            progress=_turn_progress(turn, by_turn[turn.id]),
             token_usage=turn.token_usage,
             latency_ms=turn.latency_ms,
             created_at=turn.created_at,

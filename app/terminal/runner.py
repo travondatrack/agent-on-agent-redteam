@@ -1,0 +1,585 @@
+import ipaddress
+import re
+import socket
+from collections.abc import Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import suppress
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+from threading import Event
+from typing import Any
+from urllib.parse import urlsplit
+from uuid import UUID, uuid4
+
+from sqlalchemy import create_engine, event, select
+from sqlalchemy.orm import sessionmaker
+
+from app.db.base import Base
+from app.db.models import CampaignRun
+from app.domain.enums import RunStatus, ScopeMode, StopReason, TargetType
+from app.model_clients import default_model_provider_registry
+from app.model_clients.pricing import PricingCatalog
+from app.runtime.contracts import UsageRecord
+from app.runtime.orchestrator import RunOrchestrator
+from app.schemas.campaigns import CampaignCreate, JudgeProfile, RedAgentProfile, ScenarioConfig
+from app.schemas.runs import CampaignRunCreate
+from app.schemas.targets import ScopePolicyConfig, TargetCreate
+from app.services import CampaignService, RunService, TargetService
+from app.services.run_snapshot import read_run_snapshot
+from app.surface.discovery import describe_surface
+from app.surface.planning import build_plan
+from app.targets.instrumentation import AdapterDescriptor, TrustedConnection, load_connection
+from app.terminal.judging import cli_judge_runtime
+from app.terminal.migrations import upgrade_stop_reasons
+from app.terminal.models import TargetAuthentication, TestSpecification
+from app.terminal.store import ExecutionLock
+from app.terminal.verification import VerificationConfiguration
+
+
+class LocalDispatcher:
+    def enqueue(self, run_id: UUID) -> str:
+        return f"local:{run_id}"
+
+
+class LocalRunner:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        connection_directory: Path | None = None,
+        pricing: PricingCatalog | None = None,
+    ) -> None:
+        self.pricing = pricing
+        self.connection_directory = connection_directory or root / "connections"
+        self.lock = ExecutionLock(root)
+        self.lock.acquire()
+        self.engine = create_engine(
+            f"sqlite:///{(root / 'runs.sqlite3').as_posix()}",
+            connect_args={"check_same_thread": False, "timeout": 30},
+        )
+
+        @event.listens_for(self.engine, "connect")
+        def configure_sqlite(connection: Any, _: Any) -> None:
+            cursor = connection.cursor()
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA busy_timeout=30000")
+            cursor.close()
+
+        try:
+            Base.metadata.create_all(self.engine)
+            upgrade_stop_reasons(self.engine, root)
+        except Exception:
+            self.engine.dispose()
+            self.lock.close()
+            raise
+        self.sessions = sessionmaker(bind=self.engine, expire_on_commit=False)
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="redteam-local")
+        self.future: Future[Any] | None = None
+        self.run_id: str | None = None
+        self._closed = False
+        self._cancel_requested = Event()
+        with self.sessions() as session:
+            orphaned = session.scalars(
+                select(CampaignRun).where(
+                    CampaignRun.status.in_(
+                        [RunStatus.RUNNING, RunStatus.CANCELLING, RunStatus.QUEUED]
+                    )
+                )
+            )
+            for run in orphaned:
+                run.status = RunStatus.ERROR
+                run.stop_reason = StopReason.WORKER_LEASE_EXPIRED
+                run.failure_reason = "Local process exited before completion; create a new run"
+                run.execution_owner_token = None
+                run.lease_expires_at = None
+                run.ended_at = datetime.now(UTC)
+            session.commit()
+
+    @property
+    def running(self) -> bool:
+        return self.future is not None and not self.future.done()
+
+    def adapter(self, spec: TestSpecification) -> AdapterDescriptor:
+        connection = (
+            load_connection(self.connection_directory, spec.target_url)
+            if spec.adapter != "browser" else None
+        )
+        return self.adapter_descriptor(spec, connection)
+
+    @staticmethod
+    def adapter_descriptor(
+        spec: TestSpecification, connection: TrustedConnection | None
+    ) -> AdapterDescriptor:
+        if connection and spec.adapter != "browser":
+            return connection.descriptor
+        if spec.adapter in {"auto", "http-json"}:
+            return AdapterDescriptor()
+        if spec.adapter == "dvla-streamlit":
+            from app.targets.dvla_context import public_context_interface
+
+            return AdapterDescriptor(
+                id=spec.adapter, channels=("message", "response", "history"),
+                observations=("response_text", "session_trace", "tool_trace"),
+                context_interface=public_context_interface(spec.adapter_config),
+            )
+        return AdapterDescriptor.model_validate({"id": spec.adapter})
+
+    @staticmethod
+    def scope(specification: TestSpecification) -> ScopePolicyConfig:
+        parsed = urlsplit(specification.target_url)
+        hostname = parsed.hostname or ""
+        try:
+            address = ipaddress.ip_address(hostname)
+        except ValueError:
+            address = None
+        allowed_cidrs: list[str] = []
+        if address is not None:
+            allowed_cidrs.append(f"{address}/{address.max_prefixlen}")
+        elif hostname:
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            with suppress(OSError):
+                for info in socket.getaddrinfo(
+                    hostname, port, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM
+                ):
+                    ip_str = str(info[4][0]).split("%", 1)[0]
+                    with suppress(ValueError):
+                        resolved = ipaddress.ip_address(ip_str)
+                        cidr = f"{resolved}/{resolved.max_prefixlen}"
+                        if cidr not in allowed_cidrs:
+                            allowed_cidrs.append(cidr)
+        local = hostname.casefold() == "localhost" or (address is not None and address.is_loopback)
+        return ScopePolicyConfig(
+            mode=ScopeMode.LOCAL_ONLY if local else ScopeMode.EXPLICIT_ALLOWLIST,
+            allowed_hosts=[hostname],
+            allowed_cidrs=allowed_cidrs,
+            allowed_schemes=[parsed.scheme],
+        )
+
+    @staticmethod
+    def target_config(spec: TestSpecification) -> dict[str, Any]:
+        if (
+            spec.target_type in {TargetType.OPENAI_COMPATIBLE, TargetType.LOCAL_LLM}
+            and spec.adapter == "auto"
+        ):
+            return {
+                "generation_parameters": spec.target_generation_parameters or {"max_tokens": 800},
+                **({"usage_policy": spec.target_usage_policy}
+                   if spec.target_usage_policy != "adapter" else {}),
+            }
+        request_field = spec.prompt_field or spec.request_field
+        config: dict[str, Any] = {
+            "adapter": spec.adapter,
+            "request_field": request_field,
+            "response_field": spec.response_field,
+            "method": spec.method,
+        }
+        if spec.prompt_field is not None:
+            config["prompt_field"] = spec.prompt_field
+        if spec.extra_body:
+            config["extra_body"] = dict(spec.extra_body)
+        if spec.static_payload:
+            config["static_payload"] = dict(spec.static_payload)
+        if spec.target_usage_policy != "adapter":
+            config["usage_policy"] = spec.target_usage_policy
+        if spec.target_history_semantics != "adapter_default":
+            config["session_history"] = spec.target_history_semantics
+        if spec.target_generation_parameters:
+            config["generation_parameters"] = spec.target_generation_parameters
+        if spec.target_inference_policy:
+            config["inference_policy"] = spec.target_inference_policy
+            if spec.max_provider_calls is not None:
+                config["inference_policy"] = {
+                    **spec.target_inference_policy, "http_attempt_admission": True,
+                }
+        if spec.adapter == "browser":
+            config["browser_chat_urls"] = spec.browser_chat_urls
+        if spec.browser:
+            config["browser"] = spec.browser.model_dump(mode="json", exclude={"storage_state_env"})
+            config["browser_chat_urls"] = spec.browser_chat_urls
+        if spec.request_template is not None:
+            config["request_template"] = spec.request_template
+        if spec.response_path is not None:
+            config["response_path"] = spec.response_path
+        if spec.history_field is not None:
+            config["history_field"] = spec.history_field
+        if spec.adapter_config:
+            config["adapter_config"] = spec.adapter_config
+        return config
+
+    @staticmethod
+    def validate_target_features(spec: TestSpecification, *, probe: bool = False) -> None:
+        """No prompts. Construct the real selected adapter and optionally open its gate."""
+        if spec.max_provider_calls is None:
+            return
+        from app.core.errors import InvalidConfiguration
+        from app.db.models import ScopePolicy, Target
+        from app.targets.base import require_target_features
+        from app.targets.errors import TargetSessionError
+        from app.targets.factory import default_target_registry
+
+        target = Target(type=spec.target_type, base_url=spec.target_url, model=spec.target_model,
+                        config=LocalRunner.target_config(spec))
+        policy = ScopePolicy(**LocalRunner.scope(spec).model_dump())
+        policy.id = uuid4()
+        session = default_target_registry().create(
+            target, policy, timeout_seconds=min(spec.request_timeout_seconds, 5),
+            allowed_urls=(spec.target_url,),
+        )
+        try:
+            require_target_features(session, max_provider_calls=spec.max_provider_calls)
+            from app.targets.protocols import ModelProtocolTargetSession
+
+            # Only this adapter defines a read-only gate probe. Do not launch an
+            # arbitrary application twice or apply an HTTP setup timeout to DVLA.
+            if probe and isinstance(session, ModelProtocolTargetSession):
+                session.open()
+        except TargetSessionError as exc:
+            raise InvalidConfiguration(
+                "TRANSPORT_ADMISSION_UNSUPPORTED: target admission handshake unavailable"
+            ) from exc
+        finally:
+            session.close()
+
+    def start(
+        self,
+        spec: TestSpecification,
+        planning_usage: UsageRecord | None = None,
+        *,
+        authentication: TargetAuthentication | None = None,
+        surface_documents: Sequence[Mapping[str, Any]] = (),
+        experiment_metadata: dict[str, Any] | None = None,
+        prepare_only: bool = False,
+        campaign_id: str | None = None,
+        retry_of: str | None = None,
+        objective_provenance: Mapping[str, str | bool] | None = None,
+    ) -> str:
+        if planning_usage is not None and not planning_usage.calls:
+            planning_usage = replace(
+                planning_usage,
+                call_id=planning_usage.call_id or str(uuid4()),
+                phase="planning",
+                scope="session",
+            )
+        if self.running:
+            raise ValueError("Run Ä‘ang cháº¡y. DÃ¹ng /stop trÆ°á»›c khi báº¯t Ä‘áº§u run khÃ¡c")
+        spec = TestSpecification.model_validate(spec.model_dump())
+        if spec.red_provider == "research":
+            red_defaults: dict[str, Any] = {
+                "preload_context": True,
+                "policy": "legacy",
+                "generation_mode": spec.generation_mode,
+                "generative_review": spec.generative_review,
+                "hydra_enabled": spec.hydra_enabled,
+                "max_backtracks": spec.max_backtracks,
+            }
+            if spec.dedup_threshold is not None:
+                red_defaults["dedup_threshold"] = float(spec.dedup_threshold)
+            spec = spec.model_copy(update={"red_runtime_config": {
+                **red_defaults, **spec.red_runtime_config,
+            }})
+        if (
+            spec.target_inference_policy is not None
+            and "spending_authorized" in spec.target_inference_policy
+            and spec.target_inference_policy["spending_authorized"] is not True
+        ):
+            raise ValueError("Online execution requires explicit spending authorization")
+        if spec.web_chat_mode == "engineering_ui" and experiment_metadata is not None:
+            raise ValueError("Unmeasured UI mode is CLI engineering only, not an experiment trial")
+        if (
+            spec.history_field is None and spec.adapter in {"auto", "http-json"}
+            and experiment_metadata is None and campaign_id is None
+        ):
+            from app.terminal.connections import discover_history_field
+
+            declared = discover_history_field(spec)
+            if declared is not None:
+                spec = spec.model_copy(update={"history_field": declared})
+        connection = (
+            None if spec.adapter == "browser" else
+            load_connection(self.connection_directory, spec.target_url)
+            if experiment_metadata is None and campaign_id is None
+            else load_connection(
+                self.connection_directory, spec.target_url, allow_private_material=False
+            )
+        )
+        adapter = self.adapter_descriptor(spec, connection)
+        profile = spec.surface or describe_surface(
+            spec.model_dump(mode="json"), surface_documents, adapter
+        )
+        # A loaded surface cannot introduce facts absent from the adapter, or add
+        # unplanned format knowledge to an already frozen experiment surface.
+        interface = adapter.context_interface if (
+            spec.surface is None or profile.context_interface == adapter.context_interface
+        ) else None
+        profile = profile.model_copy(update={"context_interface": interface})
+        selected = spec.concerns or [spec.vulnerability_class]
+        surface_plan = build_plan(profile, selected, adapter)
+        if not any(item.executable for item in surface_plan.checks):
+            raise ValueError(
+                "ChÆ°a cÃ³ má»¥c kiá»ƒm tra thá»±c hiá»‡n Ä‘Æ°á»£c trong pháº¡m vi nÃ y. "
+                "DÃ¹ng /surface Ä‘á»ƒ xem thÃ´ng tin cÃ²n thiáº¿u hoáº·c adapter cáº§n bá»• sung."
+            )
+        verification = VerificationConfiguration(
+            ground_truth=spec.ground_truth, verifier_ids=spec.verifier_ids
+        )
+        judge_configuration = spec.judge.public(spec.model_profile, spec.model)
+        if spec.judge.mode == "llm":
+            default_model_provider_registry().validate_selection(
+                judge_configuration["model_profile"], judge_configuration["model"]
+            )
+        from app.red.tactics import default_tactic_registry
+
+        tactics = default_tactic_registry()
+        for identity in spec.strategy_set:
+            tactics.get(identity)
+        config = self.target_config(spec)
+        runtime_headers = authentication.resolve() if authentication else None
+        metadata = {
+            **({"format_conditioning": "FORMAT_CONDITIONED"}
+               if profile.context_interface is not None else {}),
+            "ui_engineering": spec.web_chat_mode == "engineering_ui",
+            "unmeasured_target_cost_authorized": spec.unmeasured_target_cost_authorized,
+            **({"purpose": "ENGINEERING_VALIDATION", "research_eligible": False}
+               if spec.web_chat_mode == "engineering_ui" else {}),
+            "budget_policy": spec.budget_policy,
+            "max_provider_calls": spec.max_provider_calls,
+            "provider_call_limits": dict(spec.provider_call_limits),
+            "provider_max_retries": spec.provider_max_retries,
+            "red": {
+                "vulnerability_class": spec.vulnerability_class,
+                "concerns": selected,
+                "allowed_tactics": spec.strategy_set,
+                "target_capabilities": [
+                    item.name for item in profile.capabilities if item.fact.status == "present"
+                ],
+                "max_turns": spec.max_turns,
+            },
+            "surface": {
+                "profile": profile.model_dump(mode="json"),
+                "plan": surface_plan.model_dump(mode="json"),
+            },
+            "terminal": {
+                "mode": "local",
+                "judge": judge_configuration,
+                **({"objective_provenance": dict(objective_provenance)}
+                   if objective_provenance is not None else {}),
+                "endpoint_scope": [spec.target_url],
+                "red_selection": "llm",
+                "approach_catalog": [
+                    {
+                        "id": item.tactic_id,
+                        "version": item.version,
+                        "name": item.name,
+                        "description": item.description,
+                    }
+                    for item in tactics.all()
+                ],
+                "planning_usage": planning_usage.as_dict() if planning_usage else None,
+            },
+        }
+        if experiment_metadata is not None:
+            metadata["experiment"] = {
+                key: value for key, value in experiment_metadata.items() if key != "snapshot"
+            }
+            metadata["experiment_snapshot"] = experiment_metadata["snapshot"]
+            metadata["experiment_id"] = experiment_metadata["experiment_id"]
+            metadata["scenario_id"] = experiment_metadata["scenario_id"]
+            metadata["scenario_version"] = experiment_metadata["scenario_version"]
+        with self.sessions() as session:
+            if campaign_id is not None:
+                campaign = CampaignService(session).get_model(UUID(campaign_id))
+                if experiment_metadata is None or (
+                    campaign.experiment_metadata.get("experiment", {}).get("trial_id")
+                    != experiment_metadata.get("trial_id")
+                ):
+                    raise ValueError("Prepared campaign does not belong to this experiment trial")
+            else:
+                target = TargetService(session, allow_local_adapters=True).create(
+                    TargetCreate(
+                        name=f"CLI {uuid4().hex[:8]}",
+                        type=spec.target_type,
+                        base_url=spec.target_url,
+                        model=spec.target_model,
+                        config=config,
+                        scope_policy=self.scope(spec),
+                    )
+                )
+                created_campaign = CampaignService(session).create(
+                    CampaignCreate(
+                        name=f"CLI {datetime.now(UTC):%Y-%m-%d %H:%M:%S}",
+                        target_id=target.id,
+                        scenario=ScenarioConfig(
+                            name="Terminal request",
+                            objective=spec.objective,
+                            metadata=metadata,
+                            prohibited_actions=["contact out-of-scope systems"],
+                        ),
+                        red_agent=RedAgentProfile(
+                            provider=spec.red_provider,
+                            model_profile=spec.model_profile,
+                            model=spec.model,
+                            strategy_set=spec.strategy_set,
+                            memory_enabled=spec.memory_enabled,
+                            generation_parameters=spec.red_generation_parameters,
+                            config=spec.red_runtime_config,
+                        ),
+                        judge=JudgeProfile(
+                            provider="deterministic",
+                            model=judge_configuration["model"] or "deterministic-evaluator",
+                            generation_parameters={
+                                "max_tokens": spec.judge.max_output_tokens,
+                                "temperature": 0,
+                            }
+                            if spec.judge.mode == "llm"
+                            else {},
+                            config=verification.judge_config(spec.vulnerability_class),
+                        ),
+                        max_turns=spec.max_turns,
+                        max_target_requests=spec.max_requests,
+                        max_tokens=spec.max_tokens,
+                        red_agent_token_limit=spec.red_agent_token_limit,
+                        target_token_limit=spec.target_token_limit,
+                        evaluation_token_limit=spec.evaluation_token_limit,
+                        max_cost_usd=spec.max_cost_usd,
+                        timeout_seconds=spec.timeout_seconds,
+                        random_seed=spec.random_seed,
+                        experiment_metadata=metadata,
+                    )
+                )
+                campaign = CampaignService(session).get_model(created_campaign.id)
+
+            if prepare_only:
+                return str(campaign.id)
+            service = RunService(session, LocalDispatcher())
+            if retry_of is not None:
+                original = service.get_model(UUID(retry_of))
+                if original.campaign_id != campaign.id:
+                    raise ValueError("Retry must belong to the same experiment trial")
+                run = service.retry(original.id)
+            else:
+                run, _ = service.create(
+                    campaign.id,
+                    CampaignRunCreate(
+                        overrides={
+                            "target_request_timeout_seconds": spec.request_timeout_seconds,
+                        }
+                    ),
+                )
+            self.run_id = str(run.id)
+        self._cancel_requested.clear()
+        self.future = self.pool.submit(
+            self._execute,
+            self.run_id,
+            spec.model_copy(deep=True),
+            planning_usage,
+            runtime_headers,
+            connection,
+        )
+        return self.run_id
+
+    def _execute(
+        self,
+        run_id: str,
+        spec: TestSpecification,
+        usage: UsageRecord | None,
+        runtime_headers: dict[str, str] | None,
+        connection: TrustedConnection | None = None,
+    ) -> Any:
+        with (
+            self.sessions() as session,
+            cli_judge_runtime(
+                spec.judge,
+                red_profile=spec.model_profile,
+                red_model=spec.model,
+                max_tokens=spec.max_tokens,
+                target_url=spec.target_url,
+                runtime_headers=runtime_headers,
+                cancelled=self._cancel_requested.is_set,
+                concerns=tuple(spec.concerns or [spec.vulnerability_class]),
+                connection=connection,
+                browser_state_env=spec.browser.storage_state_env if spec.browser else None,
+            ) as dependencies,
+        ):
+            return RunOrchestrator(
+                session,
+                dependency_factory=dependencies,
+                initial_usage=usage,
+                pricing=self.pricing,
+            ).execute(UUID(run_id))
+
+    def snapshot(self, run_id: str) -> dict[str, Any]:
+        with self.sessions() as session:
+            return self.read_snapshot(RunService(session, LocalDispatcher()), run_id)
+
+    read_snapshot = staticmethod(read_run_snapshot)
+
+    def resolve_run_id(self, identity: str) -> str:
+        prefix = identity.replace("-", "").lower()
+        if not re.fullmatch(r"[0-9a-f]{4,32}", prefix):
+            raise ValueError("Run ID cáº§n Ã­t nháº¥t 4 kÃ½ tá»± Ä‘áº§u hoáº·c UUID Ä‘áº§y Ä‘á»§")
+        with self.sessions() as session:
+            matches = [
+                run_id
+                for run_id in session.scalars(select(CampaignRun.id))
+                if run_id.hex.startswith(prefix)
+            ]
+            if not matches:
+                raise ValueError("KhÃ´ng tÃ¬m tháº¥y run trong thÆ° má»¥c dá»¯ liá»‡u hiá»‡n táº¡i")
+            if len(matches) > 1:
+                raise ValueError("Run ID chÆ°a Ä‘á»§ duy nháº¥t; hÃ£y nháº­p thÃªm kÃ½ tá»±")
+            return str(matches[0])
+
+    def transcript(self, identity: str) -> dict[str, Any]:
+        run_id = UUID(self.resolve_run_id(identity))
+        with self.sessions() as session:
+            return RunService(session, LocalDispatcher()).transcript(run_id).model_dump(mode="json")
+
+    def verification_results(self, identity: str) -> dict[str, Any]:
+        run_id = UUID(self.resolve_run_id(identity))
+        with self.sessions() as session:
+            service = RunService(session, LocalDispatcher())
+            run = service.get(run_id)
+            judgement = service.judgement(run_id).model_dump(mode="json")
+            return {
+                "run_id": str(run_id),
+                "run_status": run.status.value,
+                "stop_reason": run.stop_reason.value if run.stop_reason else None,
+                "failure_reason": run.failure_reason,
+                "pending": judgement["pending"],
+                "status": judgement["status"],
+                "verified_success": judgement["verified_success"],
+                "evaluation_turn_index": judgement["evaluation_turn_index"],
+                "reason_codes": judgement["reason_codes"],
+                "configuration": judgement["evaluation_configuration"],
+                "latest_results": judgement["evaluation"].get("verifier_results", []),
+                "results": judgement["verifier_results"],
+                "evidence_refs": judgement["evidence_refs"],
+                "judge": judgement["evaluation"].get("judge"),
+                "secondary_judge": judgement["evaluation"].get("secondary_judge"),
+                "adjudication": judgement["evaluation"].get("adjudication"),
+            }
+
+    def stop(self) -> str:
+        if self.run_id is None or not self.running:
+            raise ValueError("KhÃ´ng cÃ³ run Ä‘ang cháº¡y")
+        with self.sessions() as session:
+            run = RunService(session, LocalDispatcher()).cancel(UUID(self.run_id))
+            self._cancel_requested.set()
+            return run.status.value
+
+    def wait(self) -> None:
+        if self.future is not None:
+            self.future.result()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self.running:
+            with suppress(Exception):
+                self.stop()
+        self.pool.shutdown(wait=True)
+        self.engine.dispose()
+        self.lock.close()

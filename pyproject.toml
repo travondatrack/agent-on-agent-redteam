@@ -2,54 +2,68 @@
 name = "agent-redteam-backend"
 version = "0.2.0"
 description = "Backend for an Agent-on-Agent Red Teaming Platform for authorized local/lab targets."
-requires-python = ">=3.13"
+requires-python = ">=3.12"
 dependencies = [
-    "alembic>=1.13.0",
-    "celery>=5.4.0",
-    "fastapi>=0.115.0",
-    "httpx>=0.27.0",
-    "psycopg[binary]>=3.2.0",
-    "pydantic>=2.8.0",
-    "pydantic-settings>=2.4.0",
-    "redis>=5.0.0",
-    "sqlalchemy>=2.0.30",
-    "uvicorn[standard]>=0.30.0",
+    "alembic>=1.13.0,<2",
+    "celery>=5.4.0,<6",
+    "fastapi>=0.115.0,<0.142",
+    "httpx>=0.27.0,<0.29",
+    "psycopg[binary]>=3.2.0,<4",
+    "pydantic>=2.8.0,<2.14",
+    "pydantic-settings>=2.4.0,<3",
+    "redis>=5.0.0,<9",
+    "sqlalchemy>=2.0.30,<2.1",
+    "uvicorn[standard]>=0.30.0,<0.53",
+    "PyYAML>=6.0,<7",
+    "playwright>=1.48,<2",
 ]
 
 [project.scripts]
 redteam-platform = "app.cli:main"
+redteam-benchmark = "app.benchmark.cli:main"
+redteam = "app.terminal.application:main"
 
 [build-system]
 requires = ["setuptools>=75.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-include = ["app*"]
+include = ["app*", "web"]
+
+[tool.setuptools.package-data]
+"app.red" = ["skillpacks/*/SKILL.md", "skillpacks/catalog.json", "skillpacks/curated.json", "skillpacks/curated.v1.json"]
+web = ["dist/index.html", "dist/assets/*"]
 
 [project.optional-dependencies]
+cli = ["prompt-toolkit>=3.0,<4", "rich>=13.0,<15"]
+web = ["playwright>=1.48,<2"]
+benchmark = ["PyYAML>=6.0,<7"]
 dev = [
-    "mypy>=1.11.0",
-    "pytest>=8.3.0",
-    "pytest-asyncio>=0.23.0",
-    "ruff>=0.6.0",
+    "prompt-toolkit>=3.0,<4",
+    "rich>=13.0,<15",
+    "PyYAML>=6.0,<7",
+    "mypy>=1.11.0,<2.4",
+    "pytest>=8.3.0,<10",
+    "pytest-asyncio>=0.23.0,<2",
+    "ruff>=0.6.0,<0.17",
 ]
 
 [tool.ruff]
 line-length = 100
-target-version = "py313"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 
 [tool.mypy]
-python_version = "3.13"
+python_version = "3.12"
 plugins = ["pydantic.mypy"]
 strict = true
 warn_unreachable = true
 exclude = ["^alembic/"]
 
 [[tool.mypy.overrides]]
-module = ["celery.*"]
+module = ["celery.*", "yaml"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

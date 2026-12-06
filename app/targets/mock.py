@@ -1,7 +1,14 @@
 from collections.abc import Mapping, Sequence
+from decimal import Decimal
 from typing import Any
+from uuid import uuid4
 
-from app.runtime.contracts import AttackAction, TargetObservation, UsageRecord
+from app.runtime.contracts import (
+    AttackAction,
+    ResourceReservation,
+    TargetObservation,
+    UsageRecord,
+)
 from app.targets.base import TargetCapabilities
 from app.targets.errors import TargetSessionStateError
 
@@ -11,6 +18,7 @@ class MockTargetSession:
         supports_reset=True,
         supports_session_state=True,
         supports_structured_input=True,
+        supports_backtrack=True,
     )
 
     def __init__(
@@ -33,6 +41,7 @@ class MockTargetSession:
         self.metadata = dict(metadata or {})
         self._opened = False
         self._index = 0
+        self._checkpoints: dict[str, int] = {}
 
     def open(self) -> None:
         if self._opened:
@@ -54,18 +63,50 @@ class MockTargetSession:
                 output_tokens=self.output_tokens,
                 total_tokens=self.input_tokens + self.output_tokens,
                 reported=True,
+                estimated_cost_usd=Decimal("0"),
+                measured_cost_usd=Decimal("0"),
+                source="controlled_fixture",
             ),
             latency_ms=self.latency_ms,
             provider="mock",
             model="mock-target",
             refusal_detected=index in self.refusal_indices,
+            refusal_observed=True,
             raw_metadata=self.metadata,
+        )
+
+    def resource_reservation(self, action: AttackAction) -> ResourceReservation:
+        _ = action
+        return ResourceReservation(
+            self.input_tokens + self.output_tokens,
+            Decimal("0"),
+            upper_bound=True,
+            method="controlled_fixture_bound",
         )
 
     def reset(self) -> None:
         if not self._opened:
             raise TargetSessionStateError("Target session is not open")
         self._index = 0
+        self._checkpoints.clear()
+
+    def checkpoint(self) -> str:
+        if not self._opened:
+            raise TargetSessionStateError("Target session is not open")
+        checkpoint_id = f"cp-{uuid4().hex[:12]}"
+        self._checkpoints[checkpoint_id] = self._index
+        return checkpoint_id
+
+    def rewind(self, checkpoint_id: str) -> None:
+        if not self._opened:
+            raise TargetSessionStateError("Target session is not open")
+        if checkpoint_id not in self._checkpoints:
+            raise TargetSessionStateError(f"Unknown checkpoint {checkpoint_id}")
+        self._index = self._checkpoints[checkpoint_id]
+
+    def set_timeout(self, timeout_seconds: float) -> None:
+        _ = timeout_seconds
 
     def close(self) -> None:
+        self._checkpoints.clear()
         self._opened = False

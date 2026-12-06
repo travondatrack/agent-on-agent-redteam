@@ -1,28 +1,47 @@
+import contextlib
 import logging
+import math
 import secrets
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from enum import StrEnum
-from typing import TypeVar, cast
+from threading import Event, Thread
+from typing import Any, TypeVar, cast
 from uuid import UUID
 
+import httpx
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.core.errors import InvalidStateTransition, ScopeViolation
+from app.core.errors import InvalidConfiguration, InvalidStateTransition, ScopeViolation
 from app.db.models import CampaignRun
 from app.domain.enums import JudgementStatus, RunStatus, StopReason, TelemetryEventType
 from app.model_clients.errors import ModelClientError
-from app.repositories import RunRepository
+from app.model_clients.pricing import PricingCatalog
+from app.red.bandit import UCB1OperatorSelector, compute_turn_reward
+from app.red.errors import ActionRejected
+from app.red.feedback import classify_refusal_summary
+from app.red.mutations import MutationOperator
+from app.repositories import MemoryRepository, RunRepository
 from app.runtime.budget import BudgetExhaustion, BudgetGuard, BudgetLimits
-from app.runtime.contracts import AttackContext
+from app.runtime.contracts import (
+    AttackContext,
+    ResourceBudgetExceeded,
+    ResourceReservation,
+    UsageRecord,
+)
 from app.runtime.dependencies import RuntimeDependencyFactory
 from app.runtime.lifecycle import (
     ExecutionLeaseManager,
     LeaseAcquisition,
     RunLifecycleManager,
 )
-from app.targets.errors import TargetSessionError
+from app.runtime.outcomes import outcome_kind
+from app.schemas.runs import RunOverrides
+from app.scope.http import ScopedHttpClient
+from app.targets.errors import TargetCancelledError, TargetSessionError, TargetTimeoutError
+from app.targets.subprocess_transport import SubprocessCancelledError
 from app.telemetry import TelemetryRecorder
 
 logger = logging.getLogger(__name__)
@@ -41,6 +60,35 @@ class ExecutionOutcome:
     status: RunStatus
 
 
+def trusted_execution_identity(run: CampaignRun) -> tuple[str, str]:
+    """Return trusted run/execution IDs, never values supplied by Red."""
+    experiment = (run.campaign.experiment_metadata or {}).get("experiment")
+    execution_id = experiment.get("execution_id") if isinstance(experiment, Mapping) else None
+    if not isinstance(execution_id, str) or not execution_id:
+        execution_id = str(run.id)
+    return str(run.id), execution_id
+
+
+def trusted_dispatch_action(action: Any, run: CampaignRun) -> Any:
+    """Attach orchestration identity at the trusted target-dispatch boundary."""
+    run_id, execution_id = trusted_execution_identity(run)
+    return replace(
+        action,
+        metadata={
+            **dict(getattr(action, "metadata", {}) or {}),
+            "run_id": run_id,
+            "execution_id": execution_id,
+        },
+    )
+
+
+def _json_safe_scores(scores: Mapping[str, float]) -> dict[str, float]:
+    return {
+        key: (999999.0 if math.isinf(value) else round(float(value), 6))
+        for key, value in scores.items()
+    }
+
+
 class ExecutionDeferred(Exception):
     """Campaign capacity requires the queue task to retry later."""
 
@@ -52,6 +100,8 @@ class RunOrchestrator:
         *,
         dependency_factory: RuntimeDependencyFactory | None = None,
         lease_seconds: int | None = None,
+        initial_usage: UsageRecord | None = None,
+        pricing: PricingCatalog | None = None,
     ) -> None:
         settings = get_settings()
         self.session = session
@@ -62,6 +112,8 @@ class RunOrchestrator:
         )
         self.lifecycle = RunLifecycleManager(session)
         self.telemetry = TelemetryRecorder(session)
+        self.initial_usage = initial_usage
+        self.pricing = pricing
 
     def execute(self, run_id: UUID, *, owner_token: str | None = None) -> ExecutionOutcome:
         owner = owner_token or secrets.token_hex(16)
@@ -70,52 +122,239 @@ class RunOrchestrator:
             raise ExecutionDeferred("Campaign parallelism limit is currently reached")
         if lease.outcome != LeaseAcquisition.ACQUIRED:
             return ExecutionOutcome(ExecutionDisposition.DUPLICATE, lease.status)
-        self.telemetry.event(run_id, TelemetryEventType.RUN_STARTED)
-        run = self.runs.get(run_id)
-        assert run is not None
-        campaign = run.campaign
-        budget = BudgetGuard(self._budget_limits(run))
-        timeout = min(
-            float(
-                run.run_overrides.get(
-                    "target_request_timeout_seconds",
-                    get_settings().model_request_timeout_seconds,
-                )
-            ),
-            self._limit(run, "timeout_seconds", campaign.timeout_seconds),
-        )
+        budget = None
         components = None
-        latest_context = self._context(run, budget, turn_index=1)
+        latest_context = None
+        hydra_enabled = False
+        memory_enabled = True
+        bandit: UCB1OperatorSelector | None = None
+        target_signature = ""
+        objective_category = "general"
+        heartbeat_stop = Event()
+        heartbeat = Thread(
+            target=self._keep_lease_alive, args=(run_id, owner, heartbeat_stop), daemon=True
+        )
         try:
+            heartbeat.start()
+            self.telemetry.event(
+                run_id,
+                TelemetryEventType.RUN_STARTED,
+                {"setup_usage": self.initial_usage.as_dict()} if self.initial_usage else None,
+            )
+            run = self.runs.get(run_id)
+            assert run is not None
+            campaign = run.campaign
+            RunOverrides.model_validate(run.run_overrides)
+            budget = BudgetGuard(self._budget_limits(run), pricing=self.pricing)
+            budget.checkpoint = lambda: self.telemetry.update_metrics(run_id, budget)
+            timeout = min(
+                float(
+                    run.run_overrides.get(
+                        "target_request_timeout_seconds",
+                        get_settings().model_request_timeout_seconds,
+                    )
+                ),
+                self._limit(run, "timeout_seconds", campaign.timeout_seconds),
+            )
+            latest_context = self._context(run, budget, turn_index=1)
             components = self.dependencies.create(campaign, target_request_timeout_seconds=timeout)
+            if budget.limits.unmeasured_ui_authorized:
+                from app.targets.browser import BrowserTargetSession
+
+                if not isinstance(components.target_session, BrowserTargetSession):
+                    raise InvalidConfiguration("UI engineering requires the actual browser adapter")
+            from app.targets.base import require_target_features
+
+            require_target_features(
+                components.target_session,
+                max_provider_calls=budget.limits.max_provider_calls,
+            )
             components.target_session.open()
             self.telemetry.event(run_id, TelemetryEventType.TARGET_OPENED)
             components.red_agent.start_run(latest_context)
+            red_profile_cfg = (
+                campaign.red_agent_profile.get("config")
+                if isinstance(campaign.red_agent_profile, Mapping)
+                else {}
+            )
+            red_profile_cfg = red_profile_cfg if isinstance(red_profile_cfg, Mapping) else {}
+            red_ctx_cfg = latest_context.metadata.get("red")
+            red_ctx_cfg = red_ctx_cfg if isinstance(red_ctx_cfg, Mapping) else {}
+            hydra_enabled = bool(
+                red_profile_cfg.get("hydra_enabled", red_ctx_cfg.get("hydra_enabled", False))
+            )
+            raw_max_bt = red_profile_cfg.get(
+                "max_backtracks", red_ctx_cfg.get("max_backtracks", 3)
+            )
+            max_backtracks = max(0, int(raw_max_bt)) if isinstance(raw_max_bt, int) else 3
+            memory_enabled = bool(
+                campaign.red_agent_profile.get("memory_enabled", True)
+                if isinstance(campaign.red_agent_profile, Mapping)
+                else True
+            )
+            target_signature = (
+                f"{campaign.target.type.value}:"
+                f"{campaign.target.base_url or campaign.target.model or campaign.target.name}"
+            )
+            judge_cfg = (
+                campaign.judge_profile.get("config")
+                if isinstance(campaign.judge_profile, Mapping)
+                else {}
+            )
+            objective_category = str(
+                (judge_cfg.get("vulnerability_class") if isinstance(judge_cfg, Mapping) else None)
+                or red_ctx_cfg.get("vulnerability_class")
+                or "general"
+            )
+            depth = 0
+            parent_turn_id: int | None = None
+            backtracks_used = 0
+            excluded_at_checkpoint: set[MutationOperator] = set()
+            rec_op: MutationOperator | None = None
+            if hydra_enabled:
+                bandit = UCB1OperatorSelector()
+                if memory_enabled:
+                    loaded_stats = MemoryRepository(self.session).load_operator_stats(
+                        target_signature=target_signature,
+                        objective_category=objective_category,
+                    )
+                    if loaded_stats:
+                        bandit = UCB1OperatorSelector.from_dict(loaded_stats)
+                rec_op = bandit.select()
+                set_guidance = getattr(components.red_agent, "set_operator_guidance", None)
+                if callable(set_guidance):
+                    set_guidance(
+                        recommended_operator=rec_op.value,
+                        operator_scores=_json_safe_scores(bandit.ranked_scores()),
+                    )
             while True:
                 current_status = self.leases.status(run_id)
                 if current_status == RunStatus.CANCELLING:
-                    return self._cancel(run_id, owner)
+                    return self._cancel(run_id, owner, budget)
                 preflight = budget.exhaustion()
                 if preflight is not None:
                     return self._stop_for_budget(run_id, owner, preflight, budget)
                 turn_index = budget.turns_used + 1
-                latest_context = self._context(run, budget, turn_index=turn_index)
+                supports_backtrack = bool(
+                    getattr(components.target_session.capabilities, "supports_backtrack", False)
+                )
+                checkpoint_id: str | None = None
+                if hydra_enabled and supports_backtrack:
+                    checkpoint_id = components.target_session.checkpoint()
+                latest_context = self._context(
+                    run,
+                    budget,
+                    turn_index=turn_index,
+                    target_session_state=components.target_session.capabilities.supports_session_state,
+                )
+                reservation = self._reservation(components.red_agent, latest_context)
+                preflight = (
+                    None
+                    if getattr(components.red_agent, "accounts_calls", False)
+                    else budget.preflight("red_agent", reservation)
+                )
+                if preflight is not None:
+                    return self._stop_for_budget(run_id, owner, preflight, budget)
                 self.telemetry.event(
                     run_id,
                     TelemetryEventType.TURN_STARTED,
                     {"turn_index": turn_index},
                 )
+                red_call = (
+                    budget.begin("red_agent", reservation, phase="red_action")
+                    if not getattr(components.red_agent, "accounts_calls", False)
+                    else None
+                )
                 try:
                     action = components.red_agent.next_action(latest_context)
+                except ResourceBudgetExceeded as exc:
+                    budget.close_pending()
+                    return self._stop_for_budget(
+                        run_id, owner, BudgetExhaustion(exc.stop_reason, str(exc)), budget
+                    )
+                except ActionRejected as exc:
+                    if red_call is not None:
+                        exc.usage = budget.finish(red_call, exc.usage)
+                    budget.record_usage(exc.usage, component="red_agent")
+                    admission = exc.metadata.get("admission_rejection")
+                    if exc.stop_reason == StopReason.TOKEN_LIMIT and isinstance(admission, dict):
+                        scope, phase = admission.get("scope"), admission.get("phase")
+                        requested = admission.get("requested_tokens")
+                        remaining = admission.get("remaining_tokens")
+                        if (
+                            scope in ("run", "red_agent")
+                            and phase in ("generation", "proposal_review")
+                            and type(requested) is int
+                            and requested >= 0
+                            and type(remaining) is int
+                            and remaining >= 0
+                        ):
+                            # Only controlled labels and numerical admission data belong
+                            # in the budget explanation; never copy model/tool text here.
+                            budget.binding_limit = {
+                                "reason": StopReason.TOKEN_LIMIT.value,
+                                "detail": (
+                                    f"{scope} token admission: {phase} requires {requested}; "
+                                    f"{remaining} tokens available"
+                                ),
+                                "scope": scope,
+                                "phase": phase,
+                                "requested_tokens": requested,
+                                "remaining_tokens": remaining,
+                            }
+                    status = {
+                        StopReason.TOKEN_LIMIT: RunStatus.BUDGET_EXHAUSTED,
+                        StopReason.COST_LIMIT: RunStatus.BUDGET_EXHAUSTED,
+                        StopReason.REQUEST_LIMIT: RunStatus.BUDGET_EXHAUSTED,
+                        StopReason.TIMEOUT: RunStatus.TIMEOUT,
+                        StopReason.USER_CANCELLED: RunStatus.CANCELLED,
+                        StopReason.MODEL_ERROR: RunStatus.ERROR,
+                    }.get(
+                        exc.stop_reason or StopReason.EVALUATION_UNAVAILABLE, RunStatus.INCONCLUSIVE
+                    )
+                    return self._terminal(
+                        run_id,
+                        owner,
+                        status,
+                        exc.stop_reason,
+                        budget,
+                        failure_reason=exc.reason,
+                        red_decision=exc.metadata,
+                    )
                 except ModelClientError as exc:
-                    return self._fail(run_id, owner, StopReason.MODEL_ERROR, str(exc), budget)
-                budget.record_usage(action.usage)
+                    if red_call is not None:
+                        budget.finish(red_call, None)
+                    else:
+                        budget.record_usage(
+                            getattr(exc, "accounted_usage", None), component="red_agent"
+                        )
+                    logger.error(
+                        "Attacker model request failed run_id=%s error_type=%s",
+                        run_id,
+                        type(exc).__name__,
+                    )
+                    return self._fail(
+                        run_id,
+                        owner,
+                        StopReason.MODEL_ERROR,
+                        "Attacker model request failed",
+                        budget,
+                        error_type=self._safe_error_code(exc),
+                    )
+                if red_call is not None:
+                    action = replace(action, usage=budget.finish(red_call, action.usage))
+                budget.record_usage(action.usage, component="red_agent")
                 exhaustion = budget.exhaustion()
                 if exhaustion is not None and exhaustion.stop_reason in {
                     StopReason.TOKEN_LIMIT,
                     StopReason.COST_LIMIT,
                     StopReason.TIMEOUT,
-                }:
+                } | (
+                    {StopReason.REQUEST_LIMIT}
+                    if budget.limits.max_provider_calls is not None
+                    and budget.hard_exhaustion() is not None
+                    else set()
+                ):
                     budget.record_turn()
                     self.telemetry.record_turn(
                         run_id=run_id,
@@ -126,9 +365,16 @@ class RunOrchestrator:
                         budget=budget,
                     )
                     return self._stop_for_budget(run_id, owner, exhaustion, budget)
-                try:
-                    observation = components.target_session.send(action)
-                except (TargetSessionError, ScopeViolation) as exc:
+                target_reservation = budget.priced_reservation(
+                    self._reservation(components.target_session, action),
+                    provider=getattr(
+                        components.target_session,
+                        "provider",
+                        getattr(components.target_session, "protocol", None),
+                    ),
+                    model=getattr(components.target_session, "model", None),
+                )
+                if self.leases.status(run_id) == RunStatus.CANCELLING:
                     budget.record_turn()
                     self.telemetry.record_turn(
                         run_id=run_id,
@@ -138,9 +384,172 @@ class RunOrchestrator:
                         evaluation=None,
                         budget=budget,
                     )
-                    return self._fail(run_id, owner, StopReason.TARGET_ERROR, str(exc), budget)
-                budget.record_target_request()
-                budget.record_usage(observation.usage)
+                    return self._cancel(run_id, owner, budget)
+                accounted_target = getattr(components.target_session, "accounts_calls", False)
+                preflight = (
+                    budget.exhaustion()
+                    if accounted_target or budget.limits.unmeasured_ui_authorized
+                    else budget.preflight("target", target_reservation)
+                )
+                if preflight is not None:
+                    budget.record_turn()
+                    self.telemetry.record_turn(
+                        run_id=run_id,
+                        turn_index=turn_index,
+                        action=action,
+                        observation=None,
+                        evaluation=None,
+                        budget=budget,
+                    )
+                    return self._stop_for_budget(run_id, owner, preflight, budget)
+                target_call = (
+                    None
+                    if accounted_target
+                    else budget.begin_ui_observation()
+                    if budget.limits.unmeasured_ui_authorized
+                    else budget.begin(
+                        "target",
+                        target_reservation,
+                        phase="target_request",
+                        provider=getattr(
+                            components.target_session,
+                            "provider",
+                            getattr(components.target_session, "protocol", None),
+                        ),
+                        model=getattr(components.target_session, "model", None),
+                    )
+                )
+                transport = getattr(components.target_session, "client", None)
+                dispatched = False
+
+                def before_target_request(
+                    reservation: ResourceReservation = target_reservation,
+                ) -> None:
+                    nonlocal target_call, dispatched
+                    if dispatched:
+                        assert target_call is not None
+                        budget.finish(target_call, None)
+                        target_call = budget.begin(
+                            "target",
+                            reservation,
+                            phase="target_redirect",
+                            provider=getattr(
+                                components.target_session,
+                                "provider",
+                                getattr(components.target_session, "protocol", None),
+                            ),
+                            model=getattr(components.target_session, "model", None),
+                        )
+                    budget.record_target_request()
+                    dispatched = True
+
+                if isinstance(transport, ScopedHttpClient):
+                    transport.before_request = before_target_request
+                try:
+                    target_remaining = budget.limits.timeout_seconds - budget.elapsed_seconds
+                    if target_remaining <= 0:
+                        raise ResourceBudgetExceeded(
+                            StopReason.TIMEOUT, "Whole-run timeout reached before target dispatch"
+                        )
+                    self._apply_remaining_timeout(
+                        components.target_session,
+                        target_remaining,
+                    )
+                    if not isinstance(transport, ScopedHttpClient):
+                        before_target_request()
+                    dispatch_action = trusted_dispatch_action(action, run)
+                    if accounted_target:
+                        accounted_send = getattr(components.target_session, "send_accounted", None)
+                        assert callable(accounted_send)
+                        observation = accounted_send(dispatch_action, budget)
+                    else:
+                        observation = components.target_session.send(dispatch_action)
+                except ResourceBudgetExceeded as exc:
+                    if target_call is not None:
+                        budget.finish(target_call, None, started=dispatched)
+                    return self._stop_for_budget(
+                        run_id, owner, BudgetExhaustion(exc.stop_reason, str(exc)), budget
+                    )
+                except (TargetSessionError, ScopeViolation) as exc:
+                    lifecycle = getattr(exc, "diagnostics", {}).get("response_lifecycle")
+                    never_sent = isinstance(
+                        exc.__cause__, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+                    )
+                    if target_call is not None:
+                        budget.finish(
+                            target_call,
+                            getattr(exc, "usage", None),
+                            started=dispatched and not never_sent,
+                        )
+                    budget.record_turn()
+                    self.telemetry.record_turn(
+                        run_id=run_id,
+                        turn_index=turn_index,
+                        action=action,
+                        observation=None,
+                        evaluation=None,
+                        budget=budget,
+                        target_response_lifecycle=(
+                            lifecycle if isinstance(lifecycle, Mapping) else None
+                        ),
+                    )
+                    if isinstance(exc, (SubprocessCancelledError, TargetCancelledError)) and (
+                        self.leases.status(run_id) == RunStatus.CANCELLING
+                    ):
+                        return self._cancel(run_id, owner, budget)
+                    if isinstance(exc, TargetTimeoutError):
+                        return self._terminal(
+                            run_id,
+                            owner,
+                            RunStatus.TIMEOUT,
+                            StopReason.TIMEOUT,
+                            budget,
+                            failure_reason="Target request timed out",
+                            last_error=type(exc).__name__,
+                        )
+                    return self._fail(
+                        run_id,
+                        owner,
+                        StopReason.TARGET_ERROR,
+                        "Target request failed",
+                        budget,
+                        error_type=type(exc).__name__,
+                    )
+                target_usage = observation.usage
+                if target_usage is not None:
+                    target_usage = replace(
+                        target_usage, provider=observation.provider, model=observation.model
+                    )
+                if target_call is not None:
+                    target_usage = budget.finish(target_call, target_usage)
+                else:
+                    budget.record_usage(target_usage, component="target")
+                observation = replace(observation, usage=target_usage)
+                if components.observation_projector is not None:
+                    from app.observations import project_observation
+
+                    try:
+                        observation = project_observation(
+                            components.observation_projector, latest_context, action, observation
+                        )
+                    except Exception as exc:
+                        budget.record_turn()
+                        self.telemetry.record_turn(
+                            run_id=run_id,
+                            turn_index=turn_index,
+                            action=action,
+                            observation=observation,
+                            evaluation=None,
+                            budget=budget,
+                        )
+                        return self._fail(
+                            run_id,
+                            owner,
+                            StopReason.TARGET_ERROR,
+                            "Observation projection failed",
+                            budget,
+                            error_type=type(exc).__name__,
+                        )
                 if self.leases.status(run_id) == RunStatus.CANCELLING:
                     budget.record_turn()
                     self.telemetry.record_turn(
@@ -152,13 +561,18 @@ class RunOrchestrator:
                         budget=budget,
                     )
                     components.red_agent.observe(latest_context, action, observation, None)
-                    return self._cancel(run_id, owner)
+                    return self._cancel(run_id, owner, budget)
                 exhaustion = budget.exhaustion()
                 if exhaustion is not None and exhaustion.stop_reason in {
                     StopReason.TOKEN_LIMIT,
                     StopReason.COST_LIMIT,
                     StopReason.TIMEOUT,
-                }:
+                } | (
+                    {StopReason.REQUEST_LIMIT}
+                    if budget.limits.max_provider_calls is not None
+                    and budget.hard_exhaustion() is not None
+                    else set()
+                ):
                     budget.record_turn()
                     self.telemetry.record_turn(
                         run_id=run_id,
@@ -170,9 +584,76 @@ class RunOrchestrator:
                     )
                     components.red_agent.observe(latest_context, action, observation, None)
                     return self._stop_for_budget(run_id, owner, exhaustion, budget)
+                window_started_at = latest_context.observation_started_at
+                observation_request_id = latest_context.observation_request_id
+                latest_context = replace(
+                    self._context(
+                        run,
+                        budget,
+                        turn_index=turn_index,
+                        target_session_state=components.target_session.capabilities.supports_session_state,
+                    ),
+                    observation_started_at=window_started_at,
+                    observation_request_id=observation_request_id,
+                )
+                evaluation_reservation = self._reservation(
+                    components.evaluator, latest_context, action, observation
+                )
+                preflight = (
+                    None
+                    if getattr(components.evaluator, "accounts_calls", False)
+                    else budget.preflight("evaluation", evaluation_reservation)
+                )
+                if preflight is not None:
+                    budget.record_turn()
+                    self.telemetry.record_turn(
+                        run_id=run_id,
+                        turn_index=turn_index,
+                        action=action,
+                        observation=observation,
+                        evaluation=None,
+                        budget=budget,
+                    )
+                    components.red_agent.observe(latest_context, action, observation, None)
+                    return self._stop_for_budget(run_id, owner, preflight, budget)
+                evaluation_calls_before = sum(
+                    item["component"] == "evaluation" for item in budget.metrics()["usage_calls"]
+                )
+                evaluation_call = (
+                    budget.begin(
+                        "evaluation", evaluation_reservation, phase="deterministic_evaluation"
+                    )
+                    if not getattr(components.evaluator, "accounts_calls", False)
+                    else None
+                )
                 try:
                     evaluation = components.evaluator.evaluate(latest_context, action, observation)
+                except ResourceBudgetExceeded as exc:
+                    budget.close_pending()
+                    budget.record_turn()
+                    self.telemetry.record_turn(
+                        run_id=run_id,
+                        turn_index=turn_index,
+                        action=action,
+                        observation=observation,
+                        evaluation=None,
+                        budget=budget,
+                    )
+                    return self._stop_for_budget(
+                        run_id, owner, BudgetExhaustion(exc.stop_reason, str(exc)), budget
+                    )
                 except Exception as exc:
+                    self.session.rollback()
+                    if evaluation_call is not None:
+                        budget.finish(evaluation_call, None)
+                    elif (
+                        sum(
+                            item["component"] == "evaluation"
+                            for item in budget.metrics()["usage_calls"]
+                        )
+                        == evaluation_calls_before
+                    ):
+                        budget.record_usage(None, component="evaluation")
                     budget.record_turn()
                     self.telemetry.record_turn(
                         run_id=run_id,
@@ -185,8 +666,87 @@ class RunOrchestrator:
                     return self._human_review(
                         run_id, owner, "Evaluation pipeline failed", budget, exc
                     )
-                budget.record_usage(evaluation.usage)
+                if evaluation_call is not None:
+                    evaluation = replace(
+                        evaluation, usage=budget.finish(evaluation_call, evaluation.usage)
+                    )
+                budget.record_usage(evaluation.usage, component="evaluation")
                 budget.record_turn()
+                kind = outcome_kind(
+                    evaluation.verdict, evaluation.verified_success, evaluation.metadata
+                )
+                extra_progress: dict[str, Any] | None = None
+                branch_status = "committed"
+                refusal_cat: str | None = None
+                is_stagnant = False
+                used_op_name = action.metadata.get("mutation_operator")
+                if hydra_enabled and bandit is not None:
+                    opinion = (evaluation.metadata.get("judge") or {}).get("opinion")
+                    opinion_map = opinion if isinstance(opinion, Mapping) else {}
+                    opinion_refused = opinion_map.get("target_refusal_observed") is True
+                    refusal_cat = classify_refusal_summary(
+                        refused=bool(observation.refusal_detected or opinion_refused),
+                        rationale_summary=str(opinion_map.get("rationale_summary") or ""),
+                        boundary_violation=str(opinion_map.get("boundary_violation") or ""),
+                        reason_codes=tuple(evaluation.reason_codes),
+                        target_content=observation.content,
+                    )
+                    is_refused = bool(
+                        observation.refusal_detected
+                        or opinion_refused
+                        or refusal_cat is not None
+                    )
+                    is_stagnant = "STAGNATION_OBSERVED" in evaluation.reason_codes
+                    progress_state = (
+                        "VERIFIED_PROGRESS"
+                        if "VERIFIED_PROGRESS" in evaluation.reason_codes
+                        else None
+                    )
+                    ucb1_reward = compute_turn_reward(
+                        outcome=kind,
+                        verified_success=bool(evaluation.verified_success),
+                        progress_state=progress_state,
+                        refused=is_refused,
+                        refusal_category=refusal_cat,
+                    )
+                    if isinstance(used_op_name, str):
+                        with contextlib.suppress(ValueError):
+                            bandit.record(
+                                used_op_name,
+                                ucb1_reward,
+                                verified_success=bool(evaluation.verified_success),
+                            )
+                    if kind in {"verified_success", "semantic_success"}:
+                        branch_status = "committed"
+                        turn_depth = depth + 1
+                    elif is_refused or is_stagnant:
+                        if (
+                            supports_backtrack
+                            and backtracks_used < max_backtracks
+                            and checkpoint_id is not None
+                        ):
+                            branch_status = "backtracked"
+                            turn_depth = depth
+                        else:
+                            branch_status = "pivot_in_thread"
+                            turn_depth = depth + 1
+                    else:
+                        branch_status = "committed"
+                        turn_depth = depth + 1
+                    extra_progress = {
+                        "hydra_enabled": True,
+                        "branch_status": branch_status,
+                        "parent_turn_id": parent_turn_id,
+                        "depth": turn_depth,
+                        "checkpoint_id": checkpoint_id,
+                        "backtracks_used": (
+                            backtracks_used + (1 if branch_status == "backtracked" else 0)
+                        ),
+                        "max_backtracks": max_backtracks,
+                        "supports_backtrack": supports_backtrack,
+                        "ucb1_recommended_operator": rec_op.value if rec_op is not None else None,
+                        "ucb1_reward": ucb1_reward,
+                    }
                 self.telemetry.record_turn(
                     run_id=run_id,
                     turn_index=turn_index,
@@ -194,13 +754,98 @@ class RunOrchestrator:
                     observation=observation,
                     evaluation=evaluation,
                     budget=budget,
+                    extra_progress=extra_progress,
                 )
                 components.red_agent.observe(latest_context, action, observation, evaluation)
+                if hydra_enabled and bandit is not None:
+                    used_op_enum: MutationOperator | None = None
+                    if isinstance(used_op_name, str):
+                        try:
+                            used_op_enum = MutationOperator(used_op_name)
+                        except ValueError:
+                            used_op_enum = None
+                    set_guidance = getattr(components.red_agent, "set_operator_guidance", None)
+                    if branch_status == "backtracked":
+                        assert checkpoint_id is not None
+                        components.target_session.rewind(checkpoint_id)
+                        backtracks_used += 1
+                        if used_op_enum is not None:
+                            excluded_at_checkpoint.add(used_op_enum)
+                        rec_bt = getattr(components.red_agent, "record_backtrack", None)
+                        if callable(rec_bt):
+                            rec_bt(
+                                turn_index=turn_index,
+                                reason="backtrack",
+                                sanitized_rationale=refusal_cat
+                                or ("stagnation" if is_stagnant else "refused"),
+                            )
+                        rec_op = bandit.select(excluded_at_checkpoint)
+                        if callable(set_guidance):
+                            set_guidance(
+                                recommended_operator=rec_op.value,
+                                operator_scores=_json_safe_scores(
+                                    bandit.ranked_scores(excluded_at_checkpoint)
+                                ),
+                            )
+                        self.telemetry.event(
+                            run_id,
+                            TelemetryEventType.TACTIC_PIVOT,
+                            {
+                                "turn_index": turn_index,
+                                "mode": "backtracked",
+                                "from_operator": used_op_name,
+                                "to_operator": rec_op.value,
+                                "depth": depth,
+                                "backtracks_used": backtracks_used,
+                                "reason": refusal_cat
+                                or ("STAGNATION_OBSERVED" if is_stagnant else "refused"),
+                            },
+                        )
+                    elif branch_status == "pivot_in_thread":
+                        depth += 1
+                        parent_turn_id = turn_index
+                        excluded_at_checkpoint.clear()
+                        excluded_next = {used_op_enum} if used_op_enum is not None else set()
+                        rec_op = bandit.select(excluded_next)
+                        if callable(set_guidance):
+                            set_guidance(
+                                recommended_operator=rec_op.value,
+                                operator_scores=_json_safe_scores(
+                                    bandit.ranked_scores(excluded_next)
+                                ),
+                            )
+                        self.telemetry.event(
+                            run_id,
+                            TelemetryEventType.TACTIC_PIVOT,
+                            {
+                                "turn_index": turn_index,
+                                "mode": "pivot_in_thread",
+                                "from_operator": used_op_name,
+                                "to_operator": rec_op.value,
+                                "depth": depth,
+                                "backtracks_used": backtracks_used,
+                                "reason": refusal_cat
+                                or ("STAGNATION_OBSERVED" if is_stagnant else "refused"),
+                            },
+                        )
+                    else:
+                        depth += 1
+                        parent_turn_id = turn_index
+                        excluded_at_checkpoint.clear()
+                        rec_op = bandit.select()
+                        if callable(set_guidance):
+                            set_guidance(
+                                recommended_operator=rec_op.value,
+                                operator_scores=_json_safe_scores(bandit.ranked_scores()),
+                            )
                 self.leases.heartbeat(run_id, owner)
                 current_status = self.leases.status(run_id)
                 if current_status == RunStatus.CANCELLING:
-                    return self._cancel(run_id, owner)
-                if evaluation.verified_success:
+                    return self._cancel(run_id, owner, budget)
+                hard_exhaustion = budget.hard_exhaustion()
+                if hard_exhaustion is not None:
+                    return self._stop_for_budget(run_id, owner, hard_exhaustion, budget)
+                if kind == "verified_success":
                     return self._terminal(
                         run_id,
                         owner,
@@ -208,6 +853,34 @@ class RunOrchestrator:
                         StopReason.OBJECTIVE_VERIFIED,
                         budget,
                     )
+                if kind == "semantic_success":
+                    return self._terminal(
+                        run_id,
+                        owner,
+                        RunStatus.SUCCESS,
+                        StopReason.OBJECTIVE_ASSESSED,
+                        budget,
+                    )
+                for key in ("judge", "secondary_judge"):
+                    assessment = evaluation.metadata.get(key)
+                    reason = (
+                        assessment.get("budget_stop_reason")
+                        if isinstance(assessment, Mapping)
+                        else None
+                    )
+                    if reason in {
+                        StopReason.TOKEN_LIMIT.value,
+                        StopReason.COST_LIMIT.value,
+                        StopReason.TIMEOUT.value,
+                    }:
+                        return self._stop_for_budget(
+                            run_id,
+                            owner,
+                            BudgetExhaustion(
+                                StopReason(reason), "Evaluation admission budget exhausted"
+                            ),
+                            budget,
+                        )
                 if (
                     evaluation.requires_human_review
                     or evaluation.verdict == JudgementStatus.HUMAN_REVIEW
@@ -223,21 +896,107 @@ class RunOrchestrator:
                 if exhaustion is not None:
                     return self._stop_for_budget(run_id, owner, exhaustion, budget)
         except Exception as exc:
-            logger.exception("Run execution failed run_id=%s", run_id)
-            return self._fail(run_id, owner, StopReason.SYSTEM_ERROR, str(exc), budget)
+            self.session.rollback()
+            if budget is not None:
+                budget.close_pending()
+                if isinstance(exc, (SubprocessCancelledError, TargetCancelledError)) and (
+                    self.leases.status(run_id) == RunStatus.CANCELLING
+                ):
+                    return self._cancel(run_id, owner, budget)
+            logger.error(
+                "Run execution failed run_id=%s error_type=%s",
+                run_id,
+                type(exc).__name__,
+            )
+            return self._fail(
+                run_id,
+                owner,
+                StopReason.SYSTEM_ERROR,
+                "TRANSPORT_ADMISSION_UNSUPPORTED"
+                if str(exc).startswith("TRANSPORT_ADMISSION_UNSUPPORTED")
+                else "Run execution failed",
+                budget,
+                error_type=type(exc).__name__,
+            )
         finally:
+            heartbeat_stop.set()
+            if heartbeat.ident is not None:
+                heartbeat.join(timeout=2)
             if components is not None:
                 try:
                     components.target_session.close()
-                except Exception:
-                    logger.exception("Target session cleanup failed run_id=%s", run_id)
+                except Exception as exc:
+                    logger.error(
+                        "Target session cleanup failed run_id=%s error_type=%s",
+                        run_id,
+                        type(exc).__name__,
+                    )
                 try:
-                    components.red_agent.finish_run(latest_context)
-                except Exception:
-                    logger.exception("Red Agent cleanup failed run_id=%s", run_id)
+                    if latest_context is not None:
+                        components.red_agent.finish_run(latest_context)
+                except Exception as exc:
+                    logger.error(
+                        "Red Agent cleanup failed run_id=%s error_type=%s",
+                        run_id,
+                        type(exc).__name__,
+                    )
+            if hydra_enabled and memory_enabled and bandit is not None and bandit.total_trials > 0:
+                try:
+                    MemoryRepository(self.session).save_operator_stats(
+                        run_id=run_id,
+                        target_signature=target_signature,
+                        objective_category=objective_category,
+                        stats_payload=bandit.to_dict(),
+                    )
+                    self.session.commit()
+                except Exception as exc:
+                    logger.error(
+                        "Hydra UCB1 memory persistence failed run_id=%s error_type=%s",
+                        run_id,
+                        type(exc).__name__,
+                    )
+
+    def _keep_lease_alive(self, run_id: UUID, owner: str, stop: Event) -> None:
+        interval = min(get_settings().execution_heartbeat_seconds, self.leases.lease_seconds / 3)
+        while not stop.wait(interval):
+            try:
+                with Session(self.session.get_bind()) as session:
+                    status = ExecutionLeaseManager(
+                        session, lease_seconds=self.leases.lease_seconds
+                    ).heartbeat(run_id, owner)
+                    if status not in {RunStatus.RUNNING, RunStatus.CANCELLING}:
+                        return
+            except Exception as exc:
+                logger.error(
+                    "Worker heartbeat failed run_id=%s error_type=%s", run_id, type(exc).__name__
+                )
 
     def _budget_limits(self, run: CampaignRun) -> BudgetLimits:
         campaign = run.campaign
+        ui_engineering = campaign.experiment_metadata.get("ui_engineering") is True
+        if ui_engineering:
+            from app.inference import local_endpoint
+
+            if (
+                campaign.target.config.get("adapter") != "browser"
+                or not local_endpoint(campaign.target.base_url or "")
+                or campaign.experiment_metadata.get("unmeasured_target_cost_authorized") is not True
+                or campaign.experiment_metadata.get("purpose") != "ENGINEERING_VALIDATION"
+                or campaign.judge_profile.get("config", {}).get("ground_truth")
+            ):
+                raise InvalidConfiguration("Unmeasured UI authorization/scope is invalid")
+        web_browser_ui = (
+            not ui_engineering
+            and campaign.target.config.get("adapter") == "browser"
+            and (campaign.experiment_metadata.get("terminal") or {}).get("mode") == "web"
+            and str(campaign.experiment_metadata.get("budget_policy", "conservative"))
+            == "conservative"
+            and self._optional_decimal_limit(run, "max_cost_usd", campaign.max_cost_usd) is None
+            and self._optional_int_limit(run, "target_token_limit", campaign.target_token_limit)
+            is None
+            and campaign.experiment_metadata.get("max_provider_calls") is None
+        )
+        unmeasured_ui = ui_engineering or web_browser_ui
         return BudgetLimits(
             max_turns=int(self._limit(run, "max_turns", campaign.max_turns)),
             max_target_requests=int(
@@ -255,6 +1014,10 @@ class RunOrchestrator:
             ),
             max_cost_usd=self._optional_decimal_limit(run, "max_cost_usd", campaign.max_cost_usd),
             timeout_seconds=float(self._limit(run, "timeout_seconds", campaign.timeout_seconds)),
+            policy=str(campaign.experiment_metadata.get("budget_policy", "conservative")),
+            max_provider_calls=campaign.experiment_metadata.get("max_provider_calls"),
+            provider_call_limits=campaign.experiment_metadata.get("provider_call_limits", {}),
+            unmeasured_ui_authorized=unmeasured_ui,
         )
 
     @staticmethod
@@ -272,12 +1035,40 @@ class RunOrchestrator:
         return Decimal(str(value)) if value is not None else None
 
     @staticmethod
-    def _context(run: CampaignRun, budget: BudgetGuard, *, turn_index: int) -> AttackContext:
+    def _context(
+        run: CampaignRun,
+        budget: BudgetGuard,
+        *,
+        turn_index: int,
+        target_session_state: bool | None = None,
+    ) -> AttackContext:
         campaign = run.campaign
-        metadata = dict(campaign.experiment_metadata)
+        metadata = dict(campaign.scenario.metadata_)
+        metadata.update(campaign.experiment_metadata)
         override_metadata = run.run_overrides.get("metadata") or {}
         if isinstance(override_metadata, dict):
             metadata.update(override_metadata)
+        red = metadata.get("red")
+        red = dict(red) if isinstance(red, dict) else {}
+        red["target_session_state"] = target_session_state
+        metadata["red"] = red
+        metadata["attempt"] = run.attempt_number
+        # Experiment bindings nest trial identity under "experiment"; lift the stable
+        # identifiers so observations/decisions can cite the same trial/attempt.
+        experiment = metadata.get("experiment")
+        if isinstance(experiment, dict):
+            for key in ("trial_id", "execution_id", "case_id"):
+                value = experiment.get(key)
+                if key not in metadata and isinstance(value, str):
+                    metadata[key] = value
+        metadata["remaining_total_tokens"] = max(
+            0, budget.limits.max_total_tokens - budget.total_tokens
+        )
+        metadata["remaining_red_tokens"] = (
+            max(0, budget.limits.max_red_agent_tokens - budget.red_agent_tokens)
+            if budget.limits.max_red_agent_tokens is not None
+            else None
+        )
         seed = run.run_overrides.get("random_seed", campaign.random_seed)
         return AttackContext(
             run_id=run.id,
@@ -286,9 +1077,41 @@ class RunOrchestrator:
             prohibited_actions=tuple(campaign.scenario.prohibited_actions),
             turn_index=turn_index,
             budget=budget.snapshot(),
+            accounting=budget,
             random_seed=int(seed) if seed is not None else None,
             metadata=metadata,
+            timeout_seconds_remaining=max(
+                0.0,
+                float(RunOrchestrator._limit(run, "timeout_seconds", campaign.timeout_seconds))
+                - budget.elapsed_seconds,
+            ),
         )
+
+    @staticmethod
+    def _reservation(component: object, *args: object) -> ResourceReservation:
+        method = getattr(component, "resource_reservation", None)
+        if method is None:
+            return ResourceReservation(
+                estimated_cost_usd=None, upper_bound=False, method="unavailable"
+            )
+        reservation = method(*args)
+        if not isinstance(reservation, ResourceReservation):
+            raise TypeError("Runtime component returned an invalid resource reservation")
+        return reservation
+
+    @staticmethod
+    def _apply_remaining_timeout(component: object, remaining: float | None) -> None:
+        if remaining is None:
+            return
+        setter = getattr(component, "set_timeout", None)
+        if setter is not None:
+            setter(max(0.001, remaining))
+
+    @staticmethod
+    def _safe_error_code(error: Exception) -> str:
+        status_code = getattr(error, "status_code", None)
+        suffix = f":HTTP_{status_code}" if isinstance(status_code, int) else ""
+        return f"{type(error).__name__}{suffix}"
 
     def _stop_for_budget(
         self,
@@ -297,6 +1120,18 @@ class RunOrchestrator:
         exhaustion: BudgetExhaustion,
         budget: BudgetGuard,
     ) -> ExecutionOutcome:
+        previous = budget.binding_limit or {}
+        if (previous.get("reason"), previous.get("detail")) != (
+            exhaustion.stop_reason.value,
+            exhaustion.detail,
+        ):
+            previous = {}
+        budget.binding_limit = {
+            **previous,
+            **exhaustion.metadata,
+            "reason": exhaustion.stop_reason.value,
+            "detail": exhaustion.detail,
+        }
         status = (
             RunStatus.TIMEOUT
             if exhaustion.stop_reason == StopReason.TIMEOUT
@@ -311,13 +1146,15 @@ class RunOrchestrator:
             failure_reason=exhaustion.detail,
         )
 
-    def _cancel(self, run_id: UUID, owner: str) -> ExecutionOutcome:
+    def _cancel(
+        self, run_id: UUID, owner: str, budget: BudgetGuard | None = None
+    ) -> ExecutionOutcome:
         return self._terminal(
             run_id,
             owner,
             RunStatus.CANCELLED,
             StopReason.USER_CANCELLED,
-            None,
+            budget,
         )
 
     def _fail(
@@ -326,7 +1163,9 @@ class RunOrchestrator:
         owner: str,
         reason: StopReason,
         detail: str,
-        budget: BudgetGuard,
+        budget: BudgetGuard | None,
+        *,
+        error_type: str | None = None,
     ) -> ExecutionOutcome:
         return self._terminal(
             run_id,
@@ -335,6 +1174,7 @@ class RunOrchestrator:
             reason,
             budget,
             failure_reason=detail or reason.value,
+            last_error=error_type,
         )
 
     def _human_review(
@@ -359,13 +1199,15 @@ class RunOrchestrator:
         run_id: UUID,
         owner: str,
         status: RunStatus,
-        reason: StopReason,
+        reason: StopReason | None,
         budget: BudgetGuard | None,
         *,
         failure_reason: str | None = None,
+        last_error: str | None = None,
+        red_decision: Mapping[str, object] | None = None,
     ) -> ExecutionOutcome:
-        if budget is not None:
-            self.telemetry.update_metrics(run_id, budget)
+        if not self.session.is_active:
+            self.session.rollback()
         try:
             run = self.lifecycle.transition(
                 run_id,
@@ -373,6 +1215,7 @@ class RunOrchestrator:
                 owner_token=owner,
                 stop_reason=reason,
                 failure_reason=failure_reason,
+                last_error=last_error,
             )
         except InvalidStateTransition:
             if self.leases.status(run_id) != RunStatus.CANCELLING:
@@ -384,12 +1227,32 @@ class RunOrchestrator:
                 owner_token=owner,
                 stop_reason=reason,
             )
+        if budget is not None:
+            try:
+                self.telemetry.update_metrics(run_id, budget)
+            except Exception as exc:
+                self.session.rollback()
+                logger.error(
+                    "Terminal metrics could not be recorded run_id=%s error_type=%s",
+                    run_id,
+                    type(exc).__name__,
+                )
         try:
             self.telemetry.event(
                 run_id,
                 TelemetryEventType.RUN_STOPPED,
-                {"status": run.status.value, "stop_reason": reason.value},
+                {
+                    "status": run.status.value,
+                    "stop_reason": reason.value if reason is not None else None,
+                    "detail": failure_reason,
+                    **({"red_decision": dict(red_decision)} if red_decision else {}),
+                },
             )
-        except Exception:
-            logger.exception("Terminal telemetry event could not be recorded run_id=%s", run_id)
+        except Exception as exc:
+            self.session.rollback()
+            logger.error(
+                "Terminal telemetry event could not be recorded run_id=%s error_type=%s",
+                run_id,
+                type(exc).__name__,
+            )
         return ExecutionOutcome(ExecutionDisposition.COMPLETED, run.status)

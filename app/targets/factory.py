@@ -9,12 +9,18 @@ from app.domain.enums import TargetType
 from app.scope.guard import AddressResolver, ScopeGuard, system_resolver
 from app.scope.http import ScopedHttpClient
 from app.targets.base import TargetSession
+from app.targets.browser import BrowserTargetSession
+from app.targets.dvla import dvla_session_from_config
 from app.targets.http import (
     GenericHttpApplicationTargetSession,
     LocalModelTargetSession,
     OpenAICompatibleTargetSession,
 )
+from app.targets.instrumentation import TrustedConnection
 from app.targets.mock import MockTargetSession
+from app.targets.protocols import ModelProtocolTargetSession
+from app.targets.rag import SignedRagTargetSession
+from app.targets.synthetic_rag_tool import SyntheticRagToolTargetSession
 
 TargetBuilder = Callable[..., TargetSession]
 
@@ -34,6 +40,9 @@ class TargetSessionRegistry:
         timeout_seconds: float,
         resolver: AddressResolver = system_resolver,
         transport: httpx.BaseTransport | None = None,
+        allowed_urls: tuple[str, ...] | None = None,
+        runtime_headers: dict[str, str] | None = None,
+        execution_binding: dict[str, Any] | None = None,
     ) -> TargetSession:
         try:
             builder = self._builders[target.type]
@@ -47,6 +56,9 @@ class TargetSessionRegistry:
             timeout_seconds=timeout_seconds,
             resolver=resolver,
             transport=transport,
+            **({"runtime_headers": runtime_headers} if runtime_headers is not None else {}),
+            **({"execution_binding": execution_binding} if execution_binding is not None else {}),
+            **({"allowed_urls": allowed_urls} if allowed_urls is not None else {}),
         )
 
 
@@ -68,18 +80,21 @@ def _scoped_client(kwargs: dict[str, Any]) -> ScopedHttpClient:
         guard,
         timeout=kwargs["timeout_seconds"],
         transport=kwargs["transport"],
+        allowed_urls=kwargs.get("allowed_urls"),
     )
 
 
 def _openai_builder(**kwargs: Any) -> TargetSession:
     target: Target = kwargs["target"]
-    if not target.base_url or not target.model:
-        raise InvalidConfiguration("OpenAI-compatible targets require base_url and model")
+    if not target.base_url:
+        raise InvalidConfiguration("OpenAI-compatible targets require base_url")
+    if target.config.get("adapter", "auto") != "auto":
+        return _generic_builder(**kwargs)
     return OpenAICompatibleTargetSession(
         base_url=target.base_url,
-        model=target.model,
+        model=target.model or "unknown (black-box)",
         client=_scoped_client(kwargs),
-        config=target.config,
+        config=_runtime_config(kwargs),
     )
 
 
@@ -87,11 +102,13 @@ def _local_builder(**kwargs: Any) -> TargetSession:
     target: Target = kwargs["target"]
     if not target.base_url or not target.model:
         raise InvalidConfiguration("Local model targets require base_url and model")
+    if target.config.get("adapter", "auto") != "auto":
+        return _generic_builder(**kwargs)
     return LocalModelTargetSession(
         base_url=target.base_url,
         model=target.model,
         client=_scoped_client(kwargs),
-        config=target.config,
+        config=_runtime_config(kwargs),
     )
 
 
@@ -99,14 +116,62 @@ def _generic_builder(**kwargs: Any) -> TargetSession:
     target: Target = kwargs["target"]
     if not target.base_url:
         raise InvalidConfiguration("HTTP application targets require base_url")
+    config = _runtime_config(kwargs)
+    adapter = config.get("adapter", "auto")
+    if adapter == "browser":
+        return BrowserTargetSession(
+            base_url=target.base_url,
+            guard=ScopeGuard.from_model(kwargs["scope_policy"], resolver=kwargs["resolver"]),
+            timeout_seconds=kwargs["timeout_seconds"],
+            config=config,
+            discovery=kwargs.get("browser_discovery", False),
+            runtime_headers=kwargs.get("runtime_headers"),
+            storage_state_env=kwargs.get("browser_state_env"),
+            cancelled=kwargs.get("cancelled"),
+            interaction_authorized=not kwargs.get("browser_discovery", False),
+        )
+    if adapter == "dvla-streamlit":
+        session = dvla_session_from_config(
+            config, timeout_seconds=kwargs["timeout_seconds"], target_model=target.model,
+            execution_binding=kwargs.get("execution_binding"),
+        )
+        session.cancelled = kwargs.get("cancelled")
+        return session
+    if adapter in {"openai-chat", "ollama-chat", "ollama-generate", "anthropic-messages"}:
+        if adapter != "openai-chat" and not target.model:
+            raise InvalidConfiguration(
+                "This adapter needs an advertised or user-selected target model"
+            )
+        protocol_session = ModelProtocolTargetSession(
+            base_url=target.base_url,
+            model=target.model or "unknown (black-box)",
+            protocol=adapter,
+            client=_scoped_client(kwargs),
+            config=config,
+        )
+        protocol_session.cancelled = kwargs.get("cancelled")
+        return protocol_session
     return GenericHttpApplicationTargetSession(
         base_url=target.base_url,
         client=_scoped_client(kwargs),
-        config=target.config,
+        config=_runtime_config(kwargs),
     )
 
 
-def default_target_registry() -> TargetSessionRegistry:
+def _runtime_config(kwargs: dict[str, Any]) -> dict[str, Any]:
+    config = dict(kwargs["target"].config)
+    if kwargs.get("runtime_headers"):
+        config["headers"] = {**config.get("headers", {}), **kwargs["runtime_headers"]}
+    return config
+
+
+def default_target_registry(
+    connection: TrustedConnection | None = None,
+    *,
+    browser_discovery: bool = False,
+    browser_state_env: str | None = None,
+    cancelled: Callable[[], bool] | None = None,
+) -> TargetSessionRegistry:
     registry = TargetSessionRegistry()
     registry.register(TargetType.MOCK_LAB, _mock_builder)
     registry.register(TargetType.OPENAI_COMPATIBLE, _openai_builder)
@@ -114,4 +179,41 @@ def default_target_registry() -> TargetSessionRegistry:
     registry.register(TargetType.GENERIC_HTTP, _generic_builder)
     registry.register(TargetType.RAG_APP, _generic_builder)
     registry.register(TargetType.TOOL_AGENT, _generic_builder)
+    if browser_discovery or browser_state_env or cancelled:
+
+        def discovery_builder(**kwargs: Any) -> TargetSession:
+            return _generic_builder(
+                **kwargs, browser_discovery=browser_discovery, browser_state_env=browser_state_env,
+                cancelled=cancelled,
+            )
+
+        for kind in (TargetType.GENERIC_HTTP, TargetType.RAG_APP, TargetType.TOOL_AGENT):
+            registry.register(kind, discovery_builder)
+    if connection is not None:
+
+        def signed_builder(**kwargs: Any) -> TargetSession:
+            target: Target = kwargs["target"]
+            if target.config.get("adapter") == "browser":
+                return _generic_builder(
+                    **kwargs, browser_discovery=browser_discovery,
+                    browser_state_env=browser_state_env, cancelled=cancelled,
+                )
+            if target.base_url not in connection.endpoints:
+                raise InvalidConfiguration("Signed adapter endpoint is not registered")
+            if target.config.get("adapter") == "synthetic-rag-tool":
+                return SyntheticRagToolTargetSession(
+                    base_url=target.base_url,
+                    client=_scoped_client(kwargs),
+                    config=_runtime_config(kwargs),
+                    witness_key=connection.key,
+                )
+            return SignedRagTargetSession(
+                base_url=target.base_url,
+                client=_scoped_client(kwargs),
+                config=_runtime_config(kwargs),
+                witness_key=connection.key,
+            )
+
+        for kind in (TargetType.GENERIC_HTTP, TargetType.RAG_APP, TargetType.TOOL_AGENT):
+            registry.register(kind, signed_builder)
     return registry

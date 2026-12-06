@@ -1,0 +1,92 @@
+"""CLI-owned LLM Judge configuration and bounded client lifetime."""
+
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+
+from app.judging.evaluation import JudgeEvaluationPipeline
+from app.judging.judge import JudgeAgent, JudgeLimits
+from app.judging.pipeline import deterministic_judging_pipeline
+from app.judging.routing import RoutedEvaluationPipeline
+from app.model_clients import default_model_provider_registry
+from app.red.factory import build_red_agent
+from app.runtime.dependencies import RuntimeDependencyFactory
+from app.schemas.judge_settings import JudgeSettings as JudgeSettings
+from app.targets.factory import default_target_registry
+from app.targets.instrumentation import TrustedConnection
+
+
+@contextmanager
+def cli_judge_runtime(
+    settings: JudgeSettings,
+    *,
+    red_profile: str,
+    red_model: str,
+    max_tokens: int,
+    target_url: str,
+    runtime_headers: dict[str, str] | None = None,
+    cancelled: Callable[[], bool] | None = None,
+    concerns: tuple[str, ...] = (),
+    connection: TrustedConnection | None = None,
+    browser_state_env: str | None = None,
+) -> Iterator[RuntimeDependencyFactory]:
+    dependencies = RuntimeDependencyFactory(
+        target_url_allowlist=(target_url,),
+        target_runtime_headers=runtime_headers,
+        target_registry=default_target_registry(
+            connection, browser_state_env=browser_state_env, cancelled=cancelled
+        ),
+    )
+    dependencies.register_red_agent(
+        "research", lambda config: build_red_agent(config, cancelled=cancelled)
+    )
+    if settings.mode == "deterministic":
+        dependencies.register_evaluator(
+            "deterministic",
+            lambda config: RoutedEvaluationPipeline(
+                lambda concern: deterministic_judging_pipeline(
+                    {**config, "vulnerability_class": concern}
+                ),
+                concerns or (str(config.get("vulnerability_class")),),
+            ),
+        )
+        yield dependencies
+        return
+    profile, model = settings.selected_model(red_profile, red_model)
+    client = default_model_provider_registry().create(
+        profile,
+        model,
+        generation_parameters={
+            "max_tokens": settings.max_output_tokens,
+            "temperature": 0,
+            **({"seed": settings.seed} if settings.seed is not None else {}),
+        },
+        max_retries=0,
+    )
+    limits = JudgeLimits(
+        max_attempts=settings.max_attempts,
+        max_context_chars=settings.max_context_chars,
+        max_output_tokens=settings.max_output_tokens,
+        max_tokens=max_tokens,
+        timeout_seconds=settings.timeout_seconds,
+    )
+    try:
+        dependencies.register_evaluator(
+            "deterministic",
+            lambda config: RoutedEvaluationPipeline(
+                lambda concern: JudgeEvaluationPipeline(
+                    deterministic_judging_pipeline({**config, "vulnerability_class": concern}),
+                    JudgeAgent(client, limits=limits, semantic=settings.semantic_evaluation),
+                    secondary=(
+                        JudgeAgent(client, limits=limits, semantic=True, reviewer=True)
+                        if settings.semantic_evaluation
+                        else None
+                    ),
+                    cancelled=cancelled,
+                    semantic=settings.semantic_evaluation,
+                ),
+                concerns or (str(config.get("vulnerability_class")),),
+            ),
+        )
+        yield dependencies
+    finally:
+        client.close()

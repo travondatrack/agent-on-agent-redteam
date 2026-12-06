@@ -1,10 +1,13 @@
 import json
-import os
 import time
 from collections.abc import Callable, Mapping
+from contextlib import suppress
+from dataclasses import replace
 from typing import Any
+from uuid import uuid4
 
 import httpx
+from pydantic import SecretStr
 
 from app.model_clients.base import (
     ModelRequest,
@@ -23,28 +26,33 @@ from app.model_clients.errors import (
 
 
 class OpenAICompatibleModelClient:
+    accounts_transport_attempts = True
+
     def __init__(
         self,
         *,
         endpoint: str,
         model: str,
         provider: str = "openai-compatible",
-        api_key_env: str | None = None,
+        api_key: SecretStr | None = None,
         timeout_seconds: float = 30.0,
         max_retries: int = 2,
         default_generation_parameters: Mapping[str, Any] | None = None,
+        supports_json_schema: bool = True,
         transport: httpx.BaseTransport | None = None,
         sleeper: Callable[[float], None] = time.sleep,
     ) -> None:
         self.endpoint = endpoint.rstrip("/")
         self.model = model
         self.provider = provider
-        self.api_key_env = api_key_env
+        self._api_key = api_key
         self.timeout_seconds = timeout_seconds
         self.max_retries = max_retries
         self.default_generation_parameters = dict(default_generation_parameters or {})
+        self.supports_json_schema = supports_json_schema
+        self._native_transport = transport is None
         self.sleeper = sleeper
-        self.client = httpx.Client(transport=transport, follow_redirects=False)
+        self.client = httpx.Client(transport=transport, follow_redirects=False, trust_env=False)
 
     def complete(
         self,
@@ -52,24 +60,159 @@ class OpenAICompatibleModelClient:
         *,
         cancelled: Callable[[], bool] | None = None,
     ) -> ModelResponse:
+        records: list[Any] = []
+        try:
+            result = self._complete(request, cancelled=cancelled, records=records)
+        except BaseException as exc:
+            if records:
+                from app.runtime.contracts import combine_usage
+
+                exc.accounted_usage = combine_usage(  # type: ignore[attr-defined]
+                    request.accounting_component, tuple(records)
+                )
+            raise
+        if records:
+            from app.runtime.contracts import combine_usage
+
+            aggregate = combine_usage(request.accounting_component, tuple(records))
+            return replace(
+                result,
+                usage=TokenUsage(
+                    aggregate.input_tokens,
+                    aggregate.output_tokens,
+                    aggregate.normalized_total(),
+                    aggregate.reported,
+                    calls=tuple(records),
+                    measured_cost_usd=aggregate.measured_cost_usd,
+                ),
+            )
+        return result
+
+    def _post(
+        self,
+        request: ModelRequest,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: float,
+        records: list[Any],
+        attempt: int = 0,
+    ) -> httpx.Response:
+        from app.model_clients.accounting import raw_usage
+        from app.runtime.contracts import ResourceReservation
+
+        accounting = request.accounting
+        from app.core.security import public_config
+
+        parameters = {
+            "source": "transport_payload",
+            "parameters": public_config({
+                key: value for key, value in payload.items()
+                if key not in {"messages", "model", "tools"}
+            }),
+        }
+        call_id = (
+            accounting.begin(
+                request.accounting_component,
+                replace(
+                    request.reservation
+                    or ResourceReservation(estimated_cost_usd=None, upper_bound=False),
+                    provider_calls=1,
+                ),
+                provider=self.provider,
+                model=self.model,
+                phase=request.accounting_phase,
+                request_parameters=parameters,
+            )
+            if accounting
+            else None
+        )
+        usage = None
+        started = True
+        response = None
+        observed_at = time.monotonic()
+        try:
+            response = self.client.post(
+                self.endpoint, json=payload, headers=headers, timeout=timeout
+            )
+            with suppress(ValueError):
+                body = response.json()
+                usage = raw_usage(
+                    body,
+                    request.accounting_component,
+                    provider=self.provider,
+                    model=str(body.get("model") or self.model)
+                    if isinstance(body, dict)
+                    else self.model,
+                )
+            return response
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            started = False
+            raise
+        finally:
+            from app.inference import transport_receipt
+            from app.runtime.contracts import UsageRecord
+
+            receipt = transport_receipt(
+                endpoint=self.endpoint, provider=self.provider, model=self.model,
+                request=json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(),
+                response=response, latency_ms=round((time.monotonic() - observed_at) * 1000),
+                native_transport=self._native_transport, attempt=attempt,
+                binding={key: request.metadata[key] for key in ("run_id", "turn_index")
+                         if key in request.metadata},
+            )
+            usage = usage or UsageRecord(
+                request.accounting_component, source="unavailable_after_start"
+            )
+            usage = replace(usage, provider_metadata={**(usage.provider_metadata or {}),
+                                                      "inference": receipt})
+            if accounting is not None and call_id is not None:
+                records.append(accounting.finish(call_id, usage, started=started))
+            else:
+                from decimal import Decimal
+
+                from app.runtime.contracts import UsageRecord
+
+                observed = usage or UsageRecord(
+                    request.accounting_component,
+                    provider=self.provider,
+                    model=self.model,
+                    source="unavailable_after_start",
+                )
+                observed = replace(observed, request_parameters=parameters)
+                if not started:
+                    observed = UsageRecord(
+                        request.accounting_component,
+                        0,
+                        0,
+                        0,
+                        Decimal("0"),
+                        True,
+                        measured_cost_usd=Decimal("0"),
+                        source="request_not_started",
+                        provider_metadata={"inference": receipt},
+                    )
+                records.append(
+                    replace(observed, call_id=str(uuid4()), phase=request.accounting_phase)
+                )
+
+    def _complete(
+        self, request: ModelRequest, *, cancelled: Callable[[], bool] | None, records: list[Any]
+    ) -> ModelResponse:
         payload = self._build_payload(request)
         headers = {"content-type": "application/json"}
-        if self.api_key_env:
-            api_key = os.getenv(self.api_key_env)
-            if not api_key:
-                raise ModelAuthenticationError(
-                    f"Model credential environment variable {self.api_key_env!r} is not set"
-                )
-            headers["authorization"] = f"Bearer {api_key}"
-        timeout = request.timeout_seconds or self.timeout_seconds
+        if self._api_key is not None:
+            headers["authorization"] = f"Bearer {self._api_key.get_secret_value()}"
+        timeout = (
+            min(request.timeout_seconds, self.timeout_seconds)
+            if request.timeout_seconds is not None
+            else self.timeout_seconds
+        )
         for attempt in range(self.max_retries + 1):
             if cancelled is not None and cancelled():
                 raise ModelCancelledError("Model request was cancelled")
             started = time.monotonic()
             try:
-                response = self.client.post(
-                    self.endpoint, json=payload, headers=headers, timeout=timeout
-                )
+                response = self._post(request, payload, headers, timeout, records, attempt)
             except httpx.TimeoutException as exc:
                 if attempt < self.max_retries:
                     self._backoff(attempt, cancelled)
@@ -80,6 +223,8 @@ class OpenAICompatibleModelClient:
                     self._backoff(attempt, cancelled)
                     continue
                 raise ModelUnavailableError("Model endpoint is unavailable") from exc
+            if cancelled is not None and cancelled():
+                raise ModelCancelledError("Model request was cancelled")
             latency_ms = round((time.monotonic() - started) * 1000)
             if response.status_code in {401, 403}:
                 raise ModelAuthenticationError("Model endpoint rejected authentication")
@@ -93,8 +238,11 @@ class OpenAICompatibleModelClient:
                     self._backoff(attempt, cancelled)
                     continue
                 raise ModelUnavailableError(f"Model endpoint returned HTTP {response.status_code}")
-            if response.is_error:
-                raise ModelProtocolError(f"Model endpoint returned HTTP {response.status_code}")
+            if not response.is_success:
+                raise ModelProtocolError(
+                    f"Model endpoint returned HTTP {response.status_code}",
+                    status_code=response.status_code,
+                )
             return self._parse_response(response, latency_ms)
         raise ModelUnavailableError("Model request retry loop ended unexpectedly")
 
@@ -108,6 +256,19 @@ class OpenAICompatibleModelClient:
                         "role": message.role,
                         "content": message.content,
                         "name": message.name,
+                        "tool_call_id": message.tool_call_id,
+                        "tool_calls": [
+                            {
+                                "id": call.id,
+                                "type": "function",
+                                "function": {
+                                    "name": call.name,
+                                    "arguments": json.dumps(dict(call.arguments)),
+                                },
+                            }
+                            for call in message.tool_calls
+                        ]
+                        or None,
                     }.items()
                     if value is not None
                 }
@@ -117,10 +278,14 @@ class OpenAICompatibleModelClient:
             **dict(request.generation_parameters),
         }
         if request.response_schema is not None:
-            payload["response_format"] = {
-                "type": "json_schema",
-                "json_schema": {"name": "response", "schema": request.response_schema},
-            }
+            payload["response_format"] = (
+                {
+                    "type": "json_schema",
+                    "json_schema": {"name": "response", "schema": request.response_schema},
+                }
+                if self.supports_json_schema
+                else {"type": "json_object"}
+            )
         if request.tools:
             payload["tools"] = [
                 {
@@ -140,7 +305,18 @@ class OpenAICompatibleModelClient:
             body = response.json()
             choice = body["choices"][0]
             message = choice["message"]
-            content = message.get("content") or ""
+            if not isinstance(message, dict):
+                raise TypeError
+            content = message.get("content")
+            if content is None:
+                content = ""
+            if not isinstance(content, str):
+                raise TypeError
+            calls = message.get("tool_calls")
+            if calls is None:
+                calls = []
+            if not isinstance(calls, list):
+                raise TypeError
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise ModelProtocolError("Model response did not match the expected protocol") from exc
         structured_output: Mapping[str, Any] | None = None
@@ -152,36 +328,38 @@ class OpenAICompatibleModelClient:
             except json.JSONDecodeError:
                 structured_output = None
         tool_calls: list[ModelToolCall] = []
-        for item in message.get("tool_calls") or []:
+        for item in calls:
             try:
-                arguments = json.loads(item["function"].get("arguments") or "{}")
+                function = item["function"]
+                if not isinstance(function, dict):
+                    raise TypeError
+                raw_arguments = function.get("arguments")
+                if raw_arguments is not None and not isinstance(raw_arguments, str):
+                    raise TypeError
+                arguments = json.loads(raw_arguments or "{}")
                 if not isinstance(arguments, dict):
                     raise TypeError
                 tool_calls.append(
                     ModelToolCall(
                         id=str(item["id"]),
-                        name=str(item["function"]["name"]),
+                        name=str(function["name"]),
                         arguments=arguments,
                     )
                 )
             except (KeyError, TypeError, json.JSONDecodeError) as exc:
                 raise ModelProtocolError("Model tool call was malformed") from exc
-        usage_data = body.get("usage") or {}
-        input_tokens = self._optional_int(usage_data.get("prompt_tokens"))
-        output_tokens = self._optional_int(usage_data.get("completion_tokens"))
-        total_tokens = self._optional_int(usage_data.get("total_tokens"))
-        usage_reported = any(
-            value is not None for value in (input_tokens, output_tokens, total_tokens)
-        )
+        from app.model_clients.accounting import raw_usage
+
+        usage = raw_usage(body, "red_agent", provider=self.provider, model=self.model)
         return ModelResponse(
-            text=str(content),
+            text=content,
             structured_output=structured_output,
             tool_calls=tuple(tool_calls),
             usage=TokenUsage(
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                total_tokens=total_tokens,
-                reported=usage_reported,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                total_tokens=usage.total_tokens,
+                reported=usage.reported,
             ),
             latency_ms=latency_ms,
             provider=self.provider,
@@ -196,10 +374,6 @@ class OpenAICompatibleModelClient:
         if cancelled is not None and cancelled():
             raise ModelCancelledError("Model request was cancelled")
         self.sleeper(min(0.25 * (2**attempt), 2.0))
-
-    @staticmethod
-    def _optional_int(value: object) -> int | None:
-        return int(value) if isinstance(value, int | float) else None
 
     def close(self) -> None:
         self.client.close()
