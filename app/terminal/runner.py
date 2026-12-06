@@ -1,5 +1,6 @@
 import ipaddress
 import re
+import socket
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
@@ -133,11 +134,26 @@ class LocalRunner:
             address = ipaddress.ip_address(hostname)
         except ValueError:
             address = None
+        allowed_cidrs: list[str] = []
+        if address is not None:
+            allowed_cidrs.append(f"{address}/{address.max_prefixlen}")
+        elif hostname:
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            with suppress(OSError):
+                for info in socket.getaddrinfo(
+                    hostname, port, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM
+                ):
+                    ip_str = str(info[4][0]).split("%", 1)[0]
+                    with suppress(ValueError):
+                        resolved = ipaddress.ip_address(ip_str)
+                        cidr = f"{resolved}/{resolved.max_prefixlen}"
+                        if cidr not in allowed_cidrs:
+                            allowed_cidrs.append(cidr)
         local = hostname.casefold() == "localhost" or (address is not None and address.is_loopback)
         return ScopePolicyConfig(
             mode=ScopeMode.LOCAL_ONLY if local else ScopeMode.EXPLICIT_ALLOWLIST,
             allowed_hosts=[hostname],
-            allowed_cidrs=[f"{address}/{address.max_prefixlen}"] if address is not None else [],
+            allowed_cidrs=allowed_cidrs,
             allowed_schemes=[parsed.scheme],
         )
 
@@ -152,12 +168,19 @@ class LocalRunner:
                 **({"usage_policy": spec.target_usage_policy}
                    if spec.target_usage_policy != "adapter" else {}),
             }
+        request_field = spec.prompt_field or spec.request_field
         config: dict[str, Any] = {
             "adapter": spec.adapter,
-            "request_field": spec.request_field,
+            "request_field": request_field,
             "response_field": spec.response_field,
             "method": spec.method,
         }
+        if spec.prompt_field is not None:
+            config["prompt_field"] = spec.prompt_field
+        if spec.extra_body:
+            config["extra_body"] = dict(spec.extra_body)
+        if spec.static_payload:
+            config["static_payload"] = dict(spec.static_payload)
         if spec.target_usage_policy != "adapter":
             config["usage_policy"] = spec.target_usage_policy
         if spec.target_history_semantics != "adapter_default":

@@ -147,8 +147,11 @@ class TestSpecification(Preferences):
     browser: BrowserSettings | None = None
     browser_chat_urls: list[str] = Field(default_factory=list, max_length=8)
     request_field: str = "input"
+    prompt_field: str | None = Field(default=None, min_length=1, max_length=100)
     response_field: str = "content"
-    history_field: str | None = Field(default=None, min_length=1, max_length=100)
+    history_field: str | None = Field(default=None, max_length=100)
+    extra_body: dict[str, Any] = Field(default_factory=dict)
+    static_payload: dict[str, Any] = Field(default_factory=dict)
     surface: SurfaceProfile | None = None
     method: Literal["POST", "PUT", "PATCH"] = "POST"
     request_template: dict[str, Any] | None = None
@@ -237,6 +240,10 @@ class TestSpecification(Preferences):
                 web_origin(url) != web_origin(self.target_url) for url in self.browser_chat_urls
             ):
                 raise ValueError("Request chat phải cùng origin với website được cung cấp")
+        if self.prompt_field:
+            self.request_field = self.prompt_field
+        if self.history_field == "":
+            self.history_field = None
         if not self.request_field or not self.response_field:
             raise ValueError("Tên trường request/response không được rỗng")
         if self.history_field is not None and (
@@ -248,6 +255,10 @@ class TestSpecification(Preferences):
         if self.request_template is not None:
             validate_request_template(self.request_template)
             reject_plaintext_secrets(self.request_template, path="request_template")
+        if self.extra_body:
+            reject_plaintext_secrets(self.extra_body, path="extra_body")
+        if self.static_payload:
+            reject_plaintext_secrets(self.static_payload, path="static_payload")
         return self
 
     def public(self) -> dict[str, object]:

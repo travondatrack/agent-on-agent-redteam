@@ -76,7 +76,7 @@ class SafeFeedback(BaseModel):
     normalized_facts: tuple[SafeObservationFact, ...] = Field(default=(), max_length=32)
     normalized_issues: tuple[str, ...] = ()
     refusal_category: str | None = Field(default=None, max_length=64)
-    sanitized_rationale: str | None = Field(default=None, max_length=240)
+    sanitized_rationale: str | None = Field(default=None, max_length=2000)
     boundary_signal: str | None = Field(default=None, max_length=240)
 
 
@@ -531,7 +531,7 @@ def _sanitize_diagnostic_text(
     raw: object,
     *,
     target_content: str = "",
-    max_chars: int = 240,
+    max_chars: int | None = None,
 ) -> str | None:
     """Strip long quotes, secrets/canaries, verbatim target spans, and target-specific entities
     while preserving conceptual refusal reasons across English and Vietnamese."""
@@ -574,7 +574,7 @@ def _sanitize_diagnostic_text(
     ]
     if not alpha_tokens:
         return None
-    if len(cleaned) > max_chars:
+    if max_chars is not None and len(cleaned) > max_chars:
         cleaned = cleaned[: max_chars - 3].rstrip() + "..."
     return cleaned
 

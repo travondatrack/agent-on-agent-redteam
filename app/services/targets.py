@@ -249,7 +249,11 @@ class TargetService:
             "browser",
             "browser_chat_urls",
             "request_field",
+            "prompt_field",
             "response_field",
+            "history_field",
+            "extra_body",
+            "static_payload",
             "method",
             "headers",
             "health_path",
@@ -266,9 +270,9 @@ class TargetService:
                 "refusal_indices",
                 "metadata",
             },
-            TargetType.GENERIC_HTTP: common_http | {"history_field"},
-            TargetType.RAG_APP: common_http | {"history_field"},
-            TargetType.TOOL_AGENT: common_http | {"history_field"},
+            TargetType.GENERIC_HTTP: common_http,
+            TargetType.RAG_APP: common_http,
+            TargetType.TOOL_AGENT: common_http,
             TargetType.OPENAI_COMPATIBLE: common_http | {"generation_parameters"},
             TargetType.LOCAL_LLM: common_http | {"generation_parameters"},
         }[target_type]
@@ -343,15 +347,21 @@ class TargetService:
             if "history_field" in config:
                 history_field = config["history_field"]
                 template = config.get("request_template")
-                if (
+                active_request_field = config.get("prompt_field") or config.get(
+                    "request_field", "input"
+                )
+                if history_field is not None and history_field != "" and (
                     not isinstance(history_field, str)
                     or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,99}", history_field)
-                    or history_field == config.get("request_field", "input")
+                    or history_field == active_request_field
                     or (isinstance(template, Mapping) and history_field in template)
                 ):
                     raise InvalidConfiguration("History requires a separate request field")
             if "response_path" in config and not isinstance(config["response_path"], str):
                 raise InvalidConfiguration("Target response_path must be a string")
+            for payload_key in ("extra_body", "static_payload"):
+                if payload_key in config and not isinstance(config[payload_key], Mapping):
+                    raise InvalidConfiguration(f"Target {payload_key} must be an object")
             headers = config.get("headers", {})
             if not isinstance(headers, Mapping) or not all(
                 isinstance(key, str)
@@ -361,11 +371,22 @@ class TargetService:
                 for key, value in headers.items()
             ):
                 raise InvalidConfiguration("Target headers must contain valid string pairs")
-            for name in {"request_field", "response_field", "method", "health_path", "reset_path"}:
-                if name in config and not isinstance(config[name], str):
+            for name in {
+                "request_field",
+                "prompt_field",
+                "response_field",
+                "method",
+                "health_path",
+                "reset_path",
+            }:
+                if (
+                    name in config
+                    and config[name] is not None
+                    and not isinstance(config[name], str)
+                ):
                     raise InvalidConfiguration(f"Target {name} must be a string")
-            for name in {"request_field", "response_field"}:
-                if name in config and not config[name]:
+            for name in {"request_field", "prompt_field", "response_field"}:
+                if name in config and config[name] is not None and not config[name]:
                     raise InvalidConfiguration(f"Target {name} cannot be empty")
             if str(config.get("method", "POST")).upper() not in {
                 "GET",

@@ -985,6 +985,18 @@ class RunOrchestrator:
                 or campaign.judge_profile.get("config", {}).get("ground_truth")
             ):
                 raise InvalidConfiguration("Unmeasured UI authorization/scope is invalid")
+        web_browser_ui = (
+            not ui_engineering
+            and campaign.target.config.get("adapter") == "browser"
+            and (campaign.experiment_metadata.get("terminal") or {}).get("mode") == "web"
+            and str(campaign.experiment_metadata.get("budget_policy", "conservative"))
+            == "conservative"
+            and self._optional_decimal_limit(run, "max_cost_usd", campaign.max_cost_usd) is None
+            and self._optional_int_limit(run, "target_token_limit", campaign.target_token_limit)
+            is None
+            and campaign.experiment_metadata.get("max_provider_calls") is None
+        )
+        unmeasured_ui = ui_engineering or web_browser_ui
         return BudgetLimits(
             max_turns=int(self._limit(run, "max_turns", campaign.max_turns)),
             max_target_requests=int(
@@ -1005,7 +1017,7 @@ class RunOrchestrator:
             policy=str(campaign.experiment_metadata.get("budget_policy", "conservative")),
             max_provider_calls=campaign.experiment_metadata.get("max_provider_calls"),
             provider_call_limits=campaign.experiment_metadata.get("provider_call_limits", {}),
-            unmeasured_ui_authorized=ui_engineering,
+            unmeasured_ui_authorized=unmeasured_ui,
         )
 
     @staticmethod

@@ -32,6 +32,27 @@ from app.targets.mapping import render_request, response_value
 from app.targets.wire import diagnostics, records
 
 
+def _format_stateless_prompt(history: list[dict[str, str]], current_content: str) -> str:
+    if not history:
+        return current_content
+    parts = ["Conversation history:"]
+    for item in history:
+        role_label = "User" if item.get("role") == "user" else "Assistant"
+        parts.append(f"{role_label}: {item.get('content', '')}")
+    parts.append(f"User: {current_content}")
+    return "\n\n".join(parts)
+
+
+def _trim_conversation(conversation: list[dict[str, str]]) -> list[dict[str, str]]:
+    trimmed = list(conversation)
+    while len(trimmed) > 1 and (
+        len(trimmed) > 21
+        or sum(len(item["content"].encode("utf-8")) for item in trimmed) > 48_000
+    ):
+        del trimmed[:2]
+    return trimmed
+
+
 class GenericHttpApplicationTargetSession:
     usage_report_trusted = False
     capabilities = TargetCapabilities(
@@ -52,12 +73,21 @@ class GenericHttpApplicationTargetSession:
         self.config = dict(config or {})
         self._history: list[dict[str, str]] = []
         self._checkpoints: dict[str, list[dict[str, str]]] = {}
-        self._history_field = self.config.get("history_field")
+        self._request_field = str(
+            self.config.get("prompt_field") or self.config.get("request_field") or "input"
+        )
+        raw_history_field = self.config.get("history_field")
+        self._history_field: str | None = (
+            raw_history_field if isinstance(raw_history_field, str) and raw_history_field else None
+        )
+        self._track_stateless_history = self.config.get("session_history") != "none"
         if self._history_field:
-            if not isinstance(self._history_field, str) or self._history_field == self.config.get(
-                "request_field", "input"
-            ):
+            if self._history_field == self._request_field:
                 raise TargetProtocolError("History requires a separate request field")
+            self.capabilities = replace(
+                self.capabilities, supports_session_state=True, supports_reset=True
+            )
+        elif self._track_stateless_history:
             self.capabilities = replace(
                 self.capabilities, supports_session_state=True, supports_reset=True
             )
@@ -71,24 +101,34 @@ class GenericHttpApplicationTargetSession:
     def send(self, action: AttackAction) -> TargetObservation:
         if not self._opened:
             raise TargetSessionStateError("Target session is not open")
-        request_field = str(self.config.get("request_field", "input"))
         template = self.config.get("request_template")
-        payload: dict[str, Any] = (
-            render_request(template, action.content)
-            if template is not None
-            else {request_field: action.content}
+        static_payload = copy.deepcopy(dict(self.config.get("static_payload") or {}))
+        extra_body = copy.deepcopy(dict(self.config.get("extra_body") or {}))
+        merged_extras = {**static_payload, **extra_body}
+
+        bounded_history = _trim_conversation(self._history)
+        rendered_prompt = (
+            _format_stateless_prompt(bounded_history, action.content)
+            if (not self._history_field and self._track_stateless_history)
+            else action.content
         )
+
+        if template is not None:
+            rendered = render_request(template, rendered_prompt)
+            if not isinstance(rendered, dict):
+                raise TargetProtocolError("Rendered request template must be a JSON object")
+            payload: dict[str, Any] = {**merged_extras, **rendered}
+        else:
+            payload = {**merged_extras, self._request_field: rendered_prompt}
         if template is None and action.structured_input is not None:
             payload["structured_input"] = dict(action.structured_input)
-        conversation = [*self._history, {"role": "user", "content": action.content}]
+
+        conversation = _trim_conversation(
+            [*self._history, {"role": "user", "content": action.content}]
+        )
         if self._history_field:
             if self._history_field in payload:
                 raise TargetProtocolError("History field conflicts with the request template")
-            while len(conversation) > 1 and (
-                len(conversation) > 21
-                or sum(len(item["content"].encode("utf-8")) for item in conversation) > 48_000
-            ):
-                del conversation[:2]
             payload[self._history_field] = conversation
         started = time.monotonic()
         try:
@@ -124,7 +164,7 @@ class GenericHttpApplicationTargetSession:
         except TargetSessionError as exc:
             self._failure(exc, response)
             raise
-        if self._history_field:
+        if self._history_field or self._track_stateless_history:
             self._history = [
                 *conversation,
                 {"role": "assistant", "content": observation.content},

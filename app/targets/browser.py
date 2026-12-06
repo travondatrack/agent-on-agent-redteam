@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from app.core.errors import ScopeViolation
-from app.runtime.contracts import AttackAction, TargetObservation
+from app.runtime.contracts import AttackAction, ResourceReservation, TargetObservation
 from app.scope.guard import ScopeGuard
 from app.targets.base import TargetCapabilities
 from app.targets.browser_profiles import DETECT_CHAT, RESPONSE_SNAPSHOT
@@ -744,6 +744,17 @@ class BrowserTargetSession:
                 self._page.wait_for_timeout(100)
         finally:
             self._active_message = None
+
+    def resource_reservation(self, action: AttackAction) -> ResourceReservation:
+        prompt_bytes = sum(len(item.encode("utf-8")) for item in self._history) + len(
+            action.content.encode("utf-8")
+        )
+        return ResourceReservation(
+            prompt_bytes + 800,
+            estimated_cost_usd=None,
+            upper_bound=False,
+            method="unverified_browser_utf8_plus_800_output_allowance",
+        )
 
     def set_timeout(self, seconds: float) -> None:
         if not math.isfinite(seconds) or seconds <= 0:
