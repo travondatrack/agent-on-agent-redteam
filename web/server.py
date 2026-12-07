@@ -26,6 +26,8 @@ from app.schemas.evaluation import EvaluationCapabilitiesRead
 from app.schemas.judge_settings import JudgeSettings
 from app.schemas.session import Preferences
 from app.services.evaluation import evaluation_capabilities
+from web.chat_api import ChatMountContext, mount_chat
+from web.chat_settings import create_chat_deepseek_client
 from web.contracts import (
     ArchiveArtifact,
     ConversationCreate,
@@ -196,6 +198,21 @@ def create_workbench(
     app.include_router(forge_evaluation.router)
     app.include_router(functional_evaluation.router)
     app.include_router(synthetic_research_routes(state_dir))
+
+    chat_context = ChatMountContext(
+        app=app,
+        state_dir=state_dir,
+        local_non_demo=allow_provider_check,
+        authorize=providers.authorize,
+        read_web_run=web_runs.detail,
+        read_history_run=history.run,
+        cli_database=history.database,
+        cli_snapshot_version=history.snapshot_version,
+        archive_root=root,
+        archive_artifacts=history.artifacts,
+        create_deepseek_client=lambda: create_chat_deepseek_client(configured, registry),
+    )
+    mount_chat(chat_context)
 
     @app.middleware("http")
     async def protect(request: Request, call_next):

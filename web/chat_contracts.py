@@ -1,0 +1,115 @@
+from typing import Annotated, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+
+Language = Literal["vi", "en"]
+Intent = Literal["help", "summary", "stop", "judge", "coverage", "accounting"]
+SourceKind = Literal["web_sqlite", "cli_snapshot", "archive"]
+RunKey = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_-]{1,128}$")]
+
+
+class ChatError(Exception):
+    def __init__(self, status: int, code: str, detail: str):
+        self.status = status
+        self.code = code
+        self.detail = detail
+        super().__init__(detail)
+
+
+class Contract(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class IntentPrediction(Contract):
+    intent: Intent | None
+    turn_index: Annotated[int, Field(strict=True, ge=0, le=2**31 - 1)] | None
+
+
+class HelpScope(Contract):
+    kind: Literal["help"]
+
+
+class RunScope(Contract):
+    kind: Literal["run"]
+    run_key: RunKey
+
+
+class CreateSession(Contract):
+    scope: Annotated[HelpScope | RunScope, Field(discriminator="kind")]
+    language: Language = "vi"
+
+
+class RenameSession(Contract):
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+
+
+class SendMessage(Contract):
+    request_id: UUID
+    text: str
+    intent_hint: Intent | None = None
+
+    @field_validator("text")
+    @classmethod
+    def validate_text(cls, value: str) -> str:
+        if not 1 <= len(value.strip()) <= 2000:
+            raise ValueError("Invalid message length")
+        return value
+
+
+class Source(Contract):
+    kind: SourceKind
+    label: str
+    run_key: RunKey
+    run_id: str
+
+
+class Pin(Contract):
+    source: Source
+    identity: str
+
+
+class ChatSession(Contract):
+    id: UUID
+    scope: HelpScope | RunScope
+    title: str
+    language: Language
+    source: Source | None
+    created_at: str
+    updated_at: str
+
+
+class Citation(Contract):
+    id: str
+    kind: Literal["runs", "evidence", "coverage", "analytics", "help"]
+    label: str
+    source: Source | None = None
+    turn_index: int | None = None
+    href: str | None = None  # Fixed help links only. Run links are resolved on demand.
+
+
+class Answer(Contract):
+    status: Literal["answered", "clarification_required", "insufficient_data"]
+    text: str
+    intent: Intent | None = None
+    citations: list[Citation] = Field(default_factory=list)
+
+
+class Exchange(Contract):
+    seq: int
+    request_id: UUID
+    created_at: str
+    user_text: str
+    source: Source | None
+    answer: Answer
+
+
+class SessionsPage(Contract):
+    items: list[ChatSession]
+    next_cursor: str | None
+
+
+class MessagesPage(Contract):
+    session: ChatSession
+    items: list[Exchange]
+    next_before_seq: int | None
