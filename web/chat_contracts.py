@@ -26,6 +26,20 @@ class IntentPrediction(Contract):
     turn_index: Annotated[int, Field(strict=True, ge=0, le=2**31 - 1)] | None
 
 
+class DialogueReply(Contract):
+    project_intent: Intent | None
+    text: Annotated[str, StringConstraints(strip_whitespace=True, max_length=5000)]
+
+
+class ReportParagraph(Contract):
+    text: Annotated[str, Field(min_length=1, max_length=1500)]
+    sources: Annotated[list[str], Field(min_length=1, max_length=12)]
+
+
+class ReportDraft(Contract):
+    paragraphs: Annotated[list[ReportParagraph], Field(min_length=1, max_length=5)]
+
+
 class HelpScope(Contract):
     kind: Literal["help"]
 
@@ -79,13 +93,30 @@ class ChatSession(Contract):
     updated_at: str
 
 
+class EvidenceExcerpt(Contract):
+    id: str
+    kind: Literal["message", "event", "record"]
+    sequence: int
+    turn_index: int | None
+    text: str
+
+
+class EvidenceSelection(Contract):
+    refs: Annotated[list[str], Field(min_length=1, max_length=4)]
+
+
 class Citation(Contract):
     id: str
-    kind: Literal["runs", "evidence", "coverage", "analytics", "help"]
+    kind: Literal["runs", "evidence", "coverage", "analytics", "help", "excerpt"]
     label: str
     source: Source | None = None
     turn_index: int | None = None
     href: str | None = None  # Fixed help links only. Run links are resolved on demand.
+
+
+class TimelineChange(Contract):
+    before: str
+    after: str
 
 
 class Answer(Contract):
@@ -93,6 +124,7 @@ class Answer(Contract):
     text: str
     intent: Intent | None = None
     citations: list[Citation] = Field(default_factory=list)
+    timeline_changes: list[TimelineChange] = Field(default_factory=list)
 
 
 class Exchange(Contract):

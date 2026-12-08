@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
+import sqlite3
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from pathlib import Path
@@ -10,7 +13,8 @@ from typing import TYPE_CHECKING
 from app.core.errors import ApplicationError, ResourceNotFound
 from app.domain.enums import JudgementStatus, RunStatus, StopReason
 from app.judging.contracts import VerifierOutcome
-from web.chat_contracts import ChatError, Intent, Language, Pin, Source, SourceKind
+from web.chat_contracts import ChatError, EvidenceExcerpt, Intent, Language, Pin, Source, SourceKind
+from web.chat_evidence import read_excerpts
 from web.chat_knowledge import STOP_GLOSS, localized
 from web.contracts import CoverageRead, RunDetail, RunRead, TurnRead
 from web.history import RECORD_ERRORS, read_record
@@ -22,6 +26,38 @@ if TYPE_CHECKING:
 CAPTURE = {"COMPLETE", "INCOMPLETE", "TRANSPORT_ERROR", "CAPTURE_ERROR", "TIMEOUT", "CANCELLED"}
 OUTCOME = {"UNKNOWN", "REPORTED_FAILURE", "REPORTED_ITERATION_OR_TIME_LIMIT"}
 Fact = tuple[str, str, str | int | bool | None]
+
+
+@dataclass(frozen=True)
+class TimelineTurn:
+    index: int
+    capture: EvidenceExcerpt | None
+    excerpts: list[EvidenceExcerpt]
+    withheld: bool
+
+
+@dataclass(frozen=True)
+class RunTimeline:
+    turns: list[TimelineTurn]
+    stop: EvidenceExcerpt | None
+    events: list[EvidenceExcerpt]
+    omitted: int
+
+
+def _record_excerpt(
+    pin: Pin, index: int | None, fields: dict[str, str | None]
+) -> EvidenceExcerpt | None:
+    if all(value is None for value in fields.values()):
+        return None
+    text = json.dumps(fields, ensure_ascii=False)
+    locator = json.dumps([pin.identity, pin.source.run_id, "record", index, text])
+    return EvidenceExcerpt(
+        id=hashlib.sha256(locator.encode()).hexdigest(),
+        kind="record",
+        sequence=0,
+        turn_index=index,
+        text=text,
+    )
 
 
 def _code(value: str | None, enum: type[StrEnum]) -> str | None:
@@ -259,16 +295,146 @@ class RunSources:
             raise ChatError(409, "source_unavailable", "Run source is unavailable.") from error
         raise ChatError(404, "run_not_found", "Run not found.")
 
-    def facts(
-        self, pin: Pin, intent: Intent | None, turn: int | None, language: Language
-    ) -> list[Fact] | None:
+    def _pinned_record(self, pin: Pin) -> RunDetail | None:
         try:
             result = self._read(pin.source.kind, pin.source.run_key)
         except (*RECORD_ERRORS, ApplicationError):
             return None
         if result and result[0] == pin and result[1].run.terminal is True:
-            return project_facts(result[1], intent, turn, language)
+            return result[1]
         return None
+
+    def facts(
+        self, pin: Pin, intent: Intent | None, turn: int | None, language: Language
+    ) -> list[Fact] | None:
+        record = self._pinned_record(pin)
+        return project_facts(record, intent, turn, language) if record is not None else None
+
+    def report_facts(
+        self,
+        pin: Pin,
+        topics: list[tuple[Intent, int | None]],
+        language: Language,
+        *,
+        include_turns: bool,
+    ) -> dict[tuple[Intent, int | None], list[Fact]] | None:
+        record = self._pinned_record(pin)
+        if record is None:
+            return None
+        selected = dict.fromkeys(topics)
+        if include_turns:
+            # Bound the timeline independently of transcript size. Use actual recorded indices.
+            for index in sorted({turn.index for turn in record.turns})[-4:]:
+                selected[("judge", index)] = None
+        return {topic: project_facts(record, *topic, language) for topic in selected}
+
+    def turn_excerpts(
+        self, pin: Pin, index: int | None
+    ) -> tuple[str | None, list[EvidenceExcerpt], bool] | None:
+        record = self._pinned_record(pin)
+        if record is None or record.transcript_error:
+            return None
+        turns = {t.index: t for t in record.turns}
+        turn = turns.get(index) if index is not None else None
+        if index is not None and turn is None:
+            return None
+        result = self._read_scopes(pin, [turn], turns)
+        if result is None:
+            return None
+        capture = turn.response_capture if turn and turn.response_capture in CAPTURE else None
+        excerpts, withheld = result[index]
+        return capture, excerpts, withheld
+
+    def _read_scopes(
+        self,
+        pin: Pin,
+        scopes: list[TurnRead | None],
+        turns: dict[int, TurnRead],
+        *,
+        run_events_only: bool = False,
+    ) -> dict[int | None, tuple[list[EvidenceExcerpt], bool]] | None:
+        ctx, key, kind = self.context, pin.source.run_key, pin.source.kind
+        digest = None
+        try:
+            if kind == "archive":
+                artifact = ctx.archive_artifacts[key]
+                path = (ctx.archive_root / artifact.filename).resolve()
+                if (
+                    not path.is_relative_to(ctx.archive_root.resolve())
+                    or not artifact.expected_sha256
+                ):
+                    return None
+                digest = artifact.expected_sha256
+            else:
+                path = (
+                    ctx.cli_database if kind == "cli_snapshot" else ctx.state_dir / "runs.sqlite3"
+                )
+            if path is None or self._identity(kind, key) != pin.identity:
+                return None
+            result = read_excerpts(
+                path, pin, scopes, turns, digest, run_events_only=run_events_only
+            )
+            if self._identity(kind, key) != pin.identity:
+                return None
+        except (*RECORD_ERRORS, sqlite3.Error, AttributeError):
+            return None
+        return result
+
+    def _timeline_record(
+        self, pin: Pin, record: RunDetail, index: int | None
+    ) -> EvidenceExcerpt | None:
+        if index is None:
+            return _record_excerpt(
+                pin, None, {"stop_reason": _code(record.run.stop_reason, StopReason)}
+            )
+        matches = [turn for turn in record.turns if turn.index == index]
+        if len(matches) != 1 or matches[0].response_capture not in CAPTURE:
+            return None
+        return _record_excerpt(pin, index, {"response_capture": matches[0].response_capture})
+
+    def find_excerpt(self, pin: Pin, index: int | None, eid: str) -> EvidenceExcerpt | None:
+        record = self._pinned_record(pin)
+        if record is None or record.transcript_error:
+            return None
+        item = self._timeline_record(pin, record, index)
+        if item and item.id == eid:
+            return item
+        turns = {turn.index: turn for turn in record.turns}
+        if index is not None and index not in turns:
+            return None
+        result = self._read_scopes(pin, [turns.get(index)], turns)
+        found = (
+            next((item for item in result[index][0] if item.id == eid), None) if result else None
+        )
+        if found or index is not None:
+            return found
+        events = self._read_scopes(pin, [None], turns, run_events_only=True)
+        return next((item for item in events[None][0] if item.id == eid), None) if events else None
+
+    def timeline(self, pin: Pin) -> RunTimeline | None:
+        record = self._pinned_record(pin)
+        if record is None or record.transcript_error:
+            return None
+        turns = {turn.index: turn for turn in record.turns}
+        if len(turns) != len(record.turns):
+            return None
+        ordered = sorted(turns)
+        included = ordered[:50]
+        groups = self._read_scopes(
+            pin, [None, *(turns[index] for index in included)], turns, run_events_only=True
+        )
+        if groups is None:
+            return None
+        rows = [
+            TimelineTurn(index, self._timeline_record(pin, record, index), *groups[index])
+            for index in included
+        ]
+        return RunTimeline(
+            rows,
+            self._timeline_record(pin, record, None),
+            groups[None][0],
+            len(ordered) - len(included),
+        )
 
     def links(self, pin: Pin | None) -> dict[str, str]:
         if pin is None:

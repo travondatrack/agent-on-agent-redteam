@@ -221,7 +221,13 @@ class ChatStore:
             return self._check_request(conn, sid, message)
 
     def append(
-        self, sid: UUID, message: SendMessage, expected_seq: int, answer: Answer
+        self,
+        sid: UUID,
+        message: SendMessage,
+        expected_seq: int,
+        answer: Answer,
+        *,
+        used_run: bool = True,
     ) -> Exchange:
         with self._connection(write=True) as conn:
             state, saved = self._check_request(conn, sid, message)
@@ -234,7 +240,7 @@ class ChatStore:
                 request_id=message.request_id,
                 created_at=_now(),
                 user_text=message.text,
-                source=state.session.source,
+                source=state.session.source if used_run else None,
                 answer=answer,
             )
             conn.execute(

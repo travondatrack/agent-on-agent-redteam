@@ -16,6 +16,7 @@ from web.chat_contracts import (
     ChatError,
     ChatSession,
     CreateSession,
+    EvidenceExcerpt,
     Exchange,
     MessagesPage,
     RenameSession,
@@ -25,7 +26,7 @@ from web.chat_contracts import (
 )
 from web.chat_knowledge import DeepSeekClassifier
 from web.chat_service import ChatService
-from web.chat_settings import chat_enabled, deepseek_enabled
+from web.chat_settings import chat_enabled, deepseek_enabled, reports_enabled
 from web.chat_store import ChatStore
 from web.contracts import ArchiveArtifact, RunDetail
 
@@ -63,7 +64,7 @@ def mount_chat(context: ChatMountContext) -> None:
         if deepseek_enabled() and context.create_deepseek_client is not None
         else None
     )
-    service = ChatService(store, sources, classifier)
+    service = ChatService(store, sources, classifier, reports=reports_enabled())
 
     def require_operator(request: Request) -> None:
         context.authorize(request)
@@ -132,6 +133,24 @@ def mount_chat(context: ChatMountContext) -> None:
     @secured.post("/sessions/{sid}/messages")
     def send(sid: UUID, payload: SendMessage) -> Exchange:
         return service.send(sid, payload)
+
+    @secured.get("/sessions/{sid}/messages/{seq}/excerpts/{eid}")
+    def excerpt(
+        sid: UUID,
+        seq: Annotated[int, PathParam(ge=1, le=100)],
+        eid: Annotated[str, PathParam(pattern=r"^[a-f0-9]{64}$")],
+        response: Response,
+    ) -> EvidenceExcerpt:
+        state = store.get(sid)
+        items = store.messages(sid, before=seq + 1).items
+        if state.pin and items and items[-1].seq == seq:
+            for c in items[-1].answer.citations:
+                if c.kind == "excerpt" and c.id == eid and c.source == state.pin.source:
+                    item = sources.find_excerpt(state.pin, c.turn_index, eid)
+                    if item is not None:
+                        response.headers["Cache-Control"] = "no-store"
+                        return item
+        raise ChatError(404, "excerpt_unavailable", "The cited excerpt is unavailable.")
 
     @secured.get("/sessions/{sid}/source-links")
     def source_links(sid: UUID) -> dict[str, str]:
