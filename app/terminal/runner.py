@@ -204,6 +204,14 @@ class LocalRunner:
             config["response_path"] = spec.response_path
         if spec.history_field is not None:
             config["history_field"] = spec.history_field
+        if spec.url_field is not None:
+            config["url_field"] = spec.url_field
+        if spec.upload_endpoint is not None:
+            config["upload_endpoint"] = spec.upload_endpoint
+            config["upload_file_field"] = spec.upload_file_field
+            config["upload_format"] = spec.upload_format
+            if spec.upload_extra_fields:
+                config["upload_extra_fields"] = dict(spec.upload_extra_fields)
         if spec.adapter_config:
             config["adapter_config"] = spec.adapter_config
         return config

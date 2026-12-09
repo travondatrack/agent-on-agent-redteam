@@ -42,6 +42,8 @@ class ScopedHttpClient:
         *,
         headers: Mapping[str, str] | None = None,
         json: Any = None,
+        files: Any = None,
+        data: Mapping[str, Any] | None = None,
         bounded_body: bool = False,
     ) -> tuple[httpx.Response, ScopeDecision]:
         current_url = url
@@ -67,11 +69,22 @@ class ScopedHttpClient:
             if self.before_request is not None:
                 self.before_request()
             self.requests_started += 1
-            response = (
-                self._bounded_response(method, current_url, current_headers, json)
-                if bounded_body
-                else self.client.request(method, current_url, headers=current_headers, json=json)
-            )
+            if files is not None:
+                response = self.client.request(
+                    method,
+                    current_url,
+                    headers=current_headers,
+                    files=files,
+                    data=dict(data) if data is not None else None,
+                )
+            else:
+                response = (
+                    self._bounded_response(method, current_url, current_headers, json)
+                    if bounded_body
+                    else self.client.request(
+                        method, current_url, headers=current_headers, json=json
+                    )
+                )
             if response.status_code not in {301, 302, 303, 307, 308}:
                 return response, decision
             location = response.headers.get("location")

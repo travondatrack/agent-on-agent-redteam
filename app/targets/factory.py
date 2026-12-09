@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import urljoin
 
 import httpx
 
@@ -50,6 +51,13 @@ class TargetSessionRegistry:
             raise InvalidConfiguration(
                 f"No target adapter is registered for {target.type.value}"
             ) from exc
+        effective_allowed_urls = allowed_urls
+        if effective_allowed_urls is not None and isinstance(target.config, dict):
+            upload_ep = target.config.get("upload_endpoint")
+            if isinstance(upload_ep, str) and upload_ep and target.base_url:
+                resolved_upload = urljoin(target.base_url, upload_ep)
+                if resolved_upload not in effective_allowed_urls:
+                    effective_allowed_urls = (*effective_allowed_urls, resolved_upload)
         return builder(
             target=target,
             scope_policy=scope_policy,
@@ -58,7 +66,11 @@ class TargetSessionRegistry:
             transport=transport,
             **({"runtime_headers": runtime_headers} if runtime_headers is not None else {}),
             **({"execution_binding": execution_binding} if execution_binding is not None else {}),
-            **({"allowed_urls": allowed_urls} if allowed_urls is not None else {}),
+            **(
+                {"allowed_urls": effective_allowed_urls}
+                if effective_allowed_urls is not None
+                else {}
+            ),
         )
 
 
@@ -151,10 +163,13 @@ def _generic_builder(**kwargs: Any) -> TargetSession:
         )
         protocol_session.cancelled = kwargs.get("cancelled")
         return protocol_session
+    from app.targets.staging import default_indirect_payload_server
+
     return GenericHttpApplicationTargetSession(
         base_url=target.base_url,
         client=_scoped_client(kwargs),
         config=_runtime_config(kwargs),
+        staging_server=default_indirect_payload_server(),
     )
 
 

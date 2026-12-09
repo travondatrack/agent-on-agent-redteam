@@ -51,6 +51,25 @@ class TelemetryRecorder:
             "target": self._usage(observation.usage if observation else None),
             "evaluation": self._usage(evaluation.usage if evaluation else None),
         }
+        telemetry_metrics = (
+            {
+                "latency_ms": observation.latency_ms,
+                "response_bytes": (
+                    observation.response_bytes
+                    if observation.response_bytes is not None
+                    else len(observation.content.encode("utf-8"))
+                ),
+                "timed_out": observation.timed_out,
+                "output_chars": len(observation.content),
+            }
+            if observation is not None
+            else (
+                {"latency_ms": None, "response_bytes": 0, "timed_out": True, "output_chars": 0}
+                if isinstance(target_response_lifecycle, Mapping)
+                and target_response_lifecycle.get("timed_out") is True
+                else None
+            )
+        )
         turn = self.transcripts.add_turn(
             run_id=run_id,
             turn_index=turn_index,
@@ -59,6 +78,11 @@ class TelemetryRecorder:
             progress={
                 **(dict(evaluation.metadata) if evaluation else {}),
                 **(dict(extra_progress) if extra_progress else {}),
+                **(
+                    {"telemetry_metrics": telemetry_metrics}
+                    if telemetry_metrics is not None
+                    else {}
+                ),
                 **({"target_response_lifecycle": dict(target_response_lifecycle)}
                    if target_response_lifecycle is not None else {}),
             },
@@ -127,6 +151,12 @@ class TelemetryRecorder:
                 {
                     "turn_index": turn_index,
                     "latency_ms": observation.latency_ms,
+                    "response_bytes": (
+                        observation.response_bytes
+                        if observation.response_bytes is not None
+                        else len(observation.content.encode("utf-8"))
+                    ),
+                    "timed_out": observation.timed_out,
                     "refusal_detected": observation.refusal_detected,
                     "application_events": [
                         event.as_dict() for event in observation.application_events

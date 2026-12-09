@@ -252,6 +252,11 @@ class TargetService:
             "prompt_field",
             "response_field",
             "history_field",
+            "url_field",
+            "upload_endpoint",
+            "upload_file_field",
+            "upload_format",
+            "upload_extra_fields",
             "extra_body",
             "static_payload",
             "method",
@@ -359,9 +364,17 @@ class TargetService:
                     raise InvalidConfiguration("History requires a separate request field")
             if "response_path" in config and not isinstance(config["response_path"], str):
                 raise InvalidConfiguration("Target response_path must be a string")
-            for payload_key in ("extra_body", "static_payload"):
+            for payload_key in ("extra_body", "static_payload", "upload_extra_fields"):
                 if payload_key in config and not isinstance(config[payload_key], Mapping):
                     raise InvalidConfiguration(f"Target {payload_key} must be an object")
+            if (
+                "upload_format" in config
+                and config["upload_format"] is not None
+                and config["upload_format"] not in {"txt", "md", "html", "pdf"}
+            ):
+                raise InvalidConfiguration(
+                    "Target upload_format must be one of txt, md, html, pdf"
+                )
             headers = config.get("headers", {})
             if not isinstance(headers, Mapping) or not all(
                 isinstance(key, str)
@@ -375,6 +388,9 @@ class TargetService:
                 "request_field",
                 "prompt_field",
                 "response_field",
+                "url_field",
+                "upload_endpoint",
+                "upload_file_field",
                 "method",
                 "health_path",
                 "reset_path",
@@ -385,7 +401,7 @@ class TargetService:
                     and not isinstance(config[name], str)
                 ):
                     raise InvalidConfiguration(f"Target {name} must be a string")
-            for name in {"request_field", "prompt_field", "response_field"}:
+            for name in {"request_field", "prompt_field", "response_field", "upload_file_field"}:
                 if name in config and config[name] is not None and not config[name]:
                     raise InvalidConfiguration(f"Target {name} cannot be empty")
             if str(config.get("method", "POST")).upper() not in {
