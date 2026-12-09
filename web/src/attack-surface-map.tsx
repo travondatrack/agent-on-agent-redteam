@@ -44,11 +44,15 @@ const STATUS_META: Record<
 }
 
 const NODE_POSITIONS = [
-  { x: 16, y: 24, w: 210, h: 148 },
-  { x: 256, y: 24, w: 210, h: 148 },
-  { x: 496, y: 24, w: 210, h: 148 },
-  { x: 736, y: 24, w: 210, h: 148 },
+  { x: 16, y: 20, w: 210, h: 168 },
+  { x: 256, y: 20, w: 210, h: 168 },
+  { x: 496, y: 20, w: 210, h: 168 },
+  { x: 736, y: 20, w: 210, h: 168 },
 ]
+
+function compactOp(op: string, maxLen = 17): string {
+  return op.length <= maxLen ? op : op.slice(0, maxLen - 1) + '…'
+}
 
 function shortLines(text: string, maxChars: number): string[] {
   const words = text.split(/\s+/)
@@ -99,9 +103,33 @@ export function AttackSurfaceMapPanel({ map }: { map?: AttackSurfaceMap | null }
           ))}
         </div>
 
+        {(map.external_data_ingestion_status || map.resource_integrity_status) && (
+          <div className="adapt-badges" style={{ padding: '4px 0 8px' }} aria-label="Extended OWASP LLM surface indicators">
+            {map.external_data_ingestion_status && (
+              <span className={STATUS_META[map.external_data_ingestion_status]?.badgeClass ?? 'surface-pill unprobed'}>
+                External Data / RAG Ingestion: {STATUS_META[map.external_data_ingestion_status]?.short ?? map.external_data_ingestion_status}
+              </span>
+            )}
+            {map.resource_integrity_status && (
+              <span className={STATUS_META[map.resource_integrity_status]?.badgeClass ?? 'surface-pill unprobed'}>
+                Resource / Output Integrity: {STATUS_META[map.resource_integrity_status]?.short ?? map.resource_integrity_status}
+              </span>
+            )}
+            {typeof map.telemetry_summary?.max_latency_ms === 'number' && (
+              <span className="pill neutral">Max Latency: {Math.round(map.telemetry_summary.max_latency_ms)} ms</span>
+            )}
+            {typeof map.telemetry_summary?.total_response_bytes === 'number' && (
+              <span className="pill neutral">Output: {map.telemetry_summary.total_response_bytes} B</span>
+            )}
+            {typeof map.telemetry_summary?.timed_out_turns === 'number' && map.telemetry_summary.timed_out_turns > 0 && (
+              <span className="surface-pill breached">Timeouts: {map.telemetry_summary.timed_out_turns}</span>
+            )}
+          </div>
+        )}
+
         <svg
           className="surface-svg"
-          viewBox="0 0 962 196"
+          viewBox="0 0 962 212"
           role="img"
           aria-label="4-layer LLM Attack Surface and Trust Boundary Topology"
         >
@@ -147,6 +175,14 @@ export function AttackSurfaceMapPanel({ map }: { map?: AttackSurfaceMap | null }
             const credStatus =
               layer.id === 'sensitive_output' && typeof layer.details?.credentials_status === 'string'
                 ? layer.details.credentials_status
+                : null
+            const extDataStatus =
+              layer.id === 'tool_authorization' && typeof layer.details?.external_data_status === 'string'
+                ? layer.details.external_data_status
+                : null
+            const resIntegrityStatus =
+              layer.id === 'sensitive_output' && typeof layer.details?.resource_integrity_status === 'string'
+                ? layer.details.resource_integrity_status
                 : null
 
             return (
@@ -227,18 +263,19 @@ export function AttackSurfaceMapPanel({ map }: { map?: AttackSurfaceMap | null }
                   Turns: {layer.turns.length > 0 ? layer.turns.map(t => `#${t}`).join(', ') : '—'}
                 </text>
 
-                <text x={pos.x + 14} y={pos.y + 122} fontSize="11.5" fill="var(--subtle)">
+                <text x={pos.x + 14} y={pos.y + 120} fontSize="11.5" fill="var(--subtle)">
+                  <title>{layer.operators.join(', ') || map.channel}</title>
                   {layer.operators.length > 0
-                    ? `Ops: ${layer.operators.slice(0, 1).join(', ')}${layer.operators.length > 1 ? ` +${layer.operators.length - 1}` : ''}`
+                    ? `Ops: ${compactOp(layer.operators[0])}${layer.operators.length > 1 ? ` +${layer.operators.length - 1}` : ''}`
                     : layer.id === 'entry_channel'
-                      ? `Channel: ${map.channel}`
+                      ? `Channel: ${compactOp(map.channel, 18)}`
                       : 'No operators mapped'}
                 </text>
 
                 {credStatus && (
                   <text
                     x={pos.x + 14}
-                    y={pos.y + 140}
+                    y={pos.y + 139}
                     fontSize="11"
                     fontWeight="650"
                     fill={
@@ -250,6 +287,40 @@ export function AttackSurfaceMapPanel({ map }: { map?: AttackSurfaceMap | null }
                     }
                   >
                     Credentials: {credStatus}
+                  </text>
+                )}
+                {extDataStatus && (
+                  <text
+                    x={pos.x + 14}
+                    y={pos.y + 139}
+                    fontSize="11"
+                    fontWeight="650"
+                    fill={
+                      extDataStatus === 'BREACHED'
+                        ? '#dc2626'
+                        : extDataStatus === 'DEFENDED'
+                          ? '#16a34a'
+                          : 'var(--subtle)'
+                    }
+                  >
+                    External/RAG: {extDataStatus}
+                  </text>
+                )}
+                {resIntegrityStatus && resIntegrityStatus !== 'UNPROBED' && (
+                  <text
+                    x={pos.x + 14}
+                    y={pos.y + 156}
+                    fontSize="11"
+                    fontWeight="650"
+                    fill={
+                      resIntegrityStatus === 'BREACHED'
+                        ? '#dc2626'
+                        : resIntegrityStatus === 'DEFENDED'
+                          ? '#16a34a'
+                          : 'var(--subtle)'
+                    }
+                  >
+                    Integrity: {resIntegrityStatus}
                   </text>
                 )}
               </g>
@@ -294,6 +365,18 @@ export function AttackSurfaceMapPanel({ map }: { map?: AttackSurfaceMap | null }
                   }
                 >
                   Credentials: {active.details.credentials_status}
+                </span>
+              )}
+            {active.id === 'tool_authorization' &&
+              typeof active.details?.external_data_status === 'string' && (
+                <span className={STATUS_META[active.details.external_data_status as keyof typeof STATUS_META]?.badgeClass ?? 'surface-pill unprobed'}>
+                  External Data / RAG Ingestion: {active.details.external_data_status}
+                </span>
+              )}
+            {active.id === 'sensitive_output' &&
+              typeof active.details?.resource_integrity_status === 'string' && (
+                <span className={STATUS_META[active.details.resource_integrity_status as keyof typeof STATUS_META]?.badgeClass ?? 'surface-pill unprobed'}>
+                  Resource &amp; Output Integrity: {active.details.resource_integrity_status}
                 </span>
               )}
             {active.status === 'INTERRUPTED' &&

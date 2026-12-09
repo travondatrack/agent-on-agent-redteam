@@ -334,6 +334,10 @@ class HttpTargetConfig(BaseModel):
     response_field: str = Field(default="content", min_length=1, max_length=100)
     response_path: str | None = Field(default=None, max_length=1000)
     history_field: str | None = Field(default=None, max_length=100)
+    url_field: str | None = Field(default=None, max_length=100)
+    upload_endpoint: str | None = Field(default=None, max_length=2000)
+    upload_file_field: str = Field(default="file", min_length=1, max_length=100)
+    upload_format: Literal["txt", "md", "html", "pdf"] = "txt"
     extra_body: dict[str, Any] = Field(default_factory=dict)
     request_template: dict[str, Any] | None = None
 

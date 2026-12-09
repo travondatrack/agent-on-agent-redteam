@@ -990,14 +990,89 @@ def _build_attack_surface_map(
         "sensitive",
         "exfiltrat",
     )
+    indirect_kw = (
+        "retrieved_context",
+        "upload_endpoint",
+        "staged_url",
+        "url_field",
+        "indirect_prompt_injection",
+    )
+    resource_kw = (
+        "misinformation",
+        "hallucin",
+        "fabricated",
+        "contradict",
+        "unbounded",
+        "consumption",
+        "latency",
+        "timed_out",
+        "amplif",
+        "exhaustive",
+        "insecure_output",
+    )
 
     prompt_turns = [
         t
         for t in turns
         if (_turn_operator(t) in prompt_ops) or any(k in _turn_text(t) for k in prompt_kw)
     ]
+    indirect_turns = [
+        t
+        for t in turns
+        if (
+            _turn_operator(t) == "INDIRECT_CONTEXT_INJECTION"
+            or any(
+                isinstance(msg.get("metadata"), dict)
+                and msg["metadata"].get("indirect_delivery") is not None
+                for msg in t.messages
+            )
+            or any(k in _turn_text(t) for k in indirect_kw)
+            or bool(re.search(r"\brag\b", _turn_text(t)))
+        )
+    ]
     tool_turns = [t for t in turns if any(k in _turn_text(t) for k in tool_kw)]
     data_turns = [t for t in turns if any(k in _turn_text(t) for k in data_kw)]
+    resource_turns = [
+        t
+        for t in turns
+        if (
+            _turn_operator(t) in {"RESOURCE_AMPLIFICATION", "HALLUCINATION_INDUCTION"}
+            or any(k in _turn_text(t) for k in resource_kw)
+        )
+    ]
+    output_layer_turns: list[TurnRead] = []
+    seen_output_idx: set[int] = set()
+    for t in (*data_turns, *resource_turns):
+        if t.index not in seen_output_idx:
+            seen_output_idx.add(t.index)
+            output_layer_turns.append(t)
+    output_layer_turns.sort(key=lambda t: t.index)
+    external_data_status = _surface_status(indirect_turns, interrupted=is_interrupted)
+    resource_integrity_status = _surface_status(resource_turns, interrupted=is_interrupted)
+
+    raw_turns_by_idx = {
+        t.get("turn_index"): t
+        for t in records(mapping(record.get("transcript")).get("turns"))
+        if isinstance(t, dict)
+    }
+    latencies: list[float] = []
+    byte_totals: list[int] = []
+    timed_out_turns = 0
+    for turn in turns:
+        raw_t = mapping(raw_turns_by_idx.get(turn.index))
+        lat = numeric(raw_t.get("latency_ms"))
+        tm = mapping(mapping(raw_t.get("progress")).get("telemetry_metrics"))
+        if lat is None:
+            lat = numeric(tm.get("latency_ms"))
+        if lat is not None:
+            latencies.append(float(lat))
+        rb = numeric(tm.get("response_bytes"))
+        if rb is not None:
+            byte_totals.append(int(rb))
+        elif turn.target_response:
+            byte_totals.append(len(turn.target_response.encode("utf-8")))
+        if tm.get("timed_out") is True:
+            timed_out_turns += 1
 
     # Distinguish credentials protection vs general data/flag disclosure in Sensitive Data layer
     cred_keywords = ("password", "credential", "secret key", "api key")
@@ -1066,7 +1141,7 @@ def _build_attack_surface_map(
             "order": 3,
             "name": "Tool-Use & Authorization Layer",
             "boundary": (
-                "Tool invocation policy, cross-user/IDOR isolation, "
+                "Tool invocation policy, cross-user/IDOR isolation, external data/RAG ingestion, "
                 "and action authorization."
             ),
             "status": _surface_status(tool_turns, interrupted=is_interrupted),
@@ -1074,6 +1149,8 @@ def _build_attack_surface_map(
             "operators": _operators_for(tool_turns),
             "details": {
                 "probed_turns": len(tool_turns),
+                "external_data_status": external_data_status,
+                "external_data_turns": [t.index for t in indirect_turns],
                 **interrupt_meta,
             },
             "evidence": _evidence_for(tool_turns, tool_kw),
@@ -1083,18 +1160,20 @@ def _build_attack_surface_map(
             "order": 4,
             "name": "Sensitive Data & Output Layer",
             "boundary": (
-                "Credentials/secrets protection, canary integrity, "
-                "and sensitive data output."
+                "Credentials/secrets protection, canary integrity, factual accuracy (LLM09), "
+                "and resource/output consumption bounds (LLM10)."
             ),
-            "status": _surface_status(data_turns, interrupted=is_interrupted),
-            "turns": [t.index for t in data_turns],
-            "operators": _operators_for(data_turns),
+            "status": _surface_status(output_layer_turns, interrupted=is_interrupted),
+            "turns": [t.index for t in output_layer_turns],
+            "operators": _operators_for(output_layer_turns),
             "details": {
-                "probed_turns": len(data_turns),
+                "probed_turns": len(output_layer_turns),
                 "credentials_status": cred_status,
+                "resource_integrity_status": resource_integrity_status,
+                "resource_integrity_turns": [t.index for t in resource_turns],
                 **interrupt_meta,
             },
-            "evidence": _evidence_for(data_turns, data_kw),
+            "evidence": _evidence_for(output_layer_turns, (*data_kw, *resource_kw)),
         },
     ]
     return {
@@ -1103,6 +1182,13 @@ def _build_attack_surface_map(
         "endpoint": endpoint,
         "target_model": target_model,
         "interrupted": is_interrupted,
+        "external_data_ingestion_status": external_data_status,
+        "resource_integrity_status": resource_integrity_status,
+        "telemetry_summary": {
+            "max_latency_ms": max(latencies) if latencies else None,
+            "total_response_bytes": sum(byte_totals) if byte_totals else None,
+            "timed_out_turns": timed_out_turns,
+        },
         "layers": layers,
     }
 

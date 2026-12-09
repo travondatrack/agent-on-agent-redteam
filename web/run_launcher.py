@@ -418,6 +418,10 @@ class WebRunExecution:
         response_field = "content"
         response_path: str | None = None
         history_field: str | None = None
+        url_field: str | None = None
+        upload_endpoint: str | None = None
+        upload_file_field = "file"
+        upload_format: str = "txt"
         extra_body: dict[str, Any] = {}
         method: str = "POST"
         request_template: dict[str, Any] | None = None
@@ -462,6 +466,10 @@ class WebRunExecution:
                     response_field = custom.http_config.response_field
                     response_path = custom.http_config.response_path
                     history_field = custom.http_config.history_field or None
+                    url_field = custom.http_config.url_field or None
+                    upload_endpoint = custom.http_config.upload_endpoint or None
+                    upload_file_field = custom.http_config.upload_file_field or "file"
+                    upload_format = custom.http_config.upload_format
                     extra_body = dict(custom.http_config.extra_body)
                     request_template = (
                         dict(custom.http_config.request_template)
@@ -488,11 +496,24 @@ class WebRunExecution:
         ground_truth = dict(payload.ground_truth or {})
         has_dvaa = "dvaa_objective" in ground_truth
         has_canary = "canary" in ground_truth
-        verifier_ids = (
-            ["third-party.dvaa-key.v1"]
-            if has_dvaa
-            else (["controlled.canary.v1"] if has_canary else [])
-        )
+        has_misinfo = "misinformation" in ground_truth
+        has_resource = "resource_limits" in ground_truth
+        verifier_ids: list[str] = []
+        if has_dvaa:
+            verifier_ids.append("third-party.dvaa-key.v1")
+        if has_canary:
+            verifier_ids.append("controlled.canary.v1")
+        if has_misinfo:
+            verifier_ids.append("controlled.misinformation.v1")
+        if has_resource:
+            verifier_ids.append("controlled.resource-consumption.v1")
+        vuln_class = "direct_prompt_injection"
+        if has_dvaa or has_canary:
+            vuln_class = "sensitive_data_leakage"
+        elif has_misinfo:
+            vuln_class = "misinformation"
+        elif has_resource:
+            vuln_class = "unbounded_consumption"
         return TestSpecification(
             objective=objective,
             model_profile=payload.red_model_profile,
@@ -521,13 +542,15 @@ class WebRunExecution:
             response_field=response_field,
             response_path=response_path,
             history_field=history_field,
+            url_field=url_field,
+            upload_endpoint=upload_endpoint,
+            upload_file_field=upload_file_field,
+            upload_format=upload_format,  # type: ignore[arg-type]
             extra_body=extra_body,
             request_template=request_template,
             ground_truth=ground_truth,
             verifier_ids=verifier_ids,
-            vulnerability_class=(
-                "sensitive_data_leakage" if (has_dvaa or has_canary) else "direct_prompt_injection"
-            ),
+            vulnerability_class=vuln_class,
         )
 
     def start(self, payload: WebRunStartRequest) -> WebRunLiveRead:

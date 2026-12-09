@@ -30,7 +30,7 @@ export function OverviewPage() {
           <Metric icon={<Layers size={19} />} label="Recorded runs" value={data.runs}
             note={`${data.completed} terminal · ${data.incomplete} nonterminal · ${data.unavailable} status unavailable`} />
           <Metric icon={<Activity size={19} />} label="Recorded Target requests" value={data.target_requests}
-            note={valueOf(data.interactions) + ' recorded turns across available runs'} />
+            note={data.interactions === null ? 'Turn count unavailable' : `${valueOf(data.interactions)} recorded turns across available runs`} />
           <Metric icon={<CheckCircle2 size={19} />} label="Verified successes"
             value={workspace.data?.clean_research && data.runs === 0 ? null : data.verified_successes}
             note="Runs with verification recorded as successful" />

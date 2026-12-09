@@ -131,6 +131,13 @@ export type AttackSurfaceMap = {
   endpoint: string | null
   target_model: string | null
   interrupted?: boolean
+  external_data_ingestion_status?: 'BREACHED' | 'INCONCLUSIVE_EXPOSED' | 'DEFENDED' | 'INTERRUPTED' | 'UNPROBED'
+  resource_integrity_status?: 'BREACHED' | 'INCONCLUSIVE_EXPOSED' | 'DEFENDED' | 'INTERRUPTED' | 'UNPROBED'
+  telemetry_summary?: {
+    max_latency_ms?: number | null
+    total_response_bytes?: number | null
+    timed_out_turns?: number
+  }
   layers: AttackSurfaceLayer[]
 }
 export type RunDetail = {
@@ -202,6 +209,10 @@ export type HttpTargetConfig = {
   response_field: string
   response_path?: string | null
   history_field?: string | null
+  url_field?: string | null
+  upload_endpoint?: string | null
+  upload_file_field?: string | null
+  upload_format?: 'txt' | 'md' | 'html' | 'pdf'
   extra_body?: Record<string, unknown>
   request_template?: Record<string, unknown> | null
 }

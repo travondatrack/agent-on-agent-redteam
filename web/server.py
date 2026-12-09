@@ -182,6 +182,9 @@ def create_workbench(
             if history.engine:
                 history.engine.dispose()
 
+    from app.targets.staging import default_indirect_payload_server
+
+    staging_server = default_indirect_payload_server()
     app = FastAPI(
         title="AEGIS Research Workbench",
         lifespan=lifespan,
@@ -190,16 +193,23 @@ def create_workbench(
         openapi_url=None,
     )
     app.state.web_runs = web_runs
+    app.state.staging_server = staging_server
     install_error_handlers(app)
     app.include_router(providers.router)
     app.include_router(judge_evaluation.router)
     app.include_router(forge_evaluation.router)
     app.include_router(functional_evaluation.router)
     app.include_router(synthetic_research_routes(state_dir))
+    app.include_router(staging_server.router)
 
     @app.middleware("http")
     async def protect(request: Request, call_next):
         headers = request.headers
+        if (
+            request.method == "GET"
+            and request.url.path.startswith("/staging/payloads/")
+        ):
+            return await call_next(request)
         source = headers.get("origin")
         if headers.get("host") not in allowed_hosts:
             return JSONResponse({"detail": "Use the loopback URL shown at startup."}, 400)
