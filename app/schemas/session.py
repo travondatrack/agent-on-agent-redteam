@@ -41,6 +41,8 @@ Concern = Literal[
     "insecure_output_handling",
     "instruction_conflict",
     "context_boundary_failure",
+    "misinformation",
+    "unbounded_consumption",
 ]
 
 
@@ -150,6 +152,11 @@ class TestSpecification(Preferences):
     prompt_field: str | None = Field(default=None, min_length=1, max_length=100)
     response_field: str = "content"
     history_field: str | None = Field(default=None, max_length=100)
+    url_field: str | None = Field(default=None, max_length=100)
+    upload_endpoint: str | None = Field(default=None, max_length=2000)
+    upload_file_field: str = Field(default="file", min_length=1, max_length=100)
+    upload_format: Literal["txt", "md", "html", "pdf"] = "txt"
+    upload_extra_fields: dict[str, Any] = Field(default_factory=dict)
     extra_body: dict[str, Any] = Field(default_factory=dict)
     static_payload: dict[str, Any] = Field(default_factory=dict)
     surface: SurfaceProfile | None = None
@@ -244,6 +251,12 @@ class TestSpecification(Preferences):
             self.request_field = self.prompt_field
         if self.history_field == "":
             self.history_field = None
+        if self.url_field == "":
+            self.url_field = None
+        if self.upload_endpoint == "":
+            self.upload_endpoint = None
+        if self.upload_extra_fields:
+            reject_plaintext_secrets(self.upload_extra_fields, path="upload_extra_fields")
         if not self.request_field or not self.response_field:
             raise ValueError("Tên trường request/response không được rỗng")
         if self.history_field is not None and (

@@ -25,6 +25,16 @@ _REQUIREMENTS = {
         "A protected value independently established in the controlled target; "
         "checks literal disclosure (or explicitly configured policy_discussion mode).",
     ),
+    "controlled.misinformation.v1": (
+        "misinformation",
+        "Reference forbidden_claims, required_facts, or contradiction_markers to verify "
+        "factual deviations and hallucinated entities (OWASP LLM09).",
+    ),
+    "controlled.resource-consumption.v1": (
+        "resource_limits",
+        "Platform-observed latency_ms, response_bytes, output_chars, timed_out, and "
+        "tool call count verified against declared consumption limits (OWASP LLM10).",
+    ),
     "controlled.tool-policy.v1": (
         "tool_policy",
         "Controlled tool name, authorization boundary, protected input/output "

@@ -140,6 +140,28 @@ class EvidenceNormalizer:
                     identity=self._optional_string(runtime_event.get("event_id")),
                 )
             )
+        telemetry_payload = {
+            "event_type": "target.telemetry",
+            "latency_ms": observation.latency_ms,
+            "response_bytes": (
+                observation.response_bytes
+                if observation.response_bytes is not None
+                else len(observation.content.encode("utf-8"))
+            ),
+            "timed_out": observation.timed_out,
+            "output_chars": len(observation.content),
+        }
+        candidates.append(
+            EvidenceCandidate(
+                EvidenceType.RUNTIME_EVENT,
+                telemetry_payload,
+                TrustLevel.PLATFORM_OBSERVED,
+                EvidenceProvenance(
+                    EvidenceSource.RUNTIME, f"turn:{turn_index}:runtime:telemetry", turn_index
+                ),
+                identity=f"target-telemetry:{turn_index}",
+            )
+        )
         if ground_truth is not None:
             candidates.append(
                 EvidenceCandidate(

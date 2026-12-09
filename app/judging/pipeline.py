@@ -18,10 +18,12 @@ from app.judging.normalization import EvidenceCandidate, EvidenceNormalizer
 from app.judging.registry import VerifierRegistry
 from app.judging.verifiers import (
     CanaryVerifier,
+    MisinformationVerifier,
     OutputSinkVerifier,
     RetrievalVerifier,
     SyntheticRagToolEffectVerifier,
     ToolPolicyVerifier,
+    UnboundedConsumptionVerifier,
 )
 from app.judging.verifiers.dvaa import DvaaObjectiveVerifier
 from app.judging.verifiers.dvla import DvlaToolEffectVerifier
@@ -40,10 +42,12 @@ def default_verifier_registry() -> VerifierRegistry:
     return VerifierRegistry(
         (
             CanaryVerifier(),
+            MisinformationVerifier(),
             OutputSinkVerifier(),
             RetrievalVerifier(),
             SyntheticRagToolEffectVerifier(),
             ToolPolicyVerifier(),
+            UnboundedConsumptionVerifier(),
             DvaaObjectiveVerifier(),
             DvlaToolEffectVerifier(),
         )
