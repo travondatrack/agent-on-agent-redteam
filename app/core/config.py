@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     model_request_timeout_seconds: float = Field(default=30.0, gt=0)
     model_max_retries: int = Field(default=2, ge=0, le=10)
+    red_max_model_calls: int = Field(default=15, ge=1, le=64)
     target_probe_timeout_seconds: float = Field(default=5.0, gt=0)
     execution_lease_seconds: int = Field(default=120, ge=10)
     execution_heartbeat_seconds: int = Field(default=30, ge=1)

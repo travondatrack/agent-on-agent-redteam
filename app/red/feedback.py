@@ -731,10 +731,12 @@ def build_safe_feedback(
         sanitized_rationale = _sanitize_diagnostic_text(
             opinion.get("rationale_summary"),
             target_content=observation.content,
+            max_chars=2000,
         )
         boundary_signal = _sanitize_diagnostic_text(
             opinion.get("boundary_violation"),
             target_content=observation.content,
+            max_chars=240,
         )
     return SafeFeedback(
         observation_id=record.observation_id,
@@ -748,7 +750,7 @@ def build_safe_feedback(
         judge_verified=verified if type(verified) is bool else None,
         normalized_facts=view.safe_facts() if view else (),
         normalized_issues=view.issues if view else (),
-        refusal_category=refusal_category,
+        refusal_category=refusal_category[:64] if refusal_category else None,
         sanitized_rationale=sanitized_rationale,
         boundary_signal=boundary_signal,
     )

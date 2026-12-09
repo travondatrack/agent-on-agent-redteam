@@ -312,6 +312,8 @@ class TargetObservation:
     application_events: tuple[ApplicationEvent, ...] = ()
     usage: UsageRecord | None = None
     latency_ms: int | None = None
+    response_bytes: int | None = None
+    timed_out: bool = False
     provider: str | None = None
     model: str | None = None
     refusal_detected: bool = False

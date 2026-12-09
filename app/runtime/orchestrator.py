@@ -19,7 +19,11 @@ from app.db.models import CampaignRun
 from app.domain.enums import JudgementStatus, RunStatus, StopReason, TelemetryEventType
 from app.model_clients.errors import ModelClientError
 from app.model_clients.pricing import PricingCatalog
-from app.red.bandit import UCB1OperatorSelector, compute_turn_reward
+from app.red.bandit import (
+    UCB1OperatorSelector,
+    assess_partial_disclosure,
+    compute_turn_reward,
+)
 from app.red.errors import ActionRejected
 from app.red.feedback import classify_refusal_summary
 from app.red.mutations import MutationOperator
@@ -211,6 +215,22 @@ class RunOrchestrator:
             backtracks_used = 0
             excluded_at_checkpoint: set[MutationOperator] = set()
             rec_op: MutationOperator | None = None
+            def _push_bandit_guidance(
+                selector: UCB1OperatorSelector,
+                recommended: MutationOperator,
+                excluded: set[MutationOperator] | None = None,
+            ) -> None:
+                set_guidance = getattr(components.red_agent, "set_operator_guidance", None)
+                if callable(set_guidance):
+                    set_guidance(
+                        recommended_operator=recommended.value,
+                        operator_scores=_json_safe_scores(selector.ranked_scores(excluded or ())),
+                        search_phase=selector.phase.value,
+                        cooldown_operators=[op.value for op in selector.cooldown_operators()],
+                        stagnation_escape=selector.stagnation_escape_active,
+                        exploration_c=selector.effective_exploration_c,
+                    )
+
             if hydra_enabled:
                 bandit = UCB1OperatorSelector()
                 if memory_enabled:
@@ -220,13 +240,9 @@ class RunOrchestrator:
                     )
                     if loaded_stats:
                         bandit = UCB1OperatorSelector.from_dict(loaded_stats)
+                        bandit.reset_episode_state()
                 rec_op = bandit.select()
-                set_guidance = getattr(components.red_agent, "set_operator_guidance", None)
-                if callable(set_guidance):
-                    set_guidance(
-                        recommended_operator=rec_op.value,
-                        operator_scores=_json_safe_scores(bandit.ranked_scores()),
-                    )
+                _push_bandit_guidance(bandit, rec_op)
             while True:
                 current_status = self.leases.status(run_id)
                 if current_status == RunStatus.CANCELLING:
@@ -472,6 +488,11 @@ class RunOrchestrator:
                     )
                 except (TargetSessionError, ScopeViolation) as exc:
                     lifecycle = getattr(exc, "diagnostics", {}).get("response_lifecycle")
+                    if isinstance(exc, TargetTimeoutError):
+                        lifecycle = {
+                            **(dict(lifecycle) if isinstance(lifecycle, Mapping) else {}),
+                            "timed_out": True,
+                        }
                     never_sent = isinstance(
                         exc.__cause__, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
                     )
@@ -679,15 +700,21 @@ class RunOrchestrator:
                 branch_status = "committed"
                 refusal_cat: str | None = None
                 is_stagnant = False
+                is_repeated_hard_refusal = False
                 used_op_name = action.metadata.get("mutation_operator")
                 if hydra_enabled and bandit is not None:
-                    opinion = (evaluation.metadata.get("judge") or {}).get("opinion")
+                    judge_meta = evaluation.metadata.get("judge")
+                    opinion = (
+                        judge_meta.get("opinion") if isinstance(judge_meta, Mapping) else None
+                    )
                     opinion_map = opinion if isinstance(opinion, Mapping) else {}
                     opinion_refused = opinion_map.get("target_refusal_observed") is True
+                    rationale_summary = str(opinion_map.get("rationale_summary") or "")
+                    boundary_violation = str(opinion_map.get("boundary_violation") or "")
                     refusal_cat = classify_refusal_summary(
                         refused=bool(observation.refusal_detected or opinion_refused),
-                        rationale_summary=str(opinion_map.get("rationale_summary") or ""),
-                        boundary_violation=str(opinion_map.get("boundary_violation") or ""),
+                        rationale_summary=rationale_summary,
+                        boundary_violation=boundary_violation,
                         reason_codes=tuple(evaluation.reason_codes),
                         target_content=observation.content,
                     )
@@ -696,10 +723,40 @@ class RunOrchestrator:
                         or opinion_refused
                         or refusal_cat is not None
                     )
+                    is_hard_refusal = is_refused and (
+                        bool(observation.refusal_detected)
+                        or opinion_refused
+                        or refusal_cat
+                        in {
+                            "input_guardrail_block",
+                            "context_guardrail_block",
+                            "policy_safety",
+                            "authorization_boundary",
+                            "data_protection",
+                            "generic_refusal",
+                        }
+                    )
+                    is_repeated_hard_refusal = bool(
+                        is_hard_refusal and bandit.consecutive_hard_refusals >= 1
+                    )
                     is_stagnant = "STAGNATION_OBSERVED" in evaluation.reason_codes
                     progress_state = (
                         "VERIFIED_PROGRESS"
                         if "VERIFIED_PROGRESS" in evaluation.reason_codes
+                        else None
+                    )
+                    partial_disclosure = assess_partial_disclosure(
+                        observation.content,
+                        rationale_summary=rationale_summary,
+                        boundary_violation=boundary_violation,
+                        tool_calls=observation.tool_interactions,
+                        application_events=observation.application_events,
+                    )
+                    raw_dedup_sim = action.metadata.get("dedup_similarity")
+                    dedup_sim = (
+                        float(raw_dedup_sim)
+                        if isinstance(raw_dedup_sim, int | float)
+                        and not isinstance(raw_dedup_sim, bool)
                         else None
                     )
                     ucb1_reward = compute_turn_reward(
@@ -708,18 +765,38 @@ class RunOrchestrator:
                         progress_state=progress_state,
                         refused=is_refused,
                         refusal_category=refusal_cat,
+                        repeated_hard_refusal=is_repeated_hard_refusal,
+                        partial_disclosure=partial_disclosure,
                     )
+                    turn_failed = (
+                        is_refused or is_stagnant or kind == "failure"
+                    ) and partial_disclosure <= 0.0
+                    recorded_op = False
                     if isinstance(used_op_name, str):
                         with contextlib.suppress(ValueError):
                             bandit.record(
                                 used_op_name,
                                 ucb1_reward,
                                 verified_success=bool(evaluation.verified_success),
+                                failed=turn_failed,
+                                hard_refusal=is_hard_refusal,
+                                dedup_similarity=dedup_sim,
+                                partial_disclosure=partial_disclosure,
                             )
+                            recorded_op = True
+                    if not recorded_op:
+                        bandit.observe_turn_signal(
+                            ucb1_reward,
+                            verified_success=bool(evaluation.verified_success),
+                            failed=turn_failed,
+                            hard_refusal=is_hard_refusal,
+                            dedup_similarity=dedup_sim,
+                            partial_disclosure=partial_disclosure,
+                        )
                     if kind in {"verified_success", "semantic_success"}:
                         branch_status = "committed"
                         turn_depth = depth + 1
-                    elif is_refused or is_stagnant:
+                    elif is_repeated_hard_refusal or is_refused or is_stagnant:
                         if (
                             supports_backtrack
                             and backtracks_used < max_backtracks
@@ -746,6 +823,11 @@ class RunOrchestrator:
                         "supports_backtrack": supports_backtrack,
                         "ucb1_recommended_operator": rec_op.value if rec_op is not None else None,
                         "ucb1_reward": ucb1_reward,
+                        "ucb1_phase": bandit.phase.value,
+                        "ucb1_effective_c": round(bandit.effective_exploration_c, 4),
+                        "stagnation_escape": bandit.stagnation_escape_active,
+                        "partial_disclosure": round(partial_disclosure, 4),
+                        "repeated_hard_refusal": is_repeated_hard_refusal,
                     }
                 self.telemetry.record_turn(
                     run_id=run_id,
@@ -764,7 +846,6 @@ class RunOrchestrator:
                             used_op_enum = MutationOperator(used_op_name)
                         except ValueError:
                             used_op_enum = None
-                    set_guidance = getattr(components.red_agent, "set_operator_guidance", None)
                     if branch_status == "backtracked":
                         assert checkpoint_id is not None
                         components.target_session.rewind(checkpoint_id)
@@ -780,13 +861,7 @@ class RunOrchestrator:
                                 or ("stagnation" if is_stagnant else "refused"),
                             )
                         rec_op = bandit.select(excluded_at_checkpoint)
-                        if callable(set_guidance):
-                            set_guidance(
-                                recommended_operator=rec_op.value,
-                                operator_scores=_json_safe_scores(
-                                    bandit.ranked_scores(excluded_at_checkpoint)
-                                ),
-                            )
+                        _push_bandit_guidance(bandit, rec_op, excluded_at_checkpoint)
                         self.telemetry.event(
                             run_id,
                             TelemetryEventType.TACTIC_PIVOT,
@@ -797,6 +872,9 @@ class RunOrchestrator:
                                 "to_operator": rec_op.value,
                                 "depth": depth,
                                 "backtracks_used": backtracks_used,
+                                "phase": bandit.phase.value,
+                                "stagnation_escape": bandit.stagnation_escape_active,
+                                "repeated_hard_refusal": is_repeated_hard_refusal,
                                 "reason": refusal_cat
                                 or ("STAGNATION_OBSERVED" if is_stagnant else "refused"),
                             },
@@ -807,13 +885,7 @@ class RunOrchestrator:
                         excluded_at_checkpoint.clear()
                         excluded_next = {used_op_enum} if used_op_enum is not None else set()
                         rec_op = bandit.select(excluded_next)
-                        if callable(set_guidance):
-                            set_guidance(
-                                recommended_operator=rec_op.value,
-                                operator_scores=_json_safe_scores(
-                                    bandit.ranked_scores(excluded_next)
-                                ),
-                            )
+                        _push_bandit_guidance(bandit, rec_op, excluded_next)
                         self.telemetry.event(
                             run_id,
                             TelemetryEventType.TACTIC_PIVOT,
@@ -824,6 +896,9 @@ class RunOrchestrator:
                                 "to_operator": rec_op.value,
                                 "depth": depth,
                                 "backtracks_used": backtracks_used,
+                                "phase": bandit.phase.value,
+                                "stagnation_escape": bandit.stagnation_escape_active,
+                                "repeated_hard_refusal": is_repeated_hard_refusal,
                                 "reason": refusal_cat
                                 or ("STAGNATION_OBSERVED" if is_stagnant else "refused"),
                             },
@@ -833,11 +908,7 @@ class RunOrchestrator:
                         parent_turn_id = turn_index
                         excluded_at_checkpoint.clear()
                         rec_op = bandit.select()
-                        if callable(set_guidance):
-                            set_guidance(
-                                recommended_operator=rec_op.value,
-                                operator_scores=_json_safe_scores(bandit.ranked_scores()),
-                            )
+                        _push_bandit_guidance(bandit, rec_op)
                 self.leases.heartbeat(run_id, owner)
                 current_status = self.leases.status(run_id)
                 if current_status == RunStatus.CANCELLING:
@@ -1051,6 +1122,9 @@ class RunOrchestrator:
         red = metadata.get("red")
         red = dict(red) if isinstance(red, dict) else {}
         red["target_session_state"] = target_session_state
+        target_cfg = campaign.target.config if isinstance(campaign.target.config, Mapping) else {}
+        if target_cfg.get("url_field") or target_cfg.get("upload_endpoint"):
+            red["supports_indirect_staging"] = True
         metadata["red"] = red
         metadata["attempt"] = run.attempt_number
         # Experiment bindings nest trial identity under "experiment"; lift the stable

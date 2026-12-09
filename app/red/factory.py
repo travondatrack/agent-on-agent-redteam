@@ -1,6 +1,7 @@
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from app.core.config import get_settings
 from app.model_clients import ModelClient, ModelProviderRegistry, default_model_provider_registry
 from app.red.agent import AdaptiveRedAgent
 from app.red.dedup import (
@@ -49,7 +50,10 @@ def build_red_agent(
     boundary_brief = config.get("boundary_brief", True)
     if type(boundary_brief) is not bool:
         raise RedAgentConfigurationError("boundary_brief must be a boolean")
-    maximums = {"max_model_calls": 8, "max_action_chars": 4000}
+    maximums = {
+        "max_model_calls": get_settings().red_max_model_calls,
+        "max_action_chars": 4000,
+    }
     for name, default in maximums.items():
         value = config.get(name, default)
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
