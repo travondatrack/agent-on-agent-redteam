@@ -2,11 +2,11 @@ import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
-  Activity, Archive, ChevronRight, CircleHelp, KeyRound,
+  Activity, Archive, MessageSquare, ChevronRight, CircleHelp, KeyRound,
   LayoutDashboard, Menu, Moon, PanelLeftClose, Settings,
   Shield, Sun, X,
 } from 'lucide-react'
-import { createBrowserRouter, createRoutesFromElements, Link, Navigate, NavLink, Outlet, Route, RouterProvider, useLocation } from 'react-router-dom'
+import { createBrowserRouter, createRoutesFromElements, Link, Navigate, NavLink, Outlet, Route, RouterProvider, ScrollRestoration, useLocation } from 'react-router-dom'
 import { useOperatorToken, useRecordedData, type Workspace } from './api'
 import { OverviewPage } from './overview'
 import { RunHistory, RunPageDetail } from './research'
@@ -14,6 +14,8 @@ import { Inspection } from './inspection'
 import { Configuration, Models, ProfilesPage, SettingsPage, Help } from './preferences'
 import { ApiProviders } from './provider-management'
 import { CustomTargetsPanel } from './custom-targets'
+import { ChatPage } from './chat'
+import { ChatScope, useChatStatus } from './chat-api'
 import { Empty } from './ui'
 import './styles.css'
 
@@ -22,6 +24,7 @@ const primaryNavigation = [
     ['/', 'Overview', LayoutDashboard],
     ['/runs', 'Runs & Execution', Archive],
     ['/api-providers', 'Models & Providers', Shield],
+    ['/chat', 'Hội thoại', MessageSquare],
     ['/settings', 'Settings', Settings],
   ] },
 ] as const
@@ -94,7 +97,8 @@ function Shell() {
   const status = useRecordedData<Workspace>('status')
   const degraded = status.data?.status === 'degraded'
   const badgeState = status.isError || status.isPaused ? ' offline' : degraded ? ' degraded' : ''
-  const navGroups = primaryNavigation
+  const available = useChatStatus()
+  const navGroups = primaryNavigation.map(group => ({ ...group, items: group.items.filter(([path]) => path !== '/chat' || available.data) }))
   const parent = navGroups.flatMap(group => [...group.items]).find(([path]) =>
     path === '/' ? location.pathname === path : location.pathname.startsWith(path))
     ?? (location.pathname.startsWith('/evidence') || location.pathname.startsWith('/coverage') || location.pathname.startsWith('/analytics')
@@ -110,7 +114,7 @@ function Shell() {
   }, [theme])
   useEffect(() => {
     setMobile(false)
-    window.scrollTo(0, 0)
+
   }, [location.pathname])
   useEffect(() => {
     if (!mobile) {
@@ -195,7 +199,7 @@ function Shell() {
         </div>
       </div>
       {authDialogOpen && (
-        <div className="panel" style={{ margin: '10px 18px 0', padding: '12px 16px' }} role="region" aria-label="Operator token setup">
+        <div className="panel operator-auth-panel" role="region" aria-label="Operator token setup">
           <form className="button-row" onSubmit={event => {
             event.preventDefault()
             setOperatorToken(tokenInput.trim())
@@ -204,6 +208,7 @@ function Shell() {
             <label style={{ flex: '1 1 260px' }}>
               Workbench Operator Token (stored in sessionStorage for this tab)
               <input
+                autoFocus
                 type="password"
                 autoComplete="off"
                 spellCheck={false}
@@ -224,7 +229,10 @@ function Shell() {
           </form>
         </div>
       )}
-      <main id="main" tabIndex={-1}><Outlet context={{ workspace: status.data, theme, setTheme }} /></main>
+      <main id="main" tabIndex={-1}><ChatScope key={operatorToken} token={operatorToken} openAuth={() => {
+        setTokenInput(operatorToken)
+        setAuthDialogOpen(true)
+      }}><Outlet context={{ workspace: status.data, theme, setTheme }} /></ChatScope><ScrollRestoration /></main>
     </div>
   </div>
 }
@@ -236,6 +244,7 @@ const router = createBrowserRouter(createRoutesFromElements(
     <Route path="configuration" element={<ModelsAndProvidersPage initialTab="configuration" />} />
     <Route path="models" element={<ModelsAndProvidersPage initialTab="models" />} />
     <Route path="api-providers" element={<ModelsAndProvidersPage initialTab="providers" />} />
+    <Route path="chat/:sid?" element={<ChatPage />} />
     <Route path="runs" element={<RunHistory />} />
     <Route path="campaigns/:id?" element={<Navigate to="/runs" replace />} />
     <Route path="experiments/:id?" element={<Navigate to="/runs" replace />} />

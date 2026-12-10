@@ -12,6 +12,7 @@ from pathlib import Path
 from uuid import UUID
 
 from web.chat_contracts import EvidenceExcerpt, Pin
+from web.chat_privacy import text_for_syntax_check
 from web.contracts import TurnRead
 from web.functional_evaluation import redact_transcript
 from web.history import read_record
@@ -32,7 +33,7 @@ _ARTIFACT = re.compile(
 )
 
 
-def _excerpt(text: object) -> str:
+def _excerpt(text: object, display: dict[str, bool] | None = None) -> str:
     if not isinstance(text, str) or len(text) > 32768:
         return ""
     # Some TARGET clients persist the response envelope as message content.
@@ -59,17 +60,24 @@ def _excerpt(text: object) -> str:
         text = fields.pop()
     secrets = tuple(
         value
-        for name in ("AEGIS_CHAT_DEEPSEEK_API_KEY", "DEEPSEEK_API_KEY", "API_AUTH_TOKEN")
+        for name in (
+            "AEGIS_CHAT_DEEPSEEK_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY",
+            "API_AUTH_TOKEN", "AEGIS_OPERATOR_TOKEN",
+        )
         if (value := os.getenv(name))
     )
     text = unicodedata.normalize("NFKC", text)
     if any(unicodedata.category(c) == "Cf" for c in text):
         return ""
+    original = text
     text = redact_transcript(text, secrets)
-    if _ARTIFACT.search(text.replace("\r\n", "\n")):
+    if _ARTIFACT.search(text_for_syntax_check(text.replace("\r\n", "\n"))):
         return ""
     text = _PRIVATE.sub("[redacted]", text)
-    cleaned = " ".join(text.split())[:480].strip()
+    compact = " ".join(text.split())
+    if display is not None:
+        display.update(redacted=text != original, truncated=len(compact) > 480)
+    cleaned = compact[:480].strip()
     visible = re.sub(r"\[redacted(?: [\w ]+)?\]", "", cleaned, flags=re.I)
     return cleaned if any(c.isalnum() for c in visible) else ""
 
@@ -127,7 +135,7 @@ def _rows_from_db(
             (run_id, turn_id),
         ):
             if text is None or text.strip():
-                yield "message", uid, seq, _excerpt(text), turn
+                yield "message", uid, seq, text, turn
         clause = "AND json_extract(payload,'$.turn_index')=? "
         parameters.append(turn.index)
     marks = ",".join("?" for _ in types)
@@ -178,7 +186,7 @@ def _rows_from_archive(record: dict, pin: Pin, turn: TurnRead | None, turns: dic
                     "message",
                     msg.get("id"),
                     msg.get("sequence"),
-                    _excerpt(msg.get("content")),
+                    msg.get("content"),
                     turn,
                 )
     # Some exports only include a transcript. Do not infer telemetry from message ordering.
@@ -232,6 +240,9 @@ def _collect(pin: Pin, rows: Iterable, run_events_only: bool) -> tuple[list[Evid
         if (kind, sequence) in seen:
             raise ValueError("Duplicate evidence locator")
         seen.add((kind, sequence))
+        display: dict[str, bool] = {}
+        if kind == "message":
+            content = _excerpt(content, display)
         if not content:
             withheld |= kind == "message"
             continue
@@ -249,6 +260,7 @@ def _collect(pin: Pin, rows: Iterable, run_events_only: bool) -> tuple[list[Evid
         ]
         eid = hashlib.sha256(json.dumps(locator, ensure_ascii=False).encode()).hexdigest()
         found.append(
-            EvidenceExcerpt(id=eid, kind=kind, sequence=sequence, turn_index=index, text=content)
+            EvidenceExcerpt(id=eid, kind=kind, sequence=sequence, turn_index=index,
+                            text=content, **display)
         )
     return sorted(found, key=lambda item: item.sequence), withheld

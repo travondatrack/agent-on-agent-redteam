@@ -1,3 +1,4 @@
+import hashlib
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -31,13 +32,22 @@ class DialogueReply(Contract):
     text: Annotated[str, StringConstraints(strip_whitespace=True, max_length=5000)]
 
 
-class ReportParagraph(Contract):
+class DraftParagraph(Contract):
     text: Annotated[str, Field(min_length=1, max_length=1500)]
     sources: Annotated[list[str], Field(min_length=1, max_length=12)]
 
 
+class ReportParagraph(DraftParagraph):
+    role: Literal["claim", "judge", "verifier", "change"] = "claim"
+    author: Literal["deepseek", "local"] | None = None
+
+
 class ReportDraft(Contract):
-    paragraphs: Annotated[list[ReportParagraph], Field(min_length=1, max_length=5)]
+    paragraphs: Annotated[list[DraftParagraph], Field(min_length=1, max_length=12)]
+
+
+class ClaimReview(Contract):
+    supported: Annotated[list[int], Field(max_length=12)]
 
 
 class HelpScope(Contract):
@@ -52,6 +62,7 @@ class RunScope(Contract):
 class CreateSession(Contract):
     scope: Annotated[HelpScope | RunScope, Field(discriminator="kind")]
     language: Language = "vi"
+    expected_pin: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")] | None = None
 
 
 class RenameSession(Contract):
@@ -82,6 +93,9 @@ class Pin(Contract):
     source: Source
     identity: str
 
+    def fingerprint(self) -> str:
+        return hashlib.sha256(self.model_dump_json().encode()).hexdigest()
+
 
 class ChatSession(Contract):
     id: UUID
@@ -89,6 +103,7 @@ class ChatSession(Contract):
     title: str
     language: Language
     source: Source | None
+    source_pin: str | None = None
     created_at: str
     updated_at: str
 
@@ -99,6 +114,8 @@ class EvidenceExcerpt(Contract):
     sequence: int
     turn_index: int | None
     text: str
+    redacted: bool = False
+    truncated: bool = False
 
 
 class EvidenceSelection(Contract):
@@ -125,6 +142,9 @@ class Answer(Contract):
     intent: Intent | None = None
     citations: list[Citation] = Field(default_factory=list)
     timeline_changes: list[TimelineChange] = Field(default_factory=list)
+    paragraphs: list[ReportParagraph] = Field(default_factory=list)
+    presentation: Literal["prose", "timeline", "comparison", "sources"] | None = None
+    subject: Literal["stop", "target", "changes", "summary", "assessment", "compound"] | None = None
 
 
 class Exchange(Contract):

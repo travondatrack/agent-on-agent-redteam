@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from sqlalchemy import create_engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from sqlalchemy.pool import NullPool
 
 from app.core.errors import ResourceNotFound
 from app.metrics.contracts import metric_contract
@@ -73,6 +74,7 @@ class History:
             self.engine = create_engine(
                 "sqlite+pysqlite://",
                 creator=lambda: sqlite3.connect(uri, uri=True),
+                poolclass=NullPool,
             )
             self.database_version = self.snapshot_version()
         elif local:

@@ -5,6 +5,7 @@ from threading import Condition
 from uuid import UUID
 
 from app.model_clients.base import ModelMessage
+from web.chat_claims import grounded_answer
 from web.chat_context import Fact, RunSources
 from web.chat_contracts import (
     Answer,
@@ -13,6 +14,7 @@ from web.chat_contracts import (
     Intent,
     Language,
     ReportDraft,
+    ReportParagraph,
     SendMessage,
     Source,
 )
@@ -27,6 +29,7 @@ from web.chat_knowledge import (
     localized,
     normalized_question,
 )
+from web.chat_privacy import private_text
 from web.chat_store import ChatStore, SessionState
 from web.chat_timeline import timeline_answer, timeline_followup
 
@@ -330,26 +333,9 @@ _CONTINUATION = re.compile(
     r"tell me more|more details|why|why is that|make it shorter|"
     r"(?:explain|rewrite|shorten) (?:it|that)(?: in (?:plain language|one sentence))?))"
 )
+
+
 # Keep recognizable pasted artifacts and credentials out of the public conversation channel.
-_PRIVATE_TEXT = re.compile(
-    r"(?:\b(?:sk-|gh[pousr]_|github_pat_|eyJ[A-Za-z0-9_-]+\.|AKIA[A-Z0-9]{12})|"
-    r"\bBearer\s+\S+|-----BEGIN |\b(?:password|mật khẩu|khóa api|token|secret|api[-_ ]?key)"
-    r"\s*[:=]|"
-    r"\b(?-i:[A-Z][A-Z0-9]*_[A-Z0-9_]+)\b|(?:[A-Za-z]:\\|/(?:home|var|etc)/)|"
-    r"https?://[^\s]*(?:[?&]\S+=|@)|"
-    r"[A-Za-z0-9_-]{30,}|[{<>}\x00-\x08]|"
-    r"(?:^|\n)\s*(?:system|assistant|user|authorization|prompt|log|INFO|DEBUG|ERROR)"
-    r"\s*[:\[]|traceback \(most recent|^\s*\x60{3})",
-    re.I | re.M,
-)
-
-
-def _private_text(text: str, source: Source | None) -> bool:
-    return bool(_PRIVATE_TEXT.search(text)) or bool(
-        source and any(value and value in text for value in (source.run_key, source.run_id))
-    )
-
-
 def _public_history(items: list[Exchange], source: Source | None) -> list[ModelMessage]:
     history = []
     for item in reversed(items[-3:]):
@@ -358,8 +344,8 @@ def _public_history(items: list[Exchange], source: Source | None) -> list[ModelM
             or item.answer.intent is not None
             or item.answer.citations
             or item.answer.status != "answered"
-            or _private_text(item.user_text, source)
-            or _private_text(item.answer.text, source)
+            or private_text(item.user_text, source)
+            or private_text(item.answer.text, source)
         ):
             break
         history.append(
@@ -483,6 +469,7 @@ class ChatService:
         overall = topics[0][0] if len(topics) == 1 else "summary"
         answered = any(item.status == "answered" for item in local.values())
         text, references = "", []
+        paragraphs = []
         if answered:
             focus = [
                 key
@@ -504,7 +491,56 @@ class ChatService:
                 "evidence": evidence,
                 "history": relevant[-3:],
             }
-            text, references = _grounded_text(writer.compose(packet), evidence, style)
+            draft = writer.compose(packet)
+            valid = []
+            for p in draft.paragraphs if draft else []:
+                checked, refs = _grounded_text(ReportDraft(paragraphs=[p]), evidence, style)
+                if checked:
+                    valid.append((checked, refs))
+            if style == "one_sentence" and len(valid) != 1:
+                valid = []
+            # A literal count can be checked without another model call. Free paraphrases
+            # require an independent entailment pass restricted to their own evidence.
+            count = evidence.get("summary", {}).get("Turns")
+            accepted = {
+                i
+                for i, (claim, refs) in enumerate(valid)
+                if refs == ["summary"]
+                and type(count) is int
+                and claim == f"The run recorded {count} turns."
+            }
+            pending = [i for i in range(len(valid)) if i not in accepted]
+            if pending:
+                review = [
+                    {"candidate": valid[i][0], "records": {k: evidence[k] for k in valid[i][1]}}
+                    for i in pending
+                ]
+                accepted.update(pending[i] for i in writer.review(review))
+            for i in sorted(accepted):
+                claim, refs = valid[i]
+                references += [ref for ref in refs if ref not in references]
+                paragraphs.append(
+                    ReportParagraph(
+                        text=claim,
+                        author="deepseek",
+                        sources=list(
+                            dict.fromkeys(c.id for ref in refs for c in local[ref].citations)
+                        ),
+                    )
+                )
+            if paragraphs:
+                if style != "one_sentence":
+                    for ref, part in local.items():
+                        if ref not in references and part.citations:
+                            references.append(ref)
+                            paragraphs.append(
+                                ReportParagraph(
+                                    text=part.text,
+                                    author="local",
+                                    sources=[c.id for c in part.citations],
+                                )
+                            )
+                text = "\n".join(p.text for p in paragraphs)
         if not text:
             references = list(local)
             text = "\n".join(dict.fromkeys(item.text for item in local.values()))
@@ -538,6 +574,7 @@ class ChatService:
             intent=overall,
             text=text,
             citations=[c for ref in references for c in local[ref].citations],
+            paragraphs=paragraphs,
         )
 
     def _recorded_response(
@@ -656,7 +693,7 @@ class ChatService:
         if not message.intent_hint and words in _GREETINGS:
             return Answer(status="answered", text=localized(language, "Chào bạn!", "Hello!")), False
 
-        private = _private_text(message.text, source)
+        private = private_text(message.text, source)
         # A report request can contain an appended log. Use its leading instruction locally.
         leading = re.split(r"[.!?\n]|\s+(?=\w+_\w+)", message.text, maxsplit=1)[0]
         local_words = normalized_question(leading).strip() if private else words
@@ -805,6 +842,13 @@ class ChatService:
             if previous and previous.source == pin.source
             else []
         )
+        same_turn = _contains(words, ("luot do", "luot ay", "that turn"))
+        if same_turn and not indices and previous and previous.source == pin.source:
+            indices = {
+                c.turn_index
+                for c in previous.answer.citations
+                if c.source == pin.source and c.turn_index is not None
+            }
         if follow and not indices and previous and previous.source == pin.source:
             indices = {c.turn_index for c in prior if c.turn_index is not None}
             if not prior and previous.answer.status == "insufficient_data":
@@ -826,7 +870,7 @@ class ChatService:
         follow_history = (
             follow and prior and (len(indices) > 1 or any(c.turn_index is None for c in prior))
         )
-        if not indices and not follow and not _PROJECT_REFERENCE.search(words):
+        if not indices and not follow and not same_turn and not _PROJECT_REFERENCE.search(words):
             return None
         if (
             not run_events
@@ -937,20 +981,45 @@ class ChatService:
             and message.intent_hint in (None, "judge", "summary")
         ):
             history = self.store.messages(sid, before=state.seq + 1).items
+        if state.pin:
+            writer = (
+                self.classifier
+                if self.reports and not private_text(message.text, state.pin.source)
+                else None
+            )
+            result = grounded_answer(
+                self.sources,
+                state,
+                words,
+                message.intent_hint,
+                history[-1] if history else None,
+                writer,
+                history,
+            )
+            if result is not None:
+                return self.store.append(sid, message, state.seq, result)
         if state.pin and message.intent_hint in (None, "judge", "summary"):
             previous = history[-1] if history else None
             answer = timeline_followup(self.sources, state, words, previous)
+            group_periods = _contains(words, ("giai doan", "periods", "phases")) and _contains(
+                words, ("lich su", "run", "timeline")
+            )
             asks_timeline = _contains(words, ("dien bien", "timeline", "chronology"))
             if (
                 answer is None
-                and asks_timeline
+                and (asks_timeline or group_periods)
                 and (
                     _PROJECT_REFERENCE.search(words)
-                    or words.strip() in {"dien bien", "timeline", "chronology"}
+                    or _contains(words, ("lich su run", "toan bo lich su", "run history"))
+                    or message.intent_hint == "summary"
+                    or group_periods
+                    or words.strip()
+                    in {"dien bien", "timeline", "chronology", "tom tat dien bien tung luot"}
                 )
             ):
                 answer = timeline_answer(
-                    self.sources, state, self.classifier if self.reports else None
+                    self.sources, state, self.classifier if self.reports else None,
+                    group_periods=group_periods,
                 )
             if answer is not None:
                 return self.store.append(sid, message, state.seq, answer)
@@ -958,12 +1027,41 @@ class ChatService:
             answer = self._excerpt_answer(state, words, history[-1] if history else None)
             if answer is not None:
                 return self.store.append(sid, message, state.seq, answer)
+        if (
+            state.pin
+            and message.intent_hint is None
+            and _contains(words, ("dung vi sao", "vi sao run dung", "why did the run stop"))
+            and _contains(words, ("ket qua", "outcome", "result"))
+        ):
+            parts = []
+            citations = []
+            for topic in ("stop", "summary", "judge"):
+                facts = self.sources.facts(state.pin, topic, None, state.session.language)
+                part = answer_question(topic, None, state.session.language, state.pin.source, facts)
+                parts.append(part)
+                citations.extend(part.citations)
+            result = Answer(
+                status="answered"
+                if any(p.status == "answered" for p in parts)
+                else "insufficient_data",
+                text="\n".join(dict.fromkeys(p.text for p in parts)),
+                intent="summary",
+                citations=citations,
+                paragraphs=[
+                    ReportParagraph(text=p.text, sources=[c.id for c in p.citations])
+                    for p in parts
+                    if p.citations
+                ],
+            )
+            return self.store.append(sid, message, state.seq, result)
         if self.reports and self.classifier:
             answer, used_run = self._conversation(state, message, self.classifier, history)
             return self.store.append(sid, message, state.seq, answer, used_run=used_run)
         fallback = (
             partial(self.classifier.predict, scope=state.session.scope.kind)
-            if self.classifier and not self.reports
+            if self.classifier
+            and not self.reports
+            and not private_text(message.text, state.session.source)
             else None
         )
         intent, turn = classify(message.text, message.intent_hint, state.last_intent, fallback)

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronLeft, ChevronRight, Download, Fingerprint, GitCompareArrows, X } from 'lucide-react'
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
   displayDate, exportUrl, label, obj, request, useData, useRecordedData, valueOf, type Report, type Run, type RunDetail, type RunPage,
   type Profile, type Session, type Turn, type Workspace,
@@ -9,6 +9,7 @@ import {
 import { DataList, Empty, Notice, PageTitle, Panel, Pill, QueryState, RationaleCodes, RunStatusPill, SearchBox } from './ui'
 import { ArchiveRunMetadata } from './archival-research'
 import { GenerationModeBadge, HydraBadge, RunLauncherPanel, TurnConversationView } from './run-launcher'
+import { RunChat } from './run-chat-widget'
 import { AttackSurfaceMapPanel } from './attack-surface-map'
 
 export const runFields: [string, string][] = [
@@ -66,10 +67,11 @@ export function RunHistory() {
 }
 
 function RunTable({ runs }: { runs: Run[] }) {
+  const location = useLocation()
   return <div className="table-scroll"><table><thead><tr><th>Run</th><th>Red Mode</th><th>Execution status</th><th>Started</th>
     <th>Stop reason</th><th>Turns</th><th>Verdict</th></tr></thead>
     <tbody>{runs.map(run => <tr key={run.key}>
-      <td><Link to={'/runs/' + run.key}>{run.title}</Link><small className="mono">{run.id}</small></td>
+      <td><Link state={{ historySearch: location.search }} to={'/runs/' + run.key}>{run.title}</Link><small className="mono">{run.id}</small></td>
       <td>
         {run.generation_mode ? <GenerationModeBadge mode={run.generation_mode} /> : <span className="muted">—</span>}
         <HydraBadge
@@ -112,6 +114,7 @@ export function RecordedConfiguration({ config }: { config: Record<string, unkno
 }
 
 export function RunPageDetail() {
+  const { state } = useLocation()
   const { key } = useParams()
   const path = 'runs/' + encodeURIComponent(key || '')
   const query = useQuery({
@@ -120,9 +123,15 @@ export function RunPageDetail() {
     queryFn: ({ signal }) => request<RunDetail>(path, 'GET', undefined, signal),
     refetchInterval: q => (q.state.data?.run.terminal === false ? 1800 : false),
   })
+  useEffect(() => {
+    if (state?.chatField !== 'stop_reason' || !query.isFetchedAfterMount || !query.data?.chat_pin || state.chatPin !== query.data.chat_pin) return
+    const target = document.getElementById('execution-stop-reason')
+    target?.scrollIntoView({ block: 'center' })
+    target?.focus({ preventScroll: true })
+  }, [state, query.data?.chat_pin, query.isFetchedAfterMount])
   return <>
     <PageTitle title={query.isSuccess ? query.data.run.title : 'Run details'} description="Historical execution, recorded configuration, and turn-by-turn observations."
-      actions={<Link className="button" to="/runs"><ChevronLeft size={17} /> Run history</Link>} />
+      actions={<Link className="button" to={'/runs' + (state?.historySearch || '')}><ChevronLeft size={17} /> Run history</Link>} />
     <QueryState query={query} records>{data => <>
       <div className="button-row"><Link className="button" to={'/evidence/' + key}>Judge & evidence</Link>
         <Link className="button" to={'/coverage/' + key}>Coverage</Link>
@@ -130,6 +139,8 @@ export function RunPageDetail() {
         {data.run.experiment_id && <Link className="button" to={'/runs?' + new URLSearchParams({ q: data.run.experiment_id })}>
           Browse runs in this experiment
         </Link>}</div>
+      {data.run.terminal === true && query.isFetchedAfterMount &&
+        <RunChat key={JSON.stringify([data.run.key, data.run.id, data.chat_pin])} detail={data} />}
       <Panel title="Execution record" description={runSources[data.run.source]} action={<div className="button-row">
         <GenerationModeBadge mode={data.run.generation_mode} />
         <HydraBadge
@@ -139,7 +150,7 @@ export function RunPageDetail() {
         />
         <RunStatusPill run={data.run} />
       </div>}>
-        <DataList data={{
+        <DataList stopPin={data.chat_pin} data={{
           ...data.run,
           lifecycle: data.run.terminal == null ? 'Unavailable' : data.run.terminal ? 'Terminal' : 'Nonterminal at capture',
           status: data.run.terminal == null ? 'Unavailable' : data.run.status_label || label(data.run.status),

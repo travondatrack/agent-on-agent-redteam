@@ -200,6 +200,7 @@ class ArchivedResearch(BaseModel):
 
 
 class RunDetail(BaseModel):
+    chat_pin: str | None = None
     run: RunRead
     configuration: Metadata
     judgement: Metadata

@@ -27,7 +27,9 @@ from app.schemas.judge_settings import JudgeSettings
 from app.schemas.session import Preferences
 from app.services.evaluation import evaluation_capabilities
 from web.chat_api import ChatMountContext, mount_chat
-from web.chat_settings import create_chat_deepseek_client
+from web.chat_context import RunSources
+from web.chat_contracts import ChatError
+from web.chat_settings import chat_enabled, create_chat_deepseek_client
 from web.contracts import (
     ArchiveArtifact,
     ConversationCreate,
@@ -81,6 +83,7 @@ DEFAULT_STATE_ROOT = (
     else Path.home() / ".aegis" / "web"
 )
 PAGES = {
+    "chat",
     "",
     "conversations",
     "configuration",
@@ -213,6 +216,7 @@ def create_workbench(
         create_deepseek_client=lambda: create_chat_deepseek_client(configured, registry),
     )
     mount_chat(chat_context)
+    chat_sources = RunSources(chat_context) if allow_provider_check and chat_enabled() else None
 
     @app.middleware("http")
     async def protect(request: Request, call_next):
@@ -407,6 +411,12 @@ def create_workbench(
 
     @app.get("/api/workbench/runs/{key}", response_model=RunDetail)
     def run(key: str):
+        if chat_sources:
+            try:
+                pin, record = chat_sources.resolve(key)
+                return record.model_copy(update={"chat_pin": pin.fingerprint()})
+            except ChatError:
+                pass  # The detail page remains readable when its source cannot be pinned.
         try:
             if (live_detail := web_runs.detail(key)) is not None:
                 return live_detail

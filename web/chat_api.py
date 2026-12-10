@@ -99,9 +99,18 @@ def mount_chat(context: ChatMountContext) -> None:
         pin = None
         if isinstance(payload.scope, RunScope):
             pin, run = sources.resolve(payload.scope.run_key)
+            if payload.expected_pin and pin.fingerprint() != payload.expected_pin:
+                raise ChatError(
+                    409, "source_changed", "Nguồn run đã thay đổi. Hãy mở lại chi tiết run."
+                )
             if run.run.terminal is not True:
                 raise ChatError(409, "run_not_terminal", "Select a confirmed terminal run.")
+            return store.create(payload, pin, run.run.title)
         return store.create(payload, pin)
+
+    @secured.get("/capabilities")
+    def capabilities() -> dict[str, bool]:
+        return {"provider": classifier is not None, "reports": bool(classifier and service.reports)}
 
     @secured.get("/sessions")
     def sessions() -> SessionsPage:

@@ -355,6 +355,9 @@ dialog .button-row { margin-top: 12px; justify-content: flex-end; }
   .page-title { align-items: flex-start; flex-wrap: wrap; gap: 9px; }
 }
 @media (max-width: 560px) {
+  .top-actions { min-width: 0; }
+  .top-actions button[aria-label="Operator Auth"] { width: 35px; height: 35px; padding: 0; }
+  .top-actions button[aria-label="Operator Auth"] span { display: none; }
   .reports-table .export-column { display: none; }
   .reports-table .export-inline { display: block; margin-top: 7px; }
   .reports-table th, .reports-table td { padding-inline: 8px; }
@@ -422,7 +425,7 @@ dialog .button-row { margin-top: 12px; justify-content: flex-end; }
   display: grid; gap: 3px; white-space: pre-wrap; overflow-wrap: anywhere;
 }
 
-.surface-map-wrap { padding: 14px 18px 18px; display: grid; gap: 14px; }
+.surface-map-wrap { padding: 14px 18px 18px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; min-width: 0; overflow-x: auto; }
 .surface-legend { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .surface-svg { width: 100%; height: auto; display: block; overflow: visible; }
 .surface-node { cursor: pointer; outline: none; }

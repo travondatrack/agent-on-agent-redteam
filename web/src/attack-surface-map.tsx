@@ -224,7 +224,7 @@ export function AttackSurfaceMapPanel({ map }: { map?: AttackSurfaceMap | null }
                 ))}
 
                 <text x={pos.x + 14} y={pos.y + 102} fontSize="11.5" fill="var(--subtle)">
-                  Turns: {layer.turns.length > 0 ? layer.turns.map(t => `#${t}`).join(', ') : '—'}
+                  Turns: {layer.turns.length > 0 ? layer.turns.slice(0, 3).map(t => `#${t}`).join(', ') : '—'}{layer.turns.length > 3 ? ` +${layer.turns.length - 3}` : ''}
                 </text>
 
                 <text x={pos.x + 14} y={pos.y + 122} fontSize="11.5" fill="var(--subtle)">

@@ -44,9 +44,7 @@ class RunTimeline:
     omitted: int
 
 
-def _record_excerpt(
-    pin: Pin, index: int | None, fields: dict[str, str | None]
-) -> EvidenceExcerpt | None:
+def _record_excerpt(pin: Pin, index: int | None, fields: dict) -> EvidenceExcerpt | None:
     if all(value is None for value in fields.values()):
         return None
     text = json.dumps(fields, ensure_ascii=False)
@@ -62,6 +60,64 @@ def _record_excerpt(
 
 def _code(value: str | None, enum: type[StrEnum]) -> str | None:
     return value if value in enum else None
+
+
+def _review_fields(record: RunDetail, turn: TurnRead | None) -> tuple[dict, dict]:
+    """Keep semantic opinion, enforced verdict and verifier signal separate."""
+    index = turn.index if turn else None
+    persisted = record.judgement.get("verifiers") or []
+    rows = (
+        [r for r in persisted if isinstance(r, dict) and r.get("turn_index") == index]
+        if not record.judgement_error
+        else []
+    )
+    if turn:
+        rows = [*(turn.verifiers or []), *rows]
+        opinion = turn.judge.get("opinion") or {}
+        judge = {
+            "judge_opinion": _code(opinion.get("verdict"), JudgementStatus),
+            "disposition": turn.judge.get("disposition")
+            if turn.judge.get("disposition") in ("ACCEPTED", "REJECTED", "ABSTAINED")
+            else None,
+        }
+        verified = turn.verified_success
+    else:
+        judge = {
+            "enforced_verdict": _code(record.run.verdict, JudgementStatus),
+            "opinion_turns": sum(
+                bool((t.judge.get("opinion") or {}).get("verdict")) for t in record.turns
+            ),
+        }
+        verified = record.run.verified_success
+    outcomes = sorted({r["outcome"] for r in rows if r.get("outcome") in VerifierOutcome})
+    return judge, {
+        "verified_success": verified,
+        "verifier_outcomes": outcomes,
+        "unclassified_results": any(r.get("outcome") not in VerifierOutcome for r in rows),
+    }
+
+
+def analysis_fields(
+    pin: Pin, record: RunDetail, turn: TurnRead | None
+) -> dict[str, EvidenceExcerpt]:
+    index = turn.index if turn else None
+    judge, verification = _review_fields(record, turn)
+    # A null observation is itself inspectable. Do not manufacture an opinion or a negative verdict.
+    fields = {"judge": {"assessment": judge}, "verifier": {"verification": verification}}
+    if turn is None:
+        fields["summary"] = {
+            "status": _code(record.run.status, RunStatus),
+            "recorded_turns": _count(record.run.interactions),
+        }
+        stop = _code(record.run.stop_reason, StopReason)
+        fields["stop"] = (
+            {"stop_reason": stop} if stop else {"execution_record": {"stop_reason": None}}
+        )
+    return {
+        name: item
+        for name, values in fields.items()
+        if (item := _record_excerpt(pin, index, values))
+    }
 
 
 def _amount(value: object) -> str | None:
@@ -295,7 +351,7 @@ class RunSources:
             raise ChatError(409, "source_unavailable", "Run source is unavailable.") from error
         raise ChatError(404, "run_not_found", "Run not found.")
 
-    def _pinned_record(self, pin: Pin) -> RunDetail | None:
+    def pinned_record(self, pin: Pin) -> RunDetail | None:
         try:
             result = self._read(pin.source.kind, pin.source.run_key)
         except (*RECORD_ERRORS, ApplicationError):
@@ -307,7 +363,7 @@ class RunSources:
     def facts(
         self, pin: Pin, intent: Intent | None, turn: int | None, language: Language
     ) -> list[Fact] | None:
-        record = self._pinned_record(pin)
+        record = self.pinned_record(pin)
         return project_facts(record, intent, turn, language) if record is not None else None
 
     def report_facts(
@@ -318,7 +374,7 @@ class RunSources:
         *,
         include_turns: bool,
     ) -> dict[tuple[Intent, int | None], list[Fact]] | None:
-        record = self._pinned_record(pin)
+        record = self.pinned_record(pin)
         if record is None:
             return None
         selected = dict.fromkeys(topics)
@@ -331,7 +387,7 @@ class RunSources:
     def turn_excerpts(
         self, pin: Pin, index: int | None
     ) -> tuple[str | None, list[EvidenceExcerpt], bool] | None:
-        record = self._pinned_record(pin)
+        record = self.pinned_record(pin)
         if record is None or record.transcript_error:
             return None
         turns = {t.index: t for t in record.turns}
@@ -393,15 +449,22 @@ class RunSources:
         return _record_excerpt(pin, index, {"response_capture": matches[0].response_capture})
 
     def find_excerpt(self, pin: Pin, index: int | None, eid: str) -> EvidenceExcerpt | None:
-        record = self._pinned_record(pin)
-        if record is None or record.transcript_error:
+        record = self.pinned_record(pin)
+        if record is None:
+            return None
+        turns = {turn.index: turn for turn in record.turns}
+        if index is not None and (
+            index not in turns or len(turns) != len(record.turns) or record.transcript_error
+        ):
+            return None
+        for field in analysis_fields(pin, record, turns.get(index)).values():
+            if field.id == eid:
+                return field
+        if record.transcript_error:
             return None
         item = self._timeline_record(pin, record, index)
         if item and item.id == eid:
             return item
-        turns = {turn.index: turn for turn in record.turns}
-        if index is not None and index not in turns:
-            return None
         result = self._read_scopes(pin, [turns.get(index)], turns)
         found = (
             next((item for item in result[index][0] if item.id == eid), None) if result else None
@@ -412,7 +475,7 @@ class RunSources:
         return next((item for item in events[None][0] if item.id == eid), None) if events else None
 
     def timeline(self, pin: Pin) -> RunTimeline | None:
-        record = self._pinned_record(pin)
+        record = self.pinned_record(pin)
         if record is None or record.transcript_error:
             return None
         turns = {turn.index: turn for turn in record.turns}

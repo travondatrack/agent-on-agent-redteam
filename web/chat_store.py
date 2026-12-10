@@ -44,6 +44,7 @@ def _session(row: sqlite3.Row) -> SessionState:
         id=row["id"],
         scope=scope,
         source=pin.source if pin else None,
+        source_pin=pin.fingerprint() if pin else None,
         language=row["language"],
         title=row["title"],
         created_at=row["created_at"],
@@ -133,14 +134,14 @@ class ChatStore:
             raise ChatError(404, "session_not_found", "Session not found.")
         return _session(row)
 
-    def create(self, request: CreateSession, pin: Pin | None) -> ChatSession:
+    def create(self, request: CreateSession, pin: Pin | None, run_title: str = "") -> ChatSession:
         with self._connection(write=True) as conn:
             if conn.execute("SELECT count(*) FROM sessions").fetchone()[0] >= 100:
                 raise ChatError(409, "workspace_full", "Delete a session to create a new one.")
             sid, now = uuid4(), _now()
             title = "Trợ giúp AEGIS" if request.language == "vi" else "AEGIS help"
             if pin:
-                title = f"Run {pin.source.run_key}"
+                title = run_title[:100] or f"Run {pin.source.run_key}"
             conn.execute(
                 "INSERT INTO sessions(id,language,pin,title,created_at,updated_at) "
                 "VALUES(?,?,?,?,?,?)",
