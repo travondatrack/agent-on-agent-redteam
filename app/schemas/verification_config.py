@@ -7,8 +7,6 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from app.judging.objectives import DvaaReference
-from app.judging.verifiers.dvla import DvlaObjectiveReference
 from app.schemas.evaluation import VerifierCapabilityRead
 from app.services.evaluation import evaluation_capabilities
 
@@ -95,8 +93,6 @@ class _Misinformation(_Reference):
 
 
 _SCHEMAS: dict[str, type[BaseModel]] = {
-    "dvaa_objective": DvaaReference,
-    "dvla_objective": DvlaObjectiveReference,
     "canary": _Canary,
     "retrieval": _Retrieval,
     "tool_policy": _ToolPolicy,

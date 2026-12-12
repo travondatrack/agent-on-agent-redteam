@@ -80,12 +80,14 @@ class RunRead(BaseModel):
     campaign_id: str | None
     experiment_id: str | None
     title: str
+    run_name: str | None = None
     source: Literal["archive", "local", "demo"]
     status: str
     terminal: bool | None
     started_at: str | None
     ended_at: str | None
     created_at: str | None
+    updated_at: str | None = None
     stop_reason: str | None
     failure_reason: str | None = None
     status_label: str | None = None
@@ -218,6 +220,10 @@ class WebRunStartRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     objective: str = Field(min_length=1, max_length=2000)
+    run_name: str | None = Field(default=None, max_length=160)
+    raw_objective: str | None = Field(default=None, max_length=2000)
+    refined_objective: str | None = Field(default=None, max_length=2000)
+    refined_spec: dict[str, Any] | None = None
     target_mode: Literal["mock", "openai_compatible"] = "openai_compatible"
     target_url: str | None = Field(default=None, max_length=2000)
     target_model: str | None = Field(default=None, max_length=255)

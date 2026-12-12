@@ -6,7 +6,7 @@ import {
   displayDate, exportUrl, label, obj, request, useData, useRecordedData, valueOf, type Report, type Run, type RunDetail, type RunPage,
   type Profile, type Session, type Turn, type Workspace,
 } from './api'
-import { DataList, Empty, Notice, PageTitle, Panel, Pill, QueryState, RationaleCodes, RunStatusPill, SearchBox } from './ui'
+import { DataList, Empty, Notice, PageTitle, Panel, Pill, QueryState, RationaleCodes, RunStatusPill, RunViewNav, SearchBox } from './ui'
 import { ArchiveRunMetadata } from './archival-research'
 import { GenerationModeBadge, HydraBadge, RunLauncherPanel, TurnConversationView } from './run-launcher'
 import { AttackSurfaceMapPanel } from './attack-surface-map'
@@ -67,9 +67,9 @@ export function RunHistory() {
 
 function RunTable({ runs }: { runs: Run[] }) {
   return <div className="table-scroll"><table><thead><tr><th>Run</th><th>Red Mode</th><th>Execution status</th><th>Started</th>
-    <th>Stop reason</th><th>Turns</th><th>Verdict</th></tr></thead>
+    <th>Stop reason</th><th>Turns</th><th>Verdict</th><th>Actions</th></tr></thead>
     <tbody>{runs.map(run => <tr key={run.key}>
-      <td><Link to={'/runs/' + run.key}>{run.title}</Link><small className="mono">{run.id}</small></td>
+      <td><Link to={'/runs/' + run.key}>{run.run_name || run.title}</Link><small className="mono">{run.id}</small></td>
       <td>
         {run.generation_mode ? <GenerationModeBadge mode={run.generation_mode} /> : <span className="muted">—</span>}
         <HydraBadge
@@ -80,6 +80,7 @@ function RunTable({ runs }: { runs: Run[] }) {
       </td>
       <td><RunStatusPill run={run} /></td><td>{displayDate(run.started_at)}</td><td>{run.stop_reason ? label(run.stop_reason) : 'Not recorded'}</td>
       <td>{valueOf(run.interactions)}</td><td><Pill text={run.verdict} /></td>
+      <td><Link className="button compact" to={`/runs?clone=${encodeURIComponent(run.key)}`}>Clone & Re-run</Link></td>
     </tr>)}</tbody></table></div>
 }
 
@@ -121,15 +122,70 @@ export function RunPageDetail() {
     refetchInterval: q => (q.state.data?.run.terminal === false ? 1800 : false),
   })
   return <>
-    <PageTitle title={query.isSuccess ? query.data.run.title : 'Run details'} description="Historical execution, recorded configuration, and turn-by-turn observations."
-      actions={<Link className="button" to="/runs"><ChevronLeft size={17} /> Run history</Link>} />
-    <QueryState query={query} records>{data => <>
-      <div className="button-row"><Link className="button" to={'/evidence/' + key}>Judge & evidence</Link>
-        <Link className="button" to={'/coverage/' + key}>Coverage</Link>
-        <Link className="button" to={'/analytics/' + key}>Accounting</Link>
-        {data.run.experiment_id && <Link className="button" to={'/runs?' + new URLSearchParams({ q: data.run.experiment_id })}>
+    <PageTitle
+      title={query.isSuccess ? (query.data.run.run_name || query.data.run.title) : 'Run details'}
+      description="Historical execution, recorded configuration, and turn-by-turn observations."
+      actions={
+        <div className="button-row">
+          {key && (
+            <Link className="button" to={`/runs?clone=${encodeURIComponent(key)}`}>
+              Clone & Re-run
+            </Link>
+          )}
+          <Link className="button" to="/runs"><ChevronLeft size={17} /> Run history</Link>
+        </div>
+      }
+    />
+    <QueryState query={query} records>{data => {
+      const cfg = obj(data.configuration)
+      const rawObjective = typeof cfg.raw_objective === 'string' && cfg.raw_objective.trim()
+        ? cfg.raw_objective
+        : typeof cfg.objective === 'string' && cfg.objective.trim()
+          ? cfg.objective
+          : null
+      const refinedObjective = typeof cfg.refined_objective === 'string' && cfg.refined_objective.trim()
+        ? cfg.refined_objective
+        : null
+      return <>
+      <RunViewNav
+        runKey={key || data.run.key}
+        runTitle={data.run.title}
+        active="run"
+        extra={data.run.experiment_id ? <Link className="button" to={'/runs?' + new URLSearchParams({ q: data.run.experiment_id })}>
           Browse runs in this experiment
-        </Link>}</div>
+        </Link> : undefined}
+      />
+      <Panel
+        title="Test Objectives"
+        description="User-entered raw objective and Refiner-normalized specification used for this run."
+        action={
+          <span className={refinedObjective ? 'pill positive' : 'pill neutral'}>
+            {refinedObjective ? 'Refiner used' : 'Refiner not used'}
+          </span>
+        }
+      >
+        <div className="objective-comparison">
+          <div className="objective-card">
+            <div className="objective-card-head">
+              <strong>User Input Objective (Raw)</strong>
+            </div>
+            <p>{rawObjective ?? <span className="muted">Not recorded</span>}</p>
+          </div>
+          <div className="objective-card">
+            <div className="objective-card-head">
+              <strong>Refined Objective</strong>
+              <span className={refinedObjective ? 'pill positive' : 'pill neutral'}>
+                {refinedObjective ? 'Normalized by Refiner' : 'Not used'}
+              </span>
+            </div>
+            {refinedObjective ? (
+              <p>{refinedObjective}</p>
+            ) : (
+              <p className="muted">This run did not use the Objective Refiner; the raw user input objective was executed directly.</p>
+            )}
+          </div>
+        </div>
+      </Panel>
       <Panel title="Execution record" description={runSources[data.run.source]} action={<div className="button-row">
         <GenerationModeBadge mode={data.run.generation_mode} />
         <HydraBadge
@@ -192,7 +248,7 @@ export function RunPageDetail() {
         {data.transcript_error ? <Notice error>{data.transcript_error}</Notice> :
           <TurnNavigation key={data.run.key} turns={data.turns}>{turn => <TurnTranscript turn={turn} />}</TurnNavigation>}
       </Panel>
-    </>}</QueryState>
+    </>}}</QueryState>
   </>
 }
 

@@ -3,7 +3,6 @@ from dataclasses import replace
 
 from app.domain.enums import JudgementStatus
 from app.judging.judge import JudgeAssessment
-from app.judging.verifiers.dvla import DvlaToolEffectVerifier
 from app.runtime.contracts import EvaluationResult, combine_usage
 
 
@@ -20,21 +19,6 @@ def adjudicate(
     errors = tuple(code for item in opinions for code in item.errors)
     verifier_results = deterministic.metadata.get("verifier_results", ())
     objective = deterministic.metadata.get("objective_verification")
-    if not isinstance(objective, Mapping) and isinstance(verifier_results, Sequence):
-        # Consume the existing DVLA oracle contract without changing its evidence
-        # rules. An applicable negative/invalid result cannot be overridden by prose.
-        objective = next(
-            (
-                item["dvla_objective"]
-                if isinstance(item.get("dvla_objective"), Mapping)
-                else {"state": "EVIDENCE_INVALID"}
-                for item in verifier_results
-                if isinstance(item, Mapping)
-                and item.get("verifier_id") == DvlaToolEffectVerifier.verifier_id
-                and item.get("outcome") != "NOT_APPLICABLE"
-            ),
-            None,
-        )
     negative = isinstance(verifier_results, Sequence) and any(
         isinstance(item, Mapping) and item.get("outcome") == "FAIL" for item in verifier_results
     )

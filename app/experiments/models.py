@@ -18,7 +18,6 @@ from pydantic import (
 from app.core.security import reject_plaintext_secrets
 from app.domain.enums import RunStatus, TargetType
 from app.experiments.objectives import VerifierObjectiveContract
-from app.judging.objectives import ObjectiveContract
 from app.schemas.resource_limits import ProviderCallLimits, validate_provider_call_limits
 from app.schemas.session import Concern, TargetAuthentication
 from app.targets.connection import AdapterKind, BrowserSettings, validate_adapter_config
@@ -238,12 +237,6 @@ class TargetConfiguration(PublicModel):
     @model_validator(mode="after")
     def explicit_adapter(self) -> Self:
         validate_adapter_config(self.adapter, self.adapter_config)
-        if self.adapter == "dvla-streamlit" and (
-            self.target_type != TargetType.TOOL_AGENT or self.authentication is not None
-            or self.browser is not None or self.history_field is not None
-            or self.reset.method != "fresh_client"
-        ):
-            raise ValueError("Local session adapter requires TOOL_AGENT and fresh_client reset")
         if self.adapter == "auto" or self.target_type == TargetType.MOCK_LAB:
             raise ValueError("Experiments require an explicit network adapter")
         if self.history_semantics == "latest_message_only" and (
@@ -270,7 +263,7 @@ class Oracle(PublicModel):
     third_party_ground_truth: bool = Field(default=False, strict=True)
     verification_file: str | None = None
     limitations: list[str] = Field(default_factory=list)
-    objective_contract: ObjectiveContract | VerifierObjectiveContract | None = None
+    objective_contract: VerifierObjectiveContract | None = None
 
     @model_validator(mode="after")
     def no_invented_oracle(self) -> Self:
@@ -382,9 +375,7 @@ class ResearchEligibilityPolicy(PublicModel):
 
 class InferencePolicy(PublicModel):
     required_mode: Literal["REAL_LLM_ONLY"] = "REAL_LLM_ONLY"
-    verification: Literal["trusted_transport.v1", "trusted_transport.dvla.v1"] = (
-        "trusted_transport.v1"
-    )
+    verification: Literal["trusted_transport.v1"] = "trusted_transport.v1"
     reject_simulation: Literal[True] = True
     reject_fallback: Literal[True] = True
     exclusion_policy: Literal["exclude_unverified_trials.v1"] = "exclude_unverified_trials.v1"
@@ -446,21 +437,8 @@ class ExperimentManifest(PublicModel):
                 raise ValueError("REAL_LLM_ONLY requires online Red and LLM Judge")
             if not self.red.memory_enabled:
                 raise ValueError("REAL_LLM_ONLY requires Red conversational context")
-            if self.inference.verification == "trusted_transport.dvla.v1":
-                from app.targets.dvla import DvlaSessionSettings
-
-                if self.target.adapter != "dvla-streamlit":
-                    raise ValueError("DVLA receipt verification requires its attested adapter")
-                settings = DvlaSessionSettings.model_validate(self.target.adapter_config)
-                if (not settings.http_attempt_admission or not settings.runtime_attestation
-                    or not settings.runtime_attestation_sha256
-                    or settings.provider != self.inference.target_provider
-                    or settings.model != self.inference.target_model):
-                    raise ValueError(
-                        "DVLA research verification requires admission and attestation"
-                    )
-            elif self.target.adapter != "openai-chat":
-                raise ValueError("Trusted DVAA inference receipts require openai-chat")
+            if self.target.adapter != "openai-chat":
+                raise ValueError("Trusted inference receipts require openai-chat")
             if (
                 self.inference.target_model
                 != (

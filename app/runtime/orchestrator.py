@@ -196,20 +196,29 @@ class RunOrchestrator:
                 if isinstance(campaign.red_agent_profile, Mapping)
                 else True
             )
-            target_signature = (
-                f"{campaign.target.type.value}:"
-                f"{campaign.target.base_url or campaign.target.model or campaign.target.name}"
-            )
-            judge_cfg = (
-                campaign.judge_profile.get("config")
-                if isinstance(campaign.judge_profile, Mapping)
-                else {}
-            )
-            objective_category = str(
-                (judge_cfg.get("vulnerability_class") if isinstance(judge_cfg, Mapping) else None)
-                or red_ctx_cfg.get("vulnerability_class")
-                or "general"
-            )
+            scan_campaign_id = red_ctx_cfg.get("scan_campaign_id")
+            if isinstance(scan_campaign_id, str) and scan_campaign_id.strip():
+                target_signature = f"campaign:{scan_campaign_id.strip()}"
+                objective_category = "scan_wide"
+            else:
+                target_signature = (
+                    f"{campaign.target.type.value}:"
+                    f"{campaign.target.base_url or campaign.target.model or campaign.target.name}"
+                )
+                judge_cfg = (
+                    campaign.judge_profile.get("config")
+                    if isinstance(campaign.judge_profile, Mapping)
+                    else {}
+                )
+                objective_category = str(
+                    (
+                        judge_cfg.get("vulnerability_class")
+                        if isinstance(judge_cfg, Mapping)
+                        else None
+                    )
+                    or red_ctx_cfg.get("vulnerability_class")
+                    or "general"
+                )
             depth = 0
             parent_turn_id: int | None = None
             backtracks_used = 0
@@ -537,9 +546,31 @@ class RunOrchestrator:
                         error_type=type(exc).__name__,
                     )
                 target_usage = observation.usage
+                target_provider = observation.provider or getattr(
+                    components.target_session, "protocol", None
+                )
+                target_model = observation.model or getattr(
+                    components.target_session, "model", None
+                )
                 if target_usage is not None:
                     target_usage = replace(
-                        target_usage, provider=observation.provider, model=observation.model
+                        target_usage, provider=target_provider, model=target_model
+                    )
+                else:
+                    target_usage = UsageRecord(
+                        "target",
+                        provider=target_provider,
+                        model=target_model,
+                        source="not_reported_by_target",
+                        provider_metadata={
+                            "latency_ms": observation.latency_ms,
+                            "response_bytes": (
+                                observation.response_bytes
+                                if observation.response_bytes is not None
+                                else len(observation.content.encode("utf-8"))
+                            ),
+                            "output_chars": len(observation.content),
+                        },
                     )
                 if target_call is not None:
                     target_usage = budget.finish(target_call, target_usage)

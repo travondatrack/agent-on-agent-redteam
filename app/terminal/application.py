@@ -100,10 +100,6 @@ COMMANDS = {
     "/target-model": "Đặt tên model của target OpenAI-compatible",
     "/verify": "list | canary-env ENV | load FILE | use ID,ID | results [RUN_ID] | clear",
     "/profile": "list | save TÊN | load TÊN",
-    "/trusted": (
-        "DVLA có instrumentation: list | preview PROFILE [OUT] | inventory PROFILE OUT | "
-        "confirm DIGEST [PROFILE] [OUT] --authorize-spend | compare INVENTORY.json PROFILE | cancel"
-    ),
     "/new": "Tạo conversation mới trong cùng thư mục dữ liệu: /new [TÊN]",
     "/rename": "Đổi tên conversation hiện tại: /rename TÊN",
     "/sessions": "Chọn conversation bằng ↑/↓ và Enter",
@@ -733,8 +729,8 @@ class TerminalApp:
             else:
                 self.say(
                     "Target UI có usage UNKNOWN. Chế độ mặc định giữ toàn bộ token còn lại "
-                    "sau lượt UI đầu; đây không phải token đã đo. Dùng adapter DVLA có "
-                    "instrumentation để giới hạn provider, hoặc chọn rõ chế độ UI kỹ thuật."
+                    "sau lượt UI đầu; đây không phải token đã đo. Chọn rõ chế độ UI kỹ thuật "
+                    "nếu muốn tiếp tục với UI browser."
                 )
         if self.state.pending_verification is not None:
             specification = TestSpecification.model_validate(
@@ -1335,10 +1331,6 @@ class TerminalApp:
                 self.say("\n".join(self.store.profiles()) or "Chưa có profile")
             else:
                 raise ValueError(COMMANDS["/profile"])
-        elif command == "/trusted":
-            from app.terminal.trusted import trusted_command
-
-            await trusted_command(self, arguments)
         elif command in {"/sessions", "/conversations"}:
             if self.ui:
                 self.ui.open_conversation_picker()
@@ -1492,14 +1484,6 @@ class TerminalApp:
         return snapshot
 
     async def run(self) -> int:
-        if (
-            getattr(self.args, "trusted_profile", None)
-            or getattr(self.args, "trusted_list", False)
-            or getattr(self.args, "trusted_compare", None)
-        ):
-            from app.terminal.trusted import trusted_cli
-
-            return await trusted_cli(self)
         if getattr(self.args, "experiment", None) or getattr(self.args, "experiment_report", None):
             from app.terminal.experiments import experiment_command
 
@@ -1631,35 +1615,6 @@ def parser() -> argparse.ArgumentParser:
     conversation.add_argument("--session", help="Nạp conversation theo ID, tên duy nhất hoặc last")
     conversation.add_argument("--new", action="store_true", help="Bắt đầu conversation mới")
     result.add_argument("--profile", help="Nạp profile target đã lưu")
-    trusted = result.add_argument_group("trusted DVLA instrumented workflow")
-    trusted.add_argument(
-        "--trusted-list",
-        action="store_true",
-        help="Liệt kê profile DVLA đã được review trong .redteam/trusted",
-    )
-    trusted.add_argument(
-        "--trusted-profile",
-        help="Đường dẫn hoặc tên profile DVLA có instrumentation (không phải browser)",
-    )
-    trusted.add_argument(
-        "--trusted-confirm",
-        help="Digest của lựa chọn đã preview; bắt buộc để dispatch trial",
-    )
-    trusted.add_argument(
-        "--trusted-authorize-spend",
-        action="store_true",
-        help="Xác nhận chi tiêu mới cho lần dispatch này; không được lưu lại",
-    )
-    trusted.add_argument(
-        "--trusted-compare",
-        type=Path,
-        help="So sánh inventory hiện tại với inventory gốc đã lưu",
-    )
-    trusted.add_argument(
-        "--inventory-out",
-        type=Path,
-        help="Ghi inventory SHA-256 ra đường dẫn do operator chọn (có thể ngoài workspace)",
-    )
     result.add_argument("--model", help="PROFILE:MODEL cho agent kiểm thử")
     result.add_argument(
         "--generation-mode",

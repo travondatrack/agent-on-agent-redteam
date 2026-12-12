@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react'
 import type { UseQueryResult } from '@tanstack/react-query'
-import { AlertCircle, FileQuestion, Loader2, Search } from 'lucide-react'
+import { AlertCircle, ChevronLeft, FileQuestion, Loader2, Search } from 'lucide-react'
+import { Link } from 'react-router-dom'
 import { label, valueOf, type Data, type Run } from './api'
 
 export function PageTitle({ title, description, actions }: { title: string; description: string; actions?: ReactNode }) {
@@ -28,7 +29,7 @@ export function QueryState<T>({ query, children, records = false }: {
   query: UseQueryResult<T>; children: (data: T) => ReactNode; records?: boolean
 }) {
   if (records && query.isPaused) return <Notice>Waiting for connectivity to read saved records.</Notice>
-  if (query.isPending) return <div className="loading" role="status"><Loader2 size={18} /> Loading records…</div>
+  if (query.isPending) return <div className="loading" role="status"><Loader2 size={18} className="spin loading-icon" aria-hidden="true" /> Loading records…</div>
   if (query.isError) return <Notice error>{query.isFetching ? 'Retrying…' : query.error.message}
     {' '}<button type="button" disabled={query.isFetching} onClick={() => query.refetch()}>Retry</button></Notice>
   if (records) return <>
@@ -40,9 +41,15 @@ export function QueryState<T>({ query, children, records = false }: {
 
 export function Pill({ text }: { text: unknown }) {
   if (typeof text !== 'string' || !text) return <span className="muted">Not recorded</span>
+<<<<<<< HEAD
+  const tone = ['SUCCESS', 'ACCEPTED', 'COMPLETE', 'COMPLETED', 'READY', 'configured'].includes(text) ? 'positive' :
+    ['RUNNING', 'QUEUED', 'CANCELLING', 'PARTIAL', 'HUMAN_REVIEW', 'INCONCLUSIVE', 'BUDGET_EXHAUSTED', 'missing'].includes(text) ? 'amber' :
+    ['ERROR', 'FAILED', 'REJECTED', 'TIMEOUT', 'CANCELLED', 'Aborted / Error'].includes(text) ? 'negative' : 'neutral'
+=======
   const tone = ['SUCCESS', 'ACCEPTED', 'COMPLETE', 'READY', 'configured'].includes(text) ? 'positive' :
     ['RUNNING', 'QUEUED', 'CANCELLING', 'HUMAN_REVIEW', 'INCONCLUSIVE', 'BUDGET_EXHAUSTED', 'missing'].includes(text) ? 'amber' :
     ['ERROR', 'FAILED', 'REJECTED', 'TIMEOUT', 'Aborted / Error'].includes(text) ? 'negative' : 'neutral'
+>>>>>>> 11a9a5840b8cbbdd405b444f9f587a8092105e88
   return <span className={'pill ' + tone}>{text === 'Aborted / Error' ? text : label(text)}</span>
 }
 
@@ -74,4 +81,57 @@ export function ratioText(numerator?: number, denominator?: number) {
   if (numerator === undefined || denominator === undefined) return 'Not recorded'
   return denominator ? `${(100 * numerator / denominator).toFixed(1)}% · ${numerator} / ${denominator}`
     : `${numerator} / ${denominator} · unavailable`
+}
+
+export type RunViewTab = 'run' | 'evidence' | 'coverage' | 'analytics'
+
+export function RunViewNav({
+  runKey,
+  runTitle,
+  active,
+  extra,
+}: {
+  runKey: string
+  runTitle?: string
+  active: RunViewTab
+  extra?: ReactNode
+}) {
+  const encoded = encodeURIComponent(runKey)
+  const items: { id: RunViewTab; label: string; to: string }[] = [
+    { id: 'run', label: 'Run details', to: `/runs/${encoded}` },
+    { id: 'evidence', label: 'Judge & evidence', to: `/evidence/${encoded}` },
+    { id: 'coverage', label: 'Coverage', to: `/coverage/${encoded}` },
+    { id: 'analytics', label: 'Accounting', to: `/analytics/${encoded}` },
+  ]
+  return (
+    <div className="run-subnav-wrap">
+      {active !== 'run' && (
+        <nav className="breadcrumbs" aria-label="Run breadcrumb">
+          <Link to="/runs">Runs</Link>
+          <span aria-hidden="true">/</span>
+          <Link to={`/runs/${encoded}`}>{runTitle || runKey}</Link>
+          <span aria-hidden="true">/</span>
+          <span>{items.find(item => item.id === active)?.label}</span>
+        </nav>
+      )}
+      <nav className="button-row run-subnav" aria-label="Run views">
+        {active !== 'run' && (
+          <Link className="button" to={`/runs/${encoded}`}>
+            <ChevronLeft size={16} aria-hidden="true" /> Back to Run
+          </Link>
+        )}
+        {items.map(item => (
+          <Link
+            key={item.id}
+            className={item.id === active ? 'button primary' : 'button'}
+            aria-current={item.id === active ? 'page' : undefined}
+            to={item.to}
+          >
+            {item.label}
+          </Link>
+        ))}
+        {extra}
+      </nav>
+    </div>
+  )
 }

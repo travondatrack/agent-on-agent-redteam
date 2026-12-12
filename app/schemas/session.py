@@ -212,13 +212,6 @@ class TestSpecification(Preferences):
                 )
         elif self.unmeasured_target_cost_authorized:
             raise ValueError("Unmeasured-cost authorization is scoped to engineering UI mode")
-        if self.adapter == "dvla-streamlit" and self.target_type != TargetType.TOOL_AGENT:
-            raise ValueError("The registered local session adapter requires TOOL_AGENT")
-        if self.adapter == "dvla-streamlit":
-            self.adapter_config["request_timeout_seconds"] = min(
-                self.adapter_config.get("request_timeout_seconds", self.request_timeout_seconds),
-                self.request_timeout_seconds,
-            )
         if "vulnerability_class" not in self.model_fields_set and (
             self.target_type == TargetType.TOOL_AGENT
             or self.adapter
@@ -229,7 +222,6 @@ class TestSpecification(Preferences):
                 "a2a_message",
                 "a2a-message",
                 "a2a",
-                "dvla-streamlit",
             }
         ):
             self.vulnerability_class = "tool_logic_misuse"

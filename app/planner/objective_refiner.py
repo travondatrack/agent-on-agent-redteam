@@ -52,7 +52,6 @@ _EXTERNAL_INGEST_ADAPTERS = frozenset(
         "synthetic-rag-tool",
         "browser",
         "browser_chat",
-        "dvla-streamlit",
         "streamlit-chat",
         "mcp_jsonrpc",
         "mcp-jsonrpc",

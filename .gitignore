@@ -90,6 +90,5 @@ web/evidence/
 .live-acceptance/
 .live-evidence/
 .p38_operator_root.txt
-dvaa-second-evaluation.json
 data/
 targets.json

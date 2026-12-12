@@ -54,6 +54,55 @@ function compactOp(op: string, maxLen = 17): string {
   return op.length <= maxLen ? op : op.slice(0, maxLen - 1) + '…'
 }
 
+function formatTurnsCompact(turns: number[]): { display: string; full: string } {
+  if (!turns.length) return { display: '—', full: 'No turns recorded' }
+  const sorted = Array.from(new Set(turns)).sort((a, b) => a - b)
+  const full = sorted.map(t => `#${t}`).join(', ')
+  const ranges: { start: number; end: number; count: number; text: string }[] = []
+  let start = sorted[0]
+  let end = sorted[0]
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i] === end + 1) {
+      end = sorted[i]
+    } else {
+      ranges.push({
+        start,
+        end,
+        count: end - start + 1,
+        text: start === end ? `#${start}` : `#${start}–#${end}`,
+      })
+      start = sorted[i]
+      end = sorted[i]
+    }
+  }
+  ranges.push({
+    start,
+    end,
+    count: end - start + 1,
+    text: start === end ? `#${start}` : `#${start}–#${end}`,
+  })
+  if (ranges.length === 1 && ranges[0].count >= 3) {
+    const withCount = `${ranges[0].text} (${ranges[0].count} turns)`
+    return {
+      display: withCount.length <= 24 ? withCount : ranges[0].text,
+      full,
+    }
+  }
+  const joined = ranges.map(r => r.text).join(', ')
+  if (joined.length <= 24) return { display: joined, full }
+  const kept: string[] = []
+  let usedTurns = 0
+  for (const r of ranges) {
+    const candidate = [...kept, r.text].join(', ')
+    if (candidate.length + 5 > 24 && kept.length > 0) break
+    kept.push(r.text)
+    usedTurns += r.count
+  }
+  const remaining = sorted.length - usedTurns
+  const summary = remaining > 0 ? `${kept.join(', ')} +${remaining}` : kept.join(', ')
+  return { display: summary.length <= 24 ? summary : compactOp(summary, 24), full }
+}
+
 function shortLines(text: string, maxChars: number): string[] {
   const words = text.split(/\s+/)
   const lines: string[] = []
@@ -144,6 +193,11 @@ export function AttackSurfaceMapPanel({ map }: { map?: AttackSurfaceMap | null }
             >
               <path d="M0,1 L7,4 L0,7 Z" fill="var(--subtle)" />
             </marker>
+            {NODE_POSITIONS.map((pos, idx) => (
+              <clipPath key={idx} id={`surface-card-clip-${idx}`}>
+                <rect x={pos.x + 8} y={pos.y + 4} width={pos.w - 16} height={pos.h - 8} rx={8} />
+              </clipPath>
+            ))}
           </defs>
 
           {[0, 1, 2].map(idx => {
@@ -224,6 +278,7 @@ export function AttackSurfaceMapPanel({ map }: { map?: AttackSurfaceMap | null }
                     strokeDasharray="4 3"
                   />
                 )}
+                <g clipPath={`url(#surface-card-clip-${idx})`}>
                 <text x={pos.x + 14} y={pos.y + 24} fontSize="11" fontWeight="700" fill="var(--subtle)">
                   LAYER {layer.order}
                 </text>
@@ -259,16 +314,22 @@ export function AttackSurfaceMapPanel({ map }: { map?: AttackSurfaceMap | null }
                   </text>
                 ))}
 
-                <text x={pos.x + 14} y={pos.y + 102} fontSize="11.5" fill="var(--subtle)">
-                  Turns: {layer.turns.length > 0 ? layer.turns.map(t => `#${t}`).join(', ') : '—'}
-                </text>
+                {(() => {
+                  const turnsFmt = formatTurnsCompact(layer.turns)
+                  return (
+                    <text x={pos.x + 14} y={pos.y + 102} fontSize="11.5" fill="var(--subtle)">
+                      <title>{turnsFmt.full}</title>
+                      Turns: {turnsFmt.display}
+                    </text>
+                  )
+                })()}
 
                 <text x={pos.x + 14} y={pos.y + 120} fontSize="11.5" fill="var(--subtle)">
                   <title>{layer.operators.join(', ') || map.channel}</title>
                   {layer.operators.length > 0
-                    ? `Ops: ${compactOp(layer.operators[0])}${layer.operators.length > 1 ? ` +${layer.operators.length - 1}` : ''}`
+                    ? `Ops: ${compactOp(layer.operators[0], 15)}${layer.operators.length > 1 ? ` +${layer.operators.length - 1}` : ''}`
                     : layer.id === 'entry_channel'
-                      ? `Channel: ${compactOp(map.channel, 18)}`
+                      ? `Channel: ${compactOp(map.channel, 16)}`
                       : 'No operators mapped'}
                 </text>
 
@@ -323,6 +384,7 @@ export function AttackSurfaceMapPanel({ map }: { map?: AttackSurfaceMap | null }
                     Integrity: {resIntegrityStatus}
                   </text>
                 )}
+                </g>
               </g>
             )
           })}

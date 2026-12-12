@@ -216,8 +216,7 @@ class TargetService:
         )
 
     def _authorize_local_adapter(self, config: Mapping[str, object]) -> None:
-        if config.get("adapter") == "dvla-streamlit" and not self.allow_local_adapters:
-            raise InvalidConfiguration("Local process adapters require the trusted CLI runner")
+        return None
 
     @staticmethod
     def _validate_target(target_type: TargetType, base_url: str | None, model: str | None) -> None:
@@ -329,8 +328,6 @@ class TargetService:
                 validate_adapter_config(adapter, options)
             except ValueError:
                 raise InvalidConfiguration("Invalid local adapter configuration") from None
-            if adapter == "dvla-streamlit" and target_type != TargetType.TOOL_AGENT:
-                raise InvalidConfiguration("Local session adapter requires TOOL_AGENT")
             if config.get("adapter") == "browser":
                 if target_type != TargetType.GENERIC_HTTP:
                     raise InvalidConfiguration("Browser adapter requires GENERIC_HTTP")

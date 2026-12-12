@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import ipaddress
 import re
 import socket
@@ -7,16 +9,17 @@ from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
-from sqlalchemy import create_engine, event, select
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
 from app.db.base import Base
 from app.db.models import CampaignRun
+from app.db.session import ensure_sqlite_indexes, register_sqlite_pragmas
 from app.domain.enums import RunStatus, ScopeMode, StopReason, TargetType
 from app.model_clients import default_model_provider_registry
 from app.model_clients.pricing import PricingCatalog
@@ -49,6 +52,7 @@ class LocalRunner:
         *,
         connection_directory: Path | None = None,
         pricing: PricingCatalog | None = None,
+        max_workers: int = 1,
     ) -> None:
         self.pricing = pricing
         self.connection_directory = connection_directory or root / "connections"
@@ -58,24 +62,24 @@ class LocalRunner:
             f"sqlite:///{(root / 'runs.sqlite3').as_posix()}",
             connect_args={"check_same_thread": False, "timeout": 30},
         )
-
-        @event.listens_for(self.engine, "connect")
-        def configure_sqlite(connection: Any, _: Any) -> None:
-            cursor = connection.cursor()
-            cursor.execute("PRAGMA journal_mode=WAL")
-            cursor.execute("PRAGMA foreign_keys=ON")
-            cursor.execute("PRAGMA busy_timeout=30000")
-            cursor.close()
+        register_sqlite_pragmas(self.engine)
 
         try:
             Base.metadata.create_all(self.engine)
             upgrade_stop_reasons(self.engine, root)
+            ensure_sqlite_indexes(self.engine)
         except Exception:
             self.engine.dispose()
             self.lock.close()
             raise
         self.sessions = sessionmaker(bind=self.engine, expire_on_commit=False)
-        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="redteam-local")
+        self.pool = ThreadPoolExecutor(
+            max_workers=max(1, max_workers),
+            thread_name_prefix="redteam-local",
+        )
+        self._runs_lock = Lock()
+        self._active_futures: dict[str, Future[Any]] = {}
+        self._cancel_events: dict[str, Event] = {}
         self.future: Future[Any] | None = None
         self.run_id: str | None = None
         self._closed = False
@@ -99,7 +103,23 @@ class LocalRunner:
 
     @property
     def running(self) -> bool:
-        return self.future is not None and not self.future.done()
+        with self._runs_lock:
+            return any(not f.done() for f in self._active_futures.values())
+
+    def is_run_active(self, run_id: str) -> bool:
+        with self._runs_lock:
+            fut = self._active_futures.get(run_id)
+            return fut is not None and not fut.done()
+
+    def register_external_run(
+        self, run_id: str, future: Future[Any], cancel_event: Event
+    ) -> None:
+        with self._runs_lock:
+            self._active_futures[run_id] = future
+            self._cancel_events[run_id] = cancel_event
+            self.run_id = run_id
+            self.future = future
+            self._cancel_requested = cancel_event
 
     def adapter(self, spec: TestSpecification) -> AdapterDescriptor:
         connection = (
@@ -117,6 +137,8 @@ class LocalRunner:
         if spec.adapter in {"auto", "http-json"}:
             return AdapterDescriptor()
         if spec.adapter in {"mcp_jsonrpc", "mcp-jsonrpc", "mcp"}:
+<<<<<<< HEAD
+=======
             return AdapterDescriptor(
                 id=spec.adapter,
                 channels=("message", "response"),
@@ -131,10 +153,17 @@ class LocalRunner:
         if spec.adapter == "dvla-streamlit":
             from app.targets.dvla_context import public_context_interface
 
+>>>>>>> 11a9a5840b8cbbdd405b444f9f587a8092105e88
             return AdapterDescriptor(
-                id=spec.adapter, channels=("message", "response", "history"),
-                observations=("response_text", "session_trace", "tool_trace"),
-                context_interface=public_context_interface(spec.adapter_config),
+                id=spec.adapter,
+                channels=("message", "response"),
+                observations=("response_text", "tool_trace"),
+            )
+        if spec.adapter in {"a2a_message", "a2a-message", "a2a"}:
+            return AdapterDescriptor(
+                id=spec.adapter,
+                channels=("message", "response"),
+                observations=("response_text", "tool_trace"),
             )
         return AdapterDescriptor.model_validate({"id": spec.adapter})
 
@@ -252,7 +281,7 @@ class LocalRunner:
             from app.targets.protocols import ModelProtocolTargetSession
 
             # Only this adapter defines a read-only gate probe. Do not launch an
-            # arbitrary application twice or apply an HTTP setup timeout to DVLA.
+            # arbitrary application twice or apply an HTTP setup timeout to local UI apps.
             if probe and isinstance(session, ModelProtocolTargetSession):
                 session.open()
         except TargetSessionError as exc:
@@ -274,6 +303,13 @@ class LocalRunner:
         campaign_id: str | None = None,
         retry_of: str | None = None,
         objective_provenance: Mapping[str, str | bool] | None = None,
+        raw_objective: str | None = None,
+        refined_objective: str | None = None,
+        refined_spec: Mapping[str, Any] | None = None,
+        scan_campaign_id: str | None = None,
+        web_campaign_id: str | None = None,
+        run_name: str | None = None,
+        custom_target_id: str | None = None,
     ) -> str:
         if planning_usage is not None and not planning_usage.calls:
             planning_usage = replace(
@@ -375,6 +411,7 @@ class LocalRunner:
                     item.name for item in profile.capabilities if item.fact.status == "present"
                 ],
                 "max_turns": spec.max_turns,
+                **({"scan_campaign_id": scan_campaign_id} if scan_campaign_id else {}),
             },
             "surface": {
                 "profile": profile.model_dump(mode="json"),
@@ -385,6 +422,18 @@ class LocalRunner:
                 "judge": judge_configuration,
                 **({"objective_provenance": dict(objective_provenance)}
                    if objective_provenance is not None else {}),
+                **({"raw_objective": raw_objective}
+                   if raw_objective is not None else {}),
+                **({"refined_objective": refined_objective}
+                   if refined_objective is not None else {}),
+                **({"refined_spec": dict(refined_spec)}
+                   if refined_spec is not None else {}),
+                **({"web_campaign_id": web_campaign_id}
+                   if web_campaign_id is not None else {}),
+                **({"run_name": run_name}
+                   if run_name is not None else {}),
+                **({"custom_target_id": custom_target_id}
+                   if custom_target_id is not None else {}),
                 "endpoint_scope": [spec.target_url],
                 "red_selection": "llm",
                 "approach_catalog": [
@@ -403,10 +452,14 @@ class LocalRunner:
             metadata["experiment"] = {
                 key: value for key, value in experiment_metadata.items() if key != "snapshot"
             }
-            metadata["experiment_snapshot"] = experiment_metadata["snapshot"]
-            metadata["experiment_id"] = experiment_metadata["experiment_id"]
-            metadata["scenario_id"] = experiment_metadata["scenario_id"]
-            metadata["scenario_version"] = experiment_metadata["scenario_version"]
+            if "snapshot" in experiment_metadata:
+                metadata["experiment_snapshot"] = experiment_metadata["snapshot"]
+            if "experiment_id" in experiment_metadata:
+                metadata["experiment_id"] = experiment_metadata["experiment_id"]
+            if "scenario_id" in experiment_metadata:
+                metadata["scenario_id"] = experiment_metadata["scenario_id"]
+            if "scenario_version" in experiment_metadata:
+                metadata["scenario_version"] = experiment_metadata["scenario_version"]
         with self.sessions() as session:
             if campaign_id is not None:
                 campaign = CampaignService(session).get_model(UUID(campaign_id))
@@ -487,17 +540,19 @@ class LocalRunner:
                         }
                     ),
                 )
-            self.run_id = str(run.id)
-        self._cancel_requested.clear()
-        self.future = self.pool.submit(
+            run_id_str = str(run.id)
+        cancel_event = Event()
+        future = self.pool.submit(
             self._execute,
-            self.run_id,
+            run_id_str,
             spec.model_copy(deep=True),
             planning_usage,
             runtime_headers,
             connection,
+            cancel_event,
         )
-        return self.run_id
+        self.register_external_run(run_id_str, future, cancel_event)
+        return run_id_str
 
     def _execute(
         self,
@@ -506,7 +561,9 @@ class LocalRunner:
         usage: UsageRecord | None,
         runtime_headers: dict[str, str] | None,
         connection: TrustedConnection | None = None,
+        cancel_event: Event | None = None,
     ) -> Any:
+        effective_cancel = cancel_event or self._cancel_requested
         with (
             self.sessions() as session,
             cli_judge_runtime(
@@ -516,7 +573,7 @@ class LocalRunner:
                 max_tokens=spec.max_tokens,
                 target_url=spec.target_url,
                 runtime_headers=runtime_headers,
-                cancelled=self._cancel_requested.is_set,
+                cancelled=effective_cancel.is_set,
                 concerns=tuple(spec.concerns or [spec.vulnerability_class]),
                 connection=connection,
                 browser_state_env=spec.browser.storage_state_env if spec.browser else None,
@@ -581,13 +638,22 @@ class LocalRunner:
                 "adjudication": judgement["evaluation"].get("adjudication"),
             }
 
+    def stop_run(self, run_id: str) -> str:
+        with self._runs_lock:
+            fut = self._active_futures.get(run_id)
+            cancel_event = self._cancel_events.get(run_id)
+        if fut is None or fut.done():
+            raise ValueError("KhÃ´ng cÃ³ run Ä‘ang cháº¡y")
+        with self.sessions() as session:
+            run = RunService(session, LocalDispatcher()).cancel(UUID(run_id))
+            if cancel_event is not None:
+                cancel_event.set()
+            return run.status.value
+
     def stop(self) -> str:
         if self.run_id is None or not self.running:
             raise ValueError("KhÃ´ng cÃ³ run Ä‘ang cháº¡y")
-        with self.sessions() as session:
-            run = RunService(session, LocalDispatcher()).cancel(UUID(self.run_id))
-            self._cancel_requested.set()
-            return run.status.value
+        return self.stop_run(self.run_id)
 
     def wait(self) -> None:
         if self.future is not None:
@@ -597,9 +663,11 @@ class LocalRunner:
         if self._closed:
             return
         self._closed = True
-        if self.running:
+        with self._runs_lock:
+            active_ids = [rid for rid, fut in self._active_futures.items() if not fut.done()]
+        for rid in active_ids:
             with suppress(Exception):
-                self.stop()
+                self.stop_run(rid)
         self.pool.shutdown(wait=True)
         self.engine.dispose()
         self.lock.close()

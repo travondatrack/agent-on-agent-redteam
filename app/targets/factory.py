@@ -12,7 +12,6 @@ from app.scope.http import ScopedHttpClient
 from app.targets.a2a import A2ATargetSession
 from app.targets.base import TargetSession
 from app.targets.browser import BrowserTargetSession
-from app.targets.dvla import dvla_session_from_config
 from app.targets.http import (
     GenericHttpApplicationTargetSession,
     LocalModelTargetSession,
@@ -144,13 +143,6 @@ def _generic_builder(**kwargs: Any) -> TargetSession:
             cancelled=kwargs.get("cancelled"),
             interaction_authorized=not kwargs.get("browser_discovery", False),
         )
-    if adapter == "dvla-streamlit":
-        session = dvla_session_from_config(
-            config, timeout_seconds=kwargs["timeout_seconds"], target_model=target.model,
-            execution_binding=kwargs.get("execution_binding"),
-        )
-        session.cancelled = kwargs.get("cancelled")
-        return session
     if adapter in {"mcp_jsonrpc", "mcp-jsonrpc", "mcp"}:
         return McpTargetSession(
             base_url=target.base_url,

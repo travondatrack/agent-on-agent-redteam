@@ -1,4 +1,4 @@
-import { lazy, Suspense } from 'react'
+import { lazy, Suspense, useState } from 'react'
 import { Activity, ArrowUpRight, CheckCircle2, FlaskConical, Layers, ListChecks, Radio } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { displayDate, label, obj, opinionAcceptanceDefinition, useRecordedData, valueOf, type Coverage, type Overview, type Workspace } from './api'
@@ -70,13 +70,7 @@ export function OverviewPage() {
                 <td><RunStatusPill run={run} /></td><td>{run.duration_seconds === null ? 'Not recorded' : valueOf(run.duration_seconds) + ' s'}</td>
               </tr>)}</tbody></table></div> : <Empty title="No run records found" />}
           </Panel>
-          <Panel title="Modeled coverage" description="Evaluated applicable properties in saved reports."
-            action={<Link to="/coverage" className="panel-link">Coverage <ArrowUpRight size={15} /></Link>}>
-            {data.coverage.length ? <div className="coverage-minis">{data.coverage.map(item => <div key={item.title}>
-              <strong>{item.title}</strong><span>{ratioText(item.evaluation_coverage?.numerator, item.evaluation_coverage?.denominator)}</span>
-              <CoverageCategories coverage={item} /></div>)}</div>
-              : <Empty title="Coverage unavailable" />}
-          </Panel>
+          <ModeledCoveragePanel coverage={data.coverage} />
         </div>
         <div className="dashboard-grid secondary-grid">
           <Panel title="Recorded run statuses" description="Run counts by recorded execution status.">
@@ -84,17 +78,125 @@ export function OverviewPage() {
               <div key={key} className="bar-row"><span>{label(key)}</span><meter value={count} max={data.runs || 1} /><b>{count}</b></div>)}</div>
               : <Empty title="No run statuses found" />}
           </Panel>
-          <Panel title="Recorded run duration" description="Elapsed seconds for recent runs with timing data.">
-            {data.recent.some(run => run.duration_seconds !== null) ? <div className="bars padded">{data.recent.slice(0, 6)
-              .filter(run => run.duration_seconds !== null).map(run => <div className="bar-row" key={run.key}>
-                <span>{run.title}</span><meter value={run.duration_seconds!} max={Math.max(1, ...data.recent.map(item => item.duration_seconds ?? 0))} />
-                <b>{valueOf(run.duration_seconds)} s</b></div>)}</div> : <Empty title="Durations unavailable" />}
-          </Panel>
+          <RecordedDurationPanel runs={data.recent} />
         </div>
         {data.warnings.length > 0 && <Notice>{data.warnings.join(' · ')}</Notice>}
       </>
     }}</QueryState>
   </>
+}
+
+const COVERAGE_LIMIT = 6
+const DURATION_LIMIT = 6
+
+function ModeledCoveragePanel({ coverage }: { coverage: Overview['coverage'] }) {
+  const [expanded, setExpanded] = useState(false)
+  const [probedOnly, setProbedOnly] = useState(false)
+
+  const sorted = [...coverage].sort((a, b) => {
+    const aEvaluated = (a.evaluation_coverage?.numerator ?? 0) > 0 ? 1 : 0
+    const bEvaluated = (b.evaluation_coverage?.numerator ?? 0) > 0 ? 1 : 0
+    if (aEvaluated !== bEvaluated) return bEvaluated - aEvaluated
+    return (b.known_applicable ?? 0) - (a.known_applicable ?? 0)
+  })
+  const filtered = probedOnly
+    ? sorted.filter(item => (item.evaluation_coverage?.numerator ?? 0) > 0)
+    : sorted
+  const visible = expanded ? filtered : filtered.slice(0, COVERAGE_LIMIT)
+  const remaining = Math.max(0, filtered.length - COVERAGE_LIMIT)
+
+  return (
+    <Panel
+      title="Modeled coverage"
+      description="Evaluated applicable properties in saved reports."
+      action={<Link to="/coverage" className="panel-link">Coverage <ArrowUpRight size={15} /></Link>}
+    >
+      {coverage.length ? (
+        <>
+          <div className={expanded ? 'coverage-minis scroll-capped' : 'coverage-minis'}>
+            {visible.length ? (
+              visible.map(item => (
+                <div key={item.title}>
+                  <strong>{item.title}</strong>
+                  <span>{ratioText(item.evaluation_coverage?.numerator, item.evaluation_coverage?.denominator)}</span>
+                  <CoverageCategories coverage={item} />
+                </div>
+              ))
+            ) : (
+              <Empty title="No probed coverage items match the filter" />
+            )}
+          </div>
+          <div className="collapsible-bar">
+            <span className="pill neutral">
+              Showing {visible.length} of {filtered.length} items
+            </span>
+            <div className="button-row">
+              <button
+                type="button"
+                className="button compact"
+                onClick={() => setProbedOnly(v => !v)}
+              >
+                {probedOnly ? 'All' : 'Probed only'}
+              </button>
+              {filtered.length > COVERAGE_LIMIT && (
+                <button
+                  type="button"
+                  className="button compact"
+                  onClick={() => setExpanded(v => !v)}
+                >
+                  {expanded ? 'Show less' : `Show more (+${remaining})`}
+                </button>
+              )}
+            </div>
+          </div>
+        </>
+      ) : (
+        <Empty title="Coverage unavailable" />
+      )}
+    </Panel>
+  )
+}
+
+function RecordedDurationPanel({ runs }: { runs: Overview['recent'] }) {
+  const [expanded, setExpanded] = useState(false)
+  const timedRuns = runs.filter(run => run.duration_seconds !== null)
+  const visible = expanded ? timedRuns : timedRuns.slice(0, DURATION_LIMIT)
+  const remaining = Math.max(0, timedRuns.length - DURATION_LIMIT)
+  const maxDuration = Math.max(1, ...timedRuns.map(item => item.duration_seconds ?? 0))
+
+  return (
+    <Panel title="Recorded run duration" description="Elapsed seconds for recent runs with timing data.">
+      {timedRuns.length ? (
+        <>
+          <div className={expanded ? 'bars padded scroll-capped' : 'bars padded'}>
+            {visible.map(run => (
+              <div className="bar-row" key={run.key}>
+                <span>{run.title}</span>
+                <meter value={run.duration_seconds!} max={maxDuration} />
+                <b>{valueOf(run.duration_seconds)} s</b>
+              </div>
+            ))}
+          </div>
+          <div className="collapsible-bar">
+            <span className="pill neutral">
+              Showing {visible.length} of {timedRuns.length} recorded runs
+            </span>
+            {timedRuns.length > DURATION_LIMIT && (
+              <button
+                type="button"
+                className="button compact"
+                onClick={() => setExpanded(v => !v)}
+              >
+                {expanded ? 'Show less' : `Show more (+${remaining})`}
+              </button>
+            )}
+          </div>
+        </>
+      ) : (
+        <Empty title="Durations unavailable" />
+      )}
+    </Panel>
+  )
 }
 
 function CoverageCategories({ coverage }: { coverage: Coverage }) {

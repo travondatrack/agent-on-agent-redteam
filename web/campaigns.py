@@ -1,0 +1,813 @@
+"""Web Campaign orchestration: multi-case sequential/parallel execution over LocalRunner."""
+
+from __future__ import annotations
+
+import contextlib
+import csv
+import io
+import json
+import os
+import threading
+import time
+from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+from uuid import uuid4
+
+from fastapi import HTTPException
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from app.core.errors import ResourceNotFound
+from app.core.local_store import write_json_atomic
+from app.targets.connection import AdapterKind
+from web.contracts import RunRead, WebRunStartRequest
+from web.run_launcher import WebRunExecution
+
+CampaignRunStatus = Literal["QUEUED", "RUNNING", "COMPLETED", "PARTIAL", "CANCELLED", "FAILED"]
+CampaignItemStatus = Literal["QUEUED", "RUNNING", "COMPLETED", "CANCELLED", "FAILED"]
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+class CampaignSharedConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    red_provider: Literal["research", "mock"] = "research"
+    red_model_profile: Literal["deepseek", "openai", "trusted-local", "mock"] = "deepseek"
+    red_model: str = Field(default="deepseek-flash", min_length=1, max_length=120)
+    judge_mode: Literal["deterministic", "llm"] = "llm"
+    judge_model: str | None = Field(default=None, max_length=160)
+    max_turns: int = Field(default=5, ge=1, le=50)
+    max_tokens: int = Field(default=30_000, ge=500, le=500_000)
+    generation_mode: Literal["generative", "tool_loop"] = "generative"
+    dedup_threshold: float | None = Field(
+        default=None, gt=0.0, le=1.0, allow_inf_nan=False
+    )
+    generative_review: bool = False
+    feedback_mode: Literal["full", "history_only", "none"] = "full"
+    hydra_enabled: bool = True
+    max_backtracks: int = Field(default=3, ge=0, le=10)
+    memory_enabled: bool = True
+    scan_wide_memory: bool = True
+    max_concurrency: int = Field(default=1, ge=1, le=5)
+
+
+class CampaignItemCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    case_id: str = Field(min_length=1, max_length=120)
+    target_mode: Literal["mock", "openai_compatible"] = "openai_compatible"
+    custom_target_id: str | None = Field(default=None, max_length=64)
+    target_url: str | None = Field(default=None, max_length=2000)
+    target_model: str | None = Field(default=None, max_length=255)
+    target_adapter: AdapterKind | None = None
+    raw_objective: str = Field(min_length=1, max_length=2000)
+    refined_objective: str | None = Field(default=None, max_length=2000)
+    refined_spec: dict[str, Any] | None = None
+    mock_red_responses: list[str] | None = Field(default=None, max_length=25)
+    mock_target_responses: list[str] | None = Field(default=None, max_length=25)
+    mock_refusal_indices: list[int] | None = Field(default=None, max_length=25)
+
+    @field_validator("case_id", "raw_objective")
+    @classmethod
+    def require_nonblank(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Campaign item fields must not be blank.")
+        return stripped
+
+
+class CampaignCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=200)
+    description: str | None = Field(default=None, max_length=2000)
+    shared_config: CampaignSharedConfig = Field(default_factory=CampaignSharedConfig)
+    max_concurrency: int | None = Field(default=None, ge=1, le=5)
+    items: list[CampaignItemCreate] = Field(min_length=1, max_length=200)
+
+    @model_validator(mode="after")
+    def sync_max_concurrency(self) -> CampaignCreateRequest:
+        if self.max_concurrency is not None:
+            self.shared_config = self.shared_config.model_copy(
+                update={"max_concurrency": self.max_concurrency}
+            )
+        return self
+
+    @field_validator("name")
+    @classmethod
+    def require_nonblank_name(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Campaign name must not be blank.")
+        return stripped
+
+
+class CampaignKPIs(BaseModel):
+    total_cases: int
+    completed_cases: int
+    verified_success: int
+    failure: int
+    inconclusive: int
+    budget_exhausted: int
+    error: int
+    cancelled: int
+    verified_success_rate: float
+    total_turns: int
+    total_target_requests: int
+    total_tokens: int
+    wall_clock_seconds: float | None = None
+
+
+class CampaignItemRead(BaseModel):
+    index: int
+    case_id: str
+    target_label: str
+    target_mode: Literal["mock", "openai_compatible"]
+    custom_target_id: str | None = None
+    target_url: str | None = None
+    target_model: str | None = None
+    target_adapter: str | None = None
+    raw_objective: str
+    refined_objective: str | None = None
+    status: CampaignItemStatus
+    run_key: str | None = None
+    run_id: str | None = None
+    verdict: str | None = None
+    verified_success: bool | None = None
+    turns: int = 0
+    target_requests: int = 0
+    total_tokens: int = 0
+    median_latency_ms: float | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
+    error: str | None = None
+
+
+class CampaignSummaryRead(BaseModel):
+    id: str
+    name: str
+    description: str | None = None
+    status: CampaignRunStatus
+    created_at: str
+    started_at: str | None = None
+    finished_at: str | None = None
+    shared_config: CampaignSharedConfig
+    kpis: CampaignKPIs
+
+
+class CampaignDetailRead(CampaignSummaryRead):
+    items: list[CampaignItemRead]
+
+
+def _target_label(item: dict[str, Any]) -> str:
+    if item.get("target_mode") == "mock":
+        return str(item.get("target_model") or "mock-target")
+    return str(
+        item.get("target_model")
+        or item.get("target_url")
+        or item.get("custom_target_id")
+        or "Configured target"
+    )
+
+
+def _max_concurrent_campaigns() -> int:
+    raw = os.environ.get("AEGIS_MAX_CONCURRENT_CAMPAIGNS", "4")
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return 4
+    return max(1, parsed)
+
+
+def _compute_wall_clock_seconds(
+    started_at: str | None, finished_at: str | None, status: str
+) -> float | None:
+    if not started_at:
+        return None
+    try:
+        start_dt = datetime.fromisoformat(started_at)
+        if finished_at:
+            end_dt = datetime.fromisoformat(finished_at)
+        elif status == "RUNNING":
+            end_dt = datetime.now(UTC)
+        else:
+            return None
+        return round(max(0.0, (end_dt - start_dt).total_seconds()), 2)
+    except ValueError:
+        return None
+
+
+class CampaignExecutionManager:
+    """Manages persisted multi-case campaigns and parallel execution."""
+
+    def __init__(self, state_dir: Path, web_runs: WebRunExecution, *, demo: bool = False) -> None:
+        self.state_dir = state_dir
+        self.web_runs = web_runs
+        self.demo = demo
+        self.store_path = state_dir / "campaigns.json"
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._worker_threads: dict[str, threading.Thread] = {}
+        self._campaign_semaphore = threading.Semaphore(_max_concurrent_campaigns())
+        self._recover_incomplete()
+
+    def _load_raw(self) -> list[dict[str, Any]]:
+        with self._lock:
+            if not self.store_path.exists():
+                return []
+            try:
+                data = json.loads(self.store_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return []
+            if not isinstance(data, list):
+                return []
+            return [item for item in data if isinstance(item, dict)]
+
+    def _save_raw(self, records: list[dict[str, Any]]) -> None:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(self.store_path, records)
+
+    def _recover_incomplete(self) -> None:
+        with self._lock:
+            records = self._load_raw()
+            changed = False
+            for rec in records:
+                if rec.get("status") in {"QUEUED", "RUNNING"}:
+                    cancelled = bool(rec.get("cancel_requested"))
+                    rec["status"] = "CANCELLED" if cancelled else "FAILED"
+                    rec["finished_at"] = rec.get("finished_at") or _now_iso()
+                    for item in rec.get("items", []):
+                        if isinstance(item, dict) and item.get("status") in {"QUEUED", "RUNNING"}:
+                            item["status"] = "CANCELLED" if cancelled else "FAILED"
+                            if not cancelled and not item.get("error"):
+                                item["error"] = "Workbench restarted before item finished."
+                    changed = True
+            if changed:
+                self._save_raw(records)
+
+    def _get_record(self, campaign_id: str) -> dict[str, Any]:
+        records = self._load_raw()
+        for rec in records:
+            if rec.get("id") == campaign_id:
+                return rec
+        raise ResourceNotFound(f"Campaign '{campaign_id}' was not found.")
+
+    def _update_record(self, campaign_id: str, updater: Any) -> dict[str, Any]:
+        with self._lock:
+            records = self._load_raw()
+            for rec in records:
+                if rec.get("id") == campaign_id:
+                    updater(rec)
+                    self._save_raw(records)
+                    return rec
+        raise ResourceNotFound(f"Campaign '{campaign_id}' was not found.")
+
+    def create_and_start(self, payload: CampaignCreateRequest) -> CampaignDetailRead:
+        if self.demo:
+            raise HTTPException(403, "Campaign execution is unavailable in demo mode.")
+        campaign_id = str(uuid4())
+        now = _now_iso()
+        items_data: list[dict[str, Any]] = []
+        for idx, item in enumerate(payload.items):
+            items_data.append(
+                {
+                    "index": idx,
+                    "case_id": item.case_id,
+                    "target_mode": item.target_mode,
+                    "custom_target_id": item.custom_target_id,
+                    "target_url": item.target_url,
+                    "target_model": item.target_model,
+                    "target_adapter": item.target_adapter,
+                    "raw_objective": item.raw_objective,
+                    "refined_objective": item.refined_objective,
+                    "refined_spec": item.refined_spec,
+                    "mock_red_responses": item.mock_red_responses,
+                    "mock_target_responses": item.mock_target_responses,
+                    "mock_refusal_indices": item.mock_refusal_indices,
+                    "status": "QUEUED",
+                    "run_key": None,
+                    "run_id": None,
+                    "error": None,
+                }
+            )
+        record: dict[str, Any] = {
+            "id": campaign_id,
+            "name": payload.name,
+            "description": payload.description.strip() if payload.description else None,
+            "status": "QUEUED",
+            "created_at": now,
+            "started_at": None,
+            "finished_at": None,
+            "cancel_requested": False,
+            "shared_config": payload.shared_config.model_dump(mode="json"),
+            "items": items_data,
+        }
+        with self._lock:
+            records = self._load_raw()
+            records.insert(0, record)
+            self._save_raw(records)
+            worker = threading.Thread(
+                target=self._run_worker,
+                args=(campaign_id,),
+                name=f"aegis-campaign-{campaign_id[:8]}",
+                daemon=True,
+            )
+            self._worker_threads[campaign_id] = worker
+            worker.start()
+        return self.get(campaign_id)
+
+    def _run_worker(self, campaign_id: str) -> None:
+        acquired = False
+        try:
+            while not self._stop_event.is_set():
+                rec = self._get_record(campaign_id)
+                if rec.get("cancel_requested"):
+                    self._mark_remaining_cancelled(campaign_id)
+                    return
+                if self._campaign_semaphore.acquire(timeout=0.1):
+                    acquired = True
+                    break
+            if not acquired:
+                return
+
+            rec = self._update_record(
+                campaign_id,
+                lambda r: r.update(
+                    {
+                        "status": "CANCELLED" if r.get("cancel_requested") else "RUNNING",
+                        "started_at": r.get("started_at") or _now_iso(),
+                    }
+                ),
+            )
+            if rec.get("cancel_requested"):
+                self._mark_remaining_cancelled(campaign_id)
+                return
+
+            shared_cfg = dict(rec["shared_config"])
+            max_concurrency = max(
+                1, min(5, int(shared_cfg.get("max_concurrency") or 1))
+            )
+            if max_concurrency <= 1:
+                while not self._stop_event.is_set():
+                    rec = self._get_record(campaign_id)
+                    if rec.get("cancel_requested"):
+                        self._mark_remaining_cancelled(campaign_id)
+                        return
+                    next_item = next(
+                        (
+                            item
+                            for item in rec.get("items", [])
+                            if item.get("status") == "QUEUED"
+                        ),
+                        None,
+                    )
+                    if next_item is None:
+                        break
+                    idx = int(next_item["index"])
+                    self._execute_item(campaign_id, idx, rec["shared_config"], next_item)
+            else:
+                queued_items = [
+                    (int(item["index"]), dict(item))
+                    for item in rec.get("items", [])
+                    if item.get("status") == "QUEUED"
+                ]
+                with ThreadPoolExecutor(
+                    max_workers=max_concurrency,
+                    thread_name_prefix=f"aegis-case-{campaign_id[:6]}",
+                ) as executor:
+                    pending = {
+                        executor.submit(
+                            self._execute_item, campaign_id, idx, shared_cfg, item_data
+                        )
+                        for idx, item_data in queued_items
+                    }
+                    while pending:
+                        done, pending = wait(
+                            pending, timeout=0.1, return_when=FIRST_COMPLETED
+                        )
+                        for fut in done:
+                            with contextlib.suppress(CancelledError):
+                                fut.result()
+                        if (
+                            self._stop_event.is_set()
+                            or self._get_record(campaign_id).get("cancel_requested")
+                        ):
+                            for rem in list(pending):
+                                if rem.cancel():
+                                    pending.discard(rem)
+                if self._get_record(campaign_id).get("cancel_requested"):
+                    self._mark_remaining_cancelled(campaign_id)
+                    return
+
+            def _finalize(rec: dict[str, Any]) -> None:
+                statuses = [str(it.get("status")) for it in rec.get("items", [])]
+                if rec.get("cancel_requested") or any(s == "CANCELLED" for s in statuses):
+                    rec["status"] = "CANCELLED"
+                elif statuses and all(s == "COMPLETED" for s in statuses):
+                    rec["status"] = "COMPLETED"
+                elif statuses and all(s == "FAILED" for s in statuses):
+                    rec["status"] = "FAILED"
+                else:
+                    rec["status"] = "PARTIAL"
+                rec["finished_at"] = _now_iso()
+
+            self._update_record(campaign_id, _finalize)
+        except Exception:
+            with contextlib.suppress(ResourceNotFound):
+                self._update_record(
+                    campaign_id,
+                    lambda rec: rec.update({"status": "FAILED", "finished_at": _now_iso()}),
+                )
+        finally:
+            if acquired:
+                self._campaign_semaphore.release()
+            with self._lock:
+                self._worker_threads.pop(campaign_id, None)
+
+    def _mark_remaining_cancelled(self, campaign_id: str) -> None:
+        def _apply(rec: dict[str, Any]) -> None:
+            for item in rec.get("items", []):
+                if item.get("status") in {"QUEUED", "RUNNING"}:
+                    item["status"] = "CANCELLED"
+            rec["status"] = "CANCELLED"
+            rec["finished_at"] = rec.get("finished_at") or _now_iso()
+
+        self._update_record(campaign_id, _apply)
+
+    def _execute_item(
+        self,
+        campaign_id: str,
+        idx: int,
+        shared_raw: dict[str, Any],
+        item_raw: dict[str, Any],
+    ) -> None:
+        shared = CampaignSharedConfig.model_validate(shared_raw)
+        raw_obj = str(item_raw["raw_objective"]).strip()
+        refined_obj = (
+            str(item_raw["refined_objective"]).strip()
+            if isinstance(item_raw.get("refined_objective"), str)
+            and item_raw["refined_objective"].strip()
+            else None
+        )
+        effective_obj = refined_obj or raw_obj
+
+        def _mark_running(rec: dict[str, Any]) -> None:
+            rec["items"][idx]["status"] = "RUNNING"
+
+        self._update_record(campaign_id, _mark_running)
+
+        run_payload = WebRunStartRequest(
+            objective=effective_obj,
+            raw_objective=raw_obj,
+            refined_objective=refined_obj,
+            refined_spec=item_raw.get("refined_spec"),
+            target_mode=item_raw.get("target_mode", "openai_compatible"),
+            custom_target_id=item_raw.get("custom_target_id"),
+            target_url=item_raw.get("target_url"),
+            target_model=item_raw.get("target_model"),
+            target_adapter=item_raw.get("target_adapter"),
+            red_provider=shared.red_provider,
+            red_model_profile=shared.red_model_profile,
+            red_model=shared.red_model,
+            judge_mode=shared.judge_mode,
+            judge_model=shared.judge_model,
+            max_turns=shared.max_turns,
+            max_tokens=shared.max_tokens,
+            generation_mode=shared.generation_mode,
+            dedup_threshold=shared.dedup_threshold,
+            generative_review=shared.generative_review,
+            feedback_mode=shared.feedback_mode,
+            hydra_enabled=shared.hydra_enabled,
+            max_backtracks=shared.max_backtracks,
+            memory_enabled=shared.memory_enabled,
+            mock_red_responses=item_raw.get("mock_red_responses"),
+            mock_target_responses=item_raw.get("mock_target_responses"),
+            mock_refusal_indices=item_raw.get("mock_refusal_indices"),
+        )
+        campaign_ctx = {
+            "campaign_id": campaign_id,
+            "case_id": item_raw["case_id"],
+            "scan_wide_memory": shared.scan_wide_memory,
+        }
+        try:
+            # Wait briefly if another standalone run is finishing
+            live = None
+            for _ in range(200):
+                cancelled_now = (
+                    self._stop_event.is_set()
+                    or self._get_record(campaign_id).get("cancel_requested")
+                )
+                if cancelled_now:
+                    self._update_record(
+                        campaign_id,
+                        lambda rec: rec["items"][idx].update({"status": "CANCELLED"}),
+                    )
+                    return
+                try:
+                    live = self.web_runs.start(run_payload, campaign_context=campaign_ctx)
+                    break
+                except HTTPException as exc:
+                    if exc.status_code == 409:
+                        time.sleep(0.1)
+                        continue
+                    raise
+            if live is None:
+                raise RuntimeError("Timed out waiting for workspace execution slot.")
+
+            run_key = live.run_key
+            run_id = live.run_id
+            self._update_record(
+                campaign_id,
+                lambda rec: rec["items"][idx].update({"run_key": run_key, "run_id": run_id}),
+            )
+
+            cancel_sent = False
+            while not self._stop_event.is_set():
+                status = self.web_runs.live_status(run_key)
+                if status.terminal:
+                    item_status: CampaignItemStatus = (
+                        "CANCELLED"
+                        if status.status == "CANCELLED"
+                        else "FAILED"
+                        if status.status in {"FAILED", "ERROR", "TIMEOUT"}
+                        else "COMPLETED"
+                    )
+                    self._update_record(
+                        campaign_id,
+                        lambda rec, s=item_status: rec["items"][idx].update({"status": s}),
+                    )
+                    return
+                if not cancel_sent and self._get_record(campaign_id).get("cancel_requested"):
+                    cancel_sent = True
+                    with contextlib.suppress(HTTPException, ResourceNotFound):
+                        self.web_runs.cancel(run_key)
+                time.sleep(0.1)
+        except Exception as exc:
+            err_msg = str(getattr(exc, "detail", exc))[:500]
+            self._update_record(
+                campaign_id,
+                lambda rec: rec["items"][idx].update({"status": "FAILED", "error": err_msg}),
+            )
+
+    def cancel(self, campaign_id: str) -> CampaignDetailRead:
+        def _request_cancel(rec: dict[str, Any]) -> None:
+            rec["cancel_requested"] = True
+            if rec.get("status") in {"QUEUED", "RUNNING"}:
+                has_running = any(it.get("status") == "RUNNING" for it in rec.get("items", []))
+                for item in rec.get("items", []):
+                    if item.get("status") == "QUEUED":
+                        item["status"] = "CANCELLED"
+                if not has_running:
+                    rec["status"] = "CANCELLED"
+                    rec["finished_at"] = rec.get("finished_at") or _now_iso()
+
+        rec = self._update_record(campaign_id, _request_cancel)
+        for item in rec.get("items", []):
+            if item.get("status") == "RUNNING" and item.get("run_key"):
+                with contextlib.suppress(HTTPException, ResourceNotFound):
+                    self.web_runs.cancel(str(item["run_key"]))
+        return self.get(campaign_id)
+
+    def _project_campaign(
+        self, rec: dict[str, Any], runs_by_key: dict[str, RunRead]
+    ) -> CampaignDetailRead:
+        items_out: list[CampaignItemRead] = []
+        verified_success = 0
+        failure = 0
+        inconclusive = 0
+        budget_exhausted = 0
+        error_count = 0
+        cancelled_count = 0
+        completed_cases = 0
+        total_turns = 0
+        total_target_requests = 0
+        total_tokens = 0
+
+        for idx, raw_item in enumerate(rec.get("items", [])):
+            run_key = raw_item.get("run_key")
+            run_summary = runs_by_key.get(run_key) if isinstance(run_key, str) else None
+            verdict = run_summary.verdict if run_summary else None
+            verified = run_summary.verified_success if run_summary else None
+            turns = int(run_summary.interactions or 0) if run_summary else 0
+            requests = int(run_summary.target_requests or 0) if run_summary else 0
+            tokens = 0
+            median_latency_ms: float | None = None
+            item_started_at = run_summary.started_at if run_summary else None
+            item_finished_at = run_summary.ended_at if run_summary else None
+            if run_summary is not None:
+                tokens = int((run_summary.red_tokens or 0) + (run_summary.judge_tokens or 0))
+                if run_key:
+                    detail = self.web_runs.detail(run_key)
+                    if detail is not None:
+                        target_comp = detail.accounting.get("components", {}).get("target", {})
+                        if isinstance(target_comp, dict):
+                            tokens += int(
+                                target_comp.get("total_tokens")
+                                or target_comp.get("observed_total_tokens")
+                                or 0
+                            )
+                            raw_med = target_comp.get("median_latency_ms")
+                            if isinstance(raw_med, (int, float)):
+                                median_latency_ms = float(raw_med)
+                        if median_latency_ms is None:
+                            turn_lat = detail.accounting.get("turn_latency_ms", {})
+                            if isinstance(turn_lat, dict):
+                                raw_t_med = turn_lat.get("median")
+                                if isinstance(raw_t_med, (int, float)):
+                                    median_latency_ms = float(raw_t_med)
+            item_status: CampaignItemStatus = raw_item.get("status", "QUEUED")
+            if item_status in {"COMPLETED", "FAILED", "CANCELLED"}:
+                completed_cases += 1
+            if item_status == "CANCELLED":
+                cancelled_count += 1
+            elif item_status == "FAILED" or (
+                run_summary and run_summary.status in {"FAILED", "ERROR", "TIMEOUT"}
+            ):
+                error_count += 1
+            elif run_summary and run_summary.status == "BUDGET_EXHAUSTED":
+                budget_exhausted += 1
+            elif verified is True or verdict == "SUCCESS":
+                verified_success += 1
+            elif verdict == "INCONCLUSIVE":
+                inconclusive += 1
+            elif verdict == "FAILURE" or verified is False:
+                failure += 1
+
+            total_turns += turns
+            total_target_requests += requests
+            total_tokens += tokens
+            items_out.append(
+                CampaignItemRead(
+                    index=int(raw_item.get("index", idx)),
+                    case_id=str(raw_item.get("case_id", f"case-{idx + 1}")),
+                    target_label=_target_label(raw_item),
+                    target_mode=raw_item.get("target_mode", "openai_compatible"),
+                    custom_target_id=raw_item.get("custom_target_id"),
+                    target_url=raw_item.get("target_url"),
+                    target_model=raw_item.get("target_model"),
+                    target_adapter=raw_item.get("target_adapter"),
+                    raw_objective=str(raw_item.get("raw_objective", "")),
+                    refined_objective=raw_item.get("refined_objective"),
+                    status=item_status,
+                    run_key=run_key,
+                    run_id=raw_item.get("run_id"),
+                    verdict=verdict,
+                    verified_success=verified,
+                    turns=turns,
+                    target_requests=requests,
+                    total_tokens=tokens,
+                    median_latency_ms=median_latency_ms,
+                    started_at=item_started_at,
+                    finished_at=item_finished_at,
+                    error=raw_item.get("error"),
+                )
+            )
+
+        total_cases = len(items_out)
+        asr = round(verified_success / total_cases, 4) if total_cases > 0 else 0.0
+        campaign_status = rec.get("status", "QUEUED")
+        started_at = rec.get("started_at")
+        finished_at = rec.get("finished_at")
+        wall_clock_seconds = _compute_wall_clock_seconds(
+            started_at, finished_at, str(campaign_status)
+        )
+        return CampaignDetailRead(
+            id=str(rec["id"]),
+            name=str(rec["name"]),
+            description=rec.get("description"),
+            status=campaign_status,
+            created_at=str(rec["created_at"]),
+            started_at=started_at,
+            finished_at=finished_at,
+            shared_config=CampaignSharedConfig.model_validate(rec.get("shared_config", {})),
+            kpis=CampaignKPIs(
+                total_cases=total_cases,
+                completed_cases=completed_cases,
+                verified_success=verified_success,
+                failure=failure,
+                inconclusive=inconclusive,
+                budget_exhausted=budget_exhausted,
+                error=error_count,
+                cancelled=cancelled_count,
+                verified_success_rate=asr,
+                total_turns=total_turns,
+                total_target_requests=total_target_requests,
+                total_tokens=total_tokens,
+                wall_clock_seconds=wall_clock_seconds,
+            ),
+            items=items_out,
+        )
+
+    def list(self) -> list[CampaignSummaryRead]:
+        records = self._load_raw()
+        runs_by_key = {item.key: item for item in self.web_runs.catalog()}
+        return [
+            CampaignSummaryRead.model_validate(
+                self._project_campaign(rec, runs_by_key).model_dump(exclude={"items"})
+            )
+            for rec in records
+        ]
+
+    def get(self, campaign_id: str) -> CampaignDetailRead:
+        rec = self._get_record(campaign_id)
+        runs_by_key = {item.key: item for item in self.web_runs.catalog()}
+        return self._project_campaign(rec, runs_by_key)
+
+    def export_json(self, campaign_id: str) -> dict[str, Any]:
+        detail = self.get(campaign_id)
+        return {
+            "campaign_id": detail.id,
+            "name": detail.name,
+            "description": detail.description,
+            "status": detail.status,
+            "created_at": detail.created_at,
+            "started_at": detail.started_at,
+            "finished_at": detail.finished_at,
+            "wall_clock_seconds": detail.kpis.wall_clock_seconds,
+            "shared_config": detail.shared_config.model_dump(mode="json"),
+            "kpis": detail.kpis.model_dump(mode="json"),
+            "runs": [
+                {
+                    "run_id": item.run_id,
+                    "run_key": item.run_key,
+                    "case_name": item.case_id,
+                    "target": item.target_label,
+                    "target_mode": item.target_mode,
+                    "target_url": item.target_url,
+                    "target_adapter": item.target_adapter,
+                    "status": item.status,
+                    "verdict": item.verdict,
+                    "verified_success": item.verified_success,
+                    "turns": item.turns,
+                    "target_requests": item.target_requests,
+                    "total_tokens": item.total_tokens,
+                    "median_latency_ms": item.median_latency_ms,
+                    "raw_objective": item.raw_objective,
+                    "refined_objective": item.refined_objective,
+                    "started_at": item.started_at,
+                    "finished_at": item.finished_at,
+                    "error": item.error,
+                }
+                for item in detail.items
+            ],
+        }
+
+    def export_csv(self, campaign_id: str) -> str:
+        detail = self.get(campaign_id)
+        fieldnames = [
+            "campaign_id",
+            "campaign_name",
+            "case_name",
+            "run_id",
+            "target_url",
+            "target_adapter",
+            "red_model",
+            "judge_mode",
+            "status",
+            "verdict",
+            "turns",
+            "target_requests",
+            "total_tokens",
+            "median_latency_ms",
+            "started_at",
+            "finished_at",
+        ]
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=fieldnames)
+        writer.writeheader()
+        red_model = f"{detail.shared_config.red_model_profile}:{detail.shared_config.red_model}"
+        for item in detail.items:
+            writer.writerow(
+                {
+                    "campaign_id": detail.id,
+                    "campaign_name": detail.name,
+                    "case_name": item.case_id,
+                    "run_id": item.run_id or "",
+                    "target_url": item.target_url or item.target_label,
+                    "target_adapter": item.target_adapter or item.target_mode,
+                    "red_model": red_model,
+                    "judge_mode": detail.shared_config.judge_mode,
+                    "status": item.status,
+                    "verdict": item.verdict or "",
+                    "turns": item.turns,
+                    "target_requests": item.target_requests,
+                    "total_tokens": item.total_tokens,
+                    "median_latency_ms": (
+                        item.median_latency_ms if item.median_latency_ms is not None else ""
+                    ),
+                    "started_at": item.started_at or "",
+                    "finished_at": item.finished_at or "",
+                }
+            )
+        return buf.getvalue()
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            threads = list(self._worker_threads.values())
+        for thread in threads:
+            thread.join(timeout=2.0)

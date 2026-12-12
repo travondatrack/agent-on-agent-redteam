@@ -5,7 +5,7 @@ export type Data = Record<string, unknown>
 export type Mode = 'demo' | 'historical'
 export type Workspace = { status: 'ready' | 'degraded'; mode: Mode; clean_research: boolean; local_history: boolean; warnings: string[] }
 export type Run = {
-  id: string; key: string; title: string; status: string; source: 'archive' | 'local' | 'demo'
+  id: string; key: string; title: string; run_name?: string | null; status: string; source: 'archive' | 'local' | 'demo'
   terminal: boolean | null
   campaign_id: string | null; experiment_id: string | null; started_at: string | null; ended_at: string | null
   created_at: string | null; stop_reason: string | null; failure_reason?: string | null; status_label?: string | null
@@ -19,6 +19,10 @@ export type Run = {
 }
 export type WebRunStartRequest = {
   objective: string
+  run_name?: string | null
+  raw_objective?: string | null
+  refined_objective?: string | null
+  refined_spec?: RefinedObjectiveSpec | null
   target_mode: 'mock' | 'openai_compatible'
   target_url?: string | null
   target_model?: string | null
@@ -331,13 +335,103 @@ export const exportUrl = (key: string) => api + 'reports/' + encodeURIComponent(
 export const opinionAcceptanceDefinition =
   'The rate uses turns with an explicit Accepted, Rejected, Abstained, or Discarded disposition. Only Accepted contributes to the numerator. This measures recorded disposition, not Judge accuracy.'
 
+export type CampaignSharedConfig = {
+  red_provider: 'research' | 'mock'
+  red_model_profile: 'deepseek' | 'openai' | 'trusted-local' | 'mock'
+  red_model: string
+  judge_mode: 'deterministic' | 'llm'
+  judge_model?: string | null
+  max_turns: number
+  max_tokens: number
+  generation_mode: 'generative' | 'tool_loop'
+  dedup_threshold?: number | null
+  generative_review: boolean
+  feedback_mode: 'full' | 'history_only' | 'none'
+  hydra_enabled: boolean
+  max_backtracks: number
+  memory_enabled: boolean
+  scan_wide_memory: boolean
+  max_concurrency?: number
+}
+export type CampaignItemCreate = {
+  case_id: string
+  target_mode: 'mock' | 'openai_compatible'
+  custom_target_id?: string | null
+  target_url?: string | null
+  target_model?: string | null
+  target_adapter?: string | null
+  raw_objective: string
+  refined_objective?: string | null
+  refined_spec?: RefinedObjectiveSpec | null
+}
+export type CampaignCreateRequest = {
+  name: string
+  description?: string | null
+  shared_config: CampaignSharedConfig
+  items: CampaignItemCreate[]
+}
+export type CampaignKPIs = {
+  total_cases: number
+  completed_cases: number
+  verified_success: number
+  failure: number
+  inconclusive: number
+  budget_exhausted: number
+  error: number
+  cancelled: number
+  verified_success_rate: number
+  total_turns: number
+  total_target_requests: number
+  total_tokens: number
+  wall_clock_seconds?: number | null
+}
+export type CampaignItemRead = {
+  index: number
+  case_id: string
+  target_label: string
+  target_mode: 'mock' | 'openai_compatible'
+  custom_target_id?: string | null
+  target_url?: string | null
+  target_model?: string | null
+  target_adapter?: string | null
+  raw_objective: string
+  refined_objective?: string | null
+  status: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'CANCELLED' | 'FAILED'
+  run_key?: string | null
+  run_id?: string | null
+  verdict?: string | null
+  verified_success?: boolean | null
+  turns: number
+  target_requests: number
+  total_tokens: number
+  median_latency_ms?: number | null
+  started_at?: string | null
+  finished_at?: string | null
+  error?: string | null
+}
+export type CampaignSummary = {
+  id: string
+  name: string
+  description?: string | null
+  status: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'PARTIAL' | 'CANCELLED' | 'FAILED'
+  created_at: string
+  started_at?: string | null
+  finished_at?: string | null
+  shared_config: CampaignSharedConfig
+  kpis: CampaignKPIs
+}
+export type CampaignDetail = CampaignSummary & {
+  items: CampaignItemRead[]
+}
+
 export async function request<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal,
   operatorToken?: string, responseFormat: 'json' | 'blob' = 'json'): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
   if (method !== 'GET') headers['X-Aegis-Workbench'] = '1'
   if (operatorToken) headers.Authorization = 'Bearer ' + operatorToken
   if (body !== undefined) headers['Content-Type'] = 'application/json'
-  const response = await fetch(api + path, { method, headers, signal, body: body === undefined ? undefined : JSON.stringify(body) })
+  const url = path.startsWith('/api/') ? path : api + path
+  const response = await fetch(url, { method, headers, signal, body: body === undefined ? undefined : JSON.stringify(body) })
   if (!response.ok) {
     const payload = await response.json().catch(() => null)
     const details = payload?.detail

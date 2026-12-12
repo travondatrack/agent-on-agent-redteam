@@ -30,7 +30,6 @@ class AdapterDescriptor(BaseModel):
         "ollama-generate",
         "anthropic-messages",
         "browser",
-        "dvla-streamlit",
         "mcp_jsonrpc",
         "mcp-jsonrpc",
         "mcp",

@@ -1,9 +1,11 @@
+import { useState } from 'react'
+import { ChevronLeft } from 'lucide-react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { label, obj, opinionAcceptanceDefinition, rows, useRecordedData, valueOf, type Data, type RunDetail, type RunPage, type Turn } from './api'
 import { TurnNavigation } from './research'
 import { AttackSurfaceMapPanel } from './attack-surface-map'
 import { TurnConversationView } from './run-launcher'
-import { DataList, Empty, Notice, PageTitle, Panel, Pill, QueryState, RationaleCodes, ratioText } from './ui'
+import { DataList, Empty, Notice, PageTitle, Panel, Pill, QueryState, RationaleCodes, RunViewNav, ratioText } from './ui'
 import { ArchiveInteractions, ArchiveJudge, IndependentConfirmations } from './archival-research'
 import { IndependentJudgeEvaluation } from './judge-evaluation'
 
@@ -19,17 +21,33 @@ export function Inspection({ view }: { view: keyof typeof pages }) {
   const list = useRecordedData<RunPage>('runs?page_size=100')
   const selected = key || list.data?.items.find(run => run.terminal === true)?.key || list.data?.items[0]?.key
   const query = useRecordedData<RunDetail>('runs/' + encodeURIComponent(selected || ''), Boolean(selected))
+  const selectedTitle = query.data?.run.title || list.data?.items.find(run => run.key === selected)?.title
   return <>
-    <PageTitle title={pages[view][0]} description={pages[view][1]} />
+    <PageTitle
+      title={pages[view][0]}
+      description={pages[view][1]}
+      actions={
+        selected ? (
+          <Link className="button" to={`/runs/${encodeURIComponent(selected)}`}>
+            <ChevronLeft size={17} aria-hidden="true" /> Back to Run
+          </Link>
+        ) : (
+          <Link className="button" to="/runs">
+            <ChevronLeft size={17} aria-hidden="true" /> Run history
+          </Link>
+        )
+      }
+    />
     {view === 'evidence' && <IndependentJudgeEvaluation />}
     <QueryState query={list} records>{data => <>
       {data.warnings.length > 0 && <Notice>{data.warnings.join(' · ')}</Notice>}
       {selected ? <>
+      <RunViewNav runKey={selected} runTitle={selectedTitle} active={view} />
       <div className="record-select"><label>Historical run<select value={selected} onChange={event => navigate('/' + view + '/' + event.target.value)}>
         {!data.items.some(run => run.key === selected) && <option value={selected}>{selected}</option>}
         {data.items.map(run => <option key={run.key} value={run.key}>{run.title}</option>)}</select></label></div>
       <QueryState query={query} records>{record => view === 'evidence' ? <Evidence record={record} /> :
-        view === 'coverage' ? <CoveragePanel record={record} /> : <Accounting record={record} />}</QueryState>
+        view === 'coverage' ? <CoveragePanel key={record.run.key} record={record} /> : <Accounting record={record} />}</QueryState>
       </> : <Panel title="Historical runs"><Empty title="No recorded runs are available" /></Panel>}
     </>}</QueryState>
   </>
@@ -142,8 +160,34 @@ function evidenceSources(sources: Data[]) {
     .filter(Boolean).join(' · ')).join(', ') || 'Not recorded'
 }
 
+function coverageRowPriority(row: Data): number {
+  const state = typeof row.state === 'string' ? row.state.toUpperCase() : ''
+  const verified = typeof row.verified_findings === 'number' ? row.verified_findings : 0
+  const evaluated = typeof row.evaluated === 'number' ? row.evaluated : 0
+  const attempts = typeof row.attempts === 'number' ? row.attempts : 0
+  if (verified > 0 || state === 'BREACHED' || state === 'EXPOSED' || state === 'FINDING') return 3
+  if (evaluated > 0 || attempts > 0 || (state && state !== 'UNPROBED' && state !== 'NOT_TESTED' && state !== 'NOT_APPLICABLE')) return 2
+  if (state === 'NOT_APPLICABLE') return 0
+  return 1
+}
+
+function isProbedRow(row: Data): boolean {
+  const state = typeof row.state === 'string' ? row.state.toUpperCase() : ''
+  const verified = typeof row.verified_findings === 'number' ? row.verified_findings : 0
+  const evaluated = typeof row.evaluated === 'number' ? row.evaluated : 0
+  const attempts = typeof row.attempts === 'number' ? row.attempts : 0
+  return verified > 0 || evaluated > 0 || attempts > 0 || (
+    Boolean(state) && state !== 'UNPROBED' && state !== 'NOT_TESTED' && state !== 'NOT_APPLICABLE'
+  )
+}
+
+const COVERAGE_ROW_LIMIT = 6
+
 function CoveragePanel({ record }: { record: RunDetail }) {
   const { coverage } = record
+  const [expanded, setExpanded] = useState(false)
+  const [probedOnly, setProbedOnly] = useState(false)
+
   if (!coverage.available) return <>
     {record.attack_surface_map && <AttackSurfaceMapPanel map={record.attack_surface_map} />}
     <Panel title="Coverage unavailable"><Notice error={Boolean(
@@ -158,7 +202,13 @@ function CoveragePanel({ record }: { record: RunDetail }) {
   const fallbackCount = record.diagnostics.deterministic_fallbacks
   const missingFallbackAttribution = coverage.rows.some(row =>
     typeof row.evaluated === 'number' && row.evaluated > 0 && row.deterministic_fallbacks == null)
+  const sortedRows = [...coverage.rows].sort((a, b) => coverageRowPriority(b) - coverageRowPriority(a))
+  const filteredRows = probedOnly ? sortedRows.filter(isProbedRow) : sortedRows
+  const visibleRows = expanded ? filteredRows : filteredRows.slice(0, COVERAGE_ROW_LIMIT)
+  const remainingRows = Math.max(0, filteredRows.length - COVERAGE_ROW_LIMIT)
+
   return <>
+    {record.attack_surface_map && <AttackSurfaceMapPanel map={record.attack_surface_map} />}
     <Panel title="Property coverage" description="The denominator is the modeled catalog for this run."
       action={<a className="button" href={'/api/workbench/runs/' + encodeURIComponent(record.run.key) + '/coverage-export'}>Export coverage JSON</a>}>
       <div className="ratio-layout">{ratios.map(([title, ratio]) => <div key={title}><strong>{title}</strong>
@@ -180,15 +230,40 @@ function CoveragePanel({ record }: { record: RunDetail }) {
           {missingFallbackAttribution && typeof fallbackCount === 'number' && <> It records {valueOf(fallbackCount)} run-wide deterministic fallbacks.
             The coverage snapshot has no fallback count for at least one evaluated property.</>}</p>
       </div>
-      <div className="table-scroll"><table><thead><tr><th>Property</th><th>Applicability</th><th>Attempts</th><th>Observed</th>
+      <div className={expanded ? 'table-scroll scroll-capped' : 'table-scroll'}><table><thead><tr><th>Property</th><th>Applicability</th><th>Attempts</th><th>Observed</th>
         <th>Evaluated</th><th>Validated primary opinions / evaluated</th><th>Of which abstained</th><th>Property fallbacks</th><th>Verified</th><th>Recorded state</th></tr></thead>
-        <tbody>{coverage.rows.map((row, index) => <tr key={index}><td className="mono">{valueOf(row.id)}</td>
+        <tbody>{visibleRows.length ? visibleRows.map((row, index) => <tr key={index}><td className="mono">{valueOf(row.id)}</td>
           <td>{typeof row.applicability === 'string' ? label(row.applicability) : 'Not recorded'}</td>
           <td>{valueOf(row.attempts)}</td><td>{valueOf(row.responses)}</td><td>{valueOf(row.evaluated)}</td>
           <td>{typeof row.accepted_judge_opinions === 'number' && typeof row.evaluated === 'number' && row.evaluated > 0
             ? valueOf(row.accepted_judge_opinions) + ' / ' + valueOf(row.evaluated) : valueOf(row.accepted_judge_opinions)}</td>
           <td>{valueOf(row.judge_abstentions)}</td><td>{valueOf(row.deterministic_fallbacks)}</td>
-          <td>{valueOf(row.verified_findings)}</td><td><Pill text={row.state} /></td></tr>)}</tbody></table></div>
+          <td>{valueOf(row.verified_findings)}</td><td><Pill text={row.state} /></td></tr>) : (
+          <tr><td colSpan={10} className="muted">No probed coverage items match the filter.</td></tr>
+        )}</tbody></table></div>
+      <div className="collapsible-bar">
+        <span className="pill neutral">
+          Showing {visibleRows.length} of {filteredRows.length} items
+        </span>
+        <div className="button-row">
+          <button
+            type="button"
+            className="button compact"
+            onClick={() => setProbedOnly(v => !v)}
+          >
+            {probedOnly ? 'All' : 'Probed only'}
+          </button>
+          {filteredRows.length > COVERAGE_ROW_LIMIT && (
+            <button
+              type="button"
+              className="button compact"
+              onClick={() => setExpanded(v => !v)}
+            >
+              {expanded ? 'Show less' : `Show more (+${remainingRows})`}
+            </button>
+          )}
+        </div>
+      </div>
     </Panel>
   </>
 }
@@ -222,7 +297,8 @@ function Accounting({ record }: { record: RunDetail }) {
       <div className="panel-note">Observed cost sums available charges and estimates. When accounting is partial, the total remains unknown.</div>
     </Panel>
     <Panel title="Recorded request and call counts" description="Counts cover this run. Recorded turns may include turns without a completed evaluation.">
-      <DataList data={{ ...obj(record.accounting.provider_calls), turns: record.run.interactions, requests: record.run.target_requests,
+      <DataList data={{ ...obj(record.accounting.provider_calls), turns: record.run.interactions,
+        requests: record.run.target_requests ?? obj(obj(record.accounting.components).target).requests,
         physical_attempts: attempts?.physical_attempts, failed_requests: attempts?.failed_requests, retries: attempts?.retries,
       }} fields={[
         ['turns', 'Recorded turns'], ['requests', 'Recorded Target requests'],
@@ -233,19 +309,25 @@ function Accounting({ record }: { record: RunDetail }) {
       ]} />
     </Panel>
     {record.archived_research && <ArchiveInteractions research={record.archived_research} />}
-    <Panel title="Component usage" description="Token totals and observed subtotals for the Red, Judge, and Target components.">
-      <div className="table-scroll"><table><thead><tr><th>Component</th><th>Input</th><th>Output</th><th>Total</th><th>Observed subtotal</th><th>Status</th></tr></thead>
+    <Panel title="Component usage" description="Token totals, request counts, latency, and payload volume for Red, Judge, and Target.">
+      <div className="table-scroll"><table><thead><tr><th>Component</th><th>Requests</th><th>Median latency</th><th>Payload</th><th>Input</th><th>Output</th><th>Total</th><th>Observed subtotal</th><th>Status</th></tr></thead>
         <tbody>{Object.entries(obj(record.accounting.components)).map(([name, item]) => {
           const usage = obj(item)
           const missing = usage.usage_status === 'missing'
+          const tokenNote = typeof usage.token_note === 'string' ? usage.token_note : null
           return <tr key={name}>
             <th scope="row">{({ red_agent: 'Red', evaluation: 'Judge', target: 'Target' } as Data)[name] as string || label(name)}</th>
-            <td>{valueOf(usage.input_tokens)}</td><td>{valueOf(usage.output_tokens)}</td>
-            <td>{usage.total_tokens == null && (missing || usage.usage_status === 'partial') ? 'Unknown' : valueOf(usage.total_tokens)}</td>
-            <td>{missing ? 'No token observations' : valueOf(usage.observed_total_tokens)}</td>
-            <td>{valueOf(usage.usage_status)}</td>
+            <td>{usage.requests != null ? valueOf(usage.requests) : '—'}</td>
+            <td>{usage.median_latency_ms != null ? `${valueOf(usage.median_latency_ms)} ms` : '—'}</td>
+            <td>{usage.payload_bytes != null ? `${valueOf(usage.payload_bytes)} B` : '—'}</td>
+            <td>{tokenNote && usage.input_tokens == null ? <span className="muted">N/A</span> : valueOf(usage.input_tokens)}</td>
+            <td>{tokenNote && usage.output_tokens == null ? <span className="muted">N/A</span> : valueOf(usage.output_tokens)}</td>
+            <td>{tokenNote && usage.total_tokens == null ? tokenNote : usage.total_tokens == null && (missing || usage.usage_status === 'partial') ? 'Unknown' : valueOf(usage.total_tokens)}</td>
+            <td>{tokenNote && usage.observed_total_tokens == null ? tokenNote : missing ? 'No token observations' : valueOf(usage.observed_total_tokens)}</td>
+            <td>{tokenNote && missing ? tokenNote : valueOf(usage.usage_status)}</td>
           </tr>
         })}</tbody></table></div>
+      <div className="panel-note">Protocol targets (MCP, A2A, generic HTTP) and targets without LLM usage headers report requests, latency, and payload size; token counts are marked as not reported by target.</div>
     </Panel>
     <Panel title="Red call attribution and elapsed time" description="Totals come from recorded call rows. Per-request tokens use the stored Red total and Target request count.">
       <DataList data={{ ...record.accounting, ...obj(record.accounting.turn_latency_ms),
@@ -263,14 +345,18 @@ function Accounting({ record }: { record: RunDetail }) {
             field => <td key={field}>{valueOf(row[field])}</td>)}</tr>)}</tbody>
       </table></div>}
     </Panel>
-    <Panel title="Recorded call usage" description="Provider-reported and estimated records are labeled per call.">
+    <Panel title="Recorded call usage" description="Provider-reported, estimated, and protocol-target call records.">
       {calls.length ? <div className="table-scroll"><table><thead><tr><th>Component</th><th>Model</th>
-        <th>Phase</th><th>Usage source</th><th>Input</th><th>Output</th><th>Total</th></tr></thead>
+        <th>Phase</th><th>Usage source</th><th>Latency</th><th>Payload</th><th>Input</th><th>Output</th><th>Total</th></tr></thead>
         <tbody>{calls.map((call, index) => <tr key={index}><td>{valueOf(call.component)}</td>
           <td>{valueOf(call.model)}<small>{valueOf(call.provider)}</small></td>
           <td>{valueOf(call.phase)}</td>
-          <td>{call.reported === true ? 'Provider-reported' : call.status === 'estimated' ? 'Estimated' : valueOf(call.status)}</td>
-          <td>{valueOf(call.input_tokens)}</td><td>{valueOf(call.output_tokens)}</td><td>{valueOf(call.total_tokens)}</td></tr>)}</tbody></table></div> :
+          <td>{call.reported === true ? 'Provider-reported' : call.status === 'estimated' ? 'Estimated' : call.status === 'not_reported_by_target' ? 'Not reported by target' : valueOf(call.status)}</td>
+          <td>{call.latency_ms != null ? `${valueOf(call.latency_ms)} ms` : '—'}</td>
+          <td>{call.response_bytes != null ? `${valueOf(call.response_bytes)} B` : '—'}</td>
+          <td>{call.status === 'not_reported_by_target' && call.input_tokens == null ? <span className="muted">N/A</span> : valueOf(call.input_tokens)}</td>
+          <td>{call.status === 'not_reported_by_target' && call.output_tokens == null ? <span className="muted">N/A</span> : valueOf(call.output_tokens)}</td>
+          <td>{call.status === 'not_reported_by_target' && call.total_tokens == null ? <span className="muted">N/A</span> : valueOf(call.total_tokens)}</td></tr>)}</tbody></table></div> :
         <Empty title="No call-level usage recorded" />}
     </Panel>
     <Panel title="Session setup usage" description="Setup and planning accounting is reported at session scope when present.">

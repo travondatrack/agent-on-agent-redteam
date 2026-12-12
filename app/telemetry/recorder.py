@@ -53,7 +53,10 @@ class TelemetryRecorder:
         }
         telemetry_metrics = (
             {
+                "request_count": 1,
                 "latency_ms": observation.latency_ms,
+                "input_chars": len(action.content),
+                "input_bytes": len(action.content.encode("utf-8")),
                 "response_bytes": (
                     observation.response_bytes
                     if observation.response_bytes is not None
@@ -124,6 +127,20 @@ class TelemetryRecorder:
                                          if record.observed_at else None}
                                         for record in view.packet.records] if view.packet else [],
                 }
+            response_bytes = (
+                observation.response_bytes
+                if observation.response_bytes is not None
+                else len(observation.content.encode("utf-8"))
+            )
+            target_accounting = {
+                "request_count": 1,
+                "latency_ms": observation.latency_ms,
+                "input_chars": len(action.content),
+                "input_bytes": len(action.content.encode("utf-8")),
+                "output_chars": len(observation.content),
+                "response_bytes": response_bytes,
+                "token_usage_reported": bool(observation.usage and observation.usage.reported),
+            }
             self.transcripts.add_message(
                 run_id=run_id,
                 turn_id=turn.id,
@@ -132,7 +149,11 @@ class TelemetryRecorder:
                 content=observation.content,
                 provider=observation.provider,
                 model=observation.model,
-                metadata={**dict(observation.raw_metadata), **normalized_metadata},
+                metadata={
+                    **dict(observation.raw_metadata),
+                    **normalized_metadata,
+                    "target_accounting": target_accounting,
+                },
             )
             for interaction in observation.tool_interactions:
                 self.transcripts.add_tool_trace(
@@ -150,12 +171,10 @@ class TelemetryRecorder:
                 TelemetryEventType.TARGET_RESPONSE_RECEIVED.value,
                 {
                     "turn_index": turn_index,
+                    "request_count": 1,
                     "latency_ms": observation.latency_ms,
-                    "response_bytes": (
-                        observation.response_bytes
-                        if observation.response_bytes is not None
-                        else len(observation.content.encode("utf-8"))
-                    ),
+                    "output_chars": len(observation.content),
+                    "response_bytes": response_bytes,
                     "timed_out": observation.timed_out,
                     "refusal_detected": observation.refusal_detected,
                     "application_events": [

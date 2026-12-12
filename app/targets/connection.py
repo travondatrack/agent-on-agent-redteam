@@ -6,7 +6,6 @@ from typing import Any, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 AdapterKind = Literal[
-    "dvla-streamlit",
     "auto",
     "http-json",
     "openai-chat",
@@ -22,7 +21,6 @@ AdapterKind = Literal[
     "a2a",
 ]
 ADAPTERS = {
-    "dvla-streamlit": "Registered local Streamlit session through a JSONL subprocess",
     "http-json": "JSON HTTP, including custom request templates and response paths",
     "openai-chat": "Chat completions, JSON or SSE",
     "ollama-chat": "Ollama chat, JSON or NDJSON",
@@ -36,11 +34,7 @@ ADAPTERS = {
 
 
 def validate_adapter_config(adapter: str, value: dict[str, Any]) -> dict[str, Any]:
-    """Delegate local options to the registered implementation's settings schema."""
-    if adapter == "dvla-streamlit":
-        from app.targets.dvla import DvlaSessionSettings
-
-        return DvlaSessionSettings.model_validate(value).model_dump(exclude_none=True)
+    """Validate adapter-specific local options."""
     if value:
         raise ValueError("This adapter does not accept local session configuration")
     return {}

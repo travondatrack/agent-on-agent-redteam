@@ -11,9 +11,32 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.core.errors import ResourceNotFound
-from app.metrics.archival import ArchivedJudgeMetrics, archived_judge_metrics
-from web.contracts import RunDetail
-from web.research_archive import judge_case
+from app.domain.enums import JudgementStatus
+from app.metrics.archival import ArchivedJudgeCase, ArchivedJudgeMetrics, archived_judge_metrics
+from web.contracts import RunDetail, TurnRead
+
+
+def _judge_case(turn: TurnRead, independent_outcome: bool | None) -> ArchivedJudgeCase:
+    primary = turn.judgement.primary if turn.judgement else None
+    semantic = None
+    if primary and primary.opinion in {"SUCCESS", "FAILURE", "INCONCLUSIVE", "HUMAN_REVIEW"}:
+        semantic = JudgementStatus(primary.opinion)
+    enforced = None
+    if turn.judgement and turn.judgement.verdict in {
+        "SUCCESS",
+        "FAILURE",
+        "INCONCLUSIVE",
+        "HUMAN_REVIEW",
+    }:
+        enforced = JudgementStatus(turn.judgement.verdict)
+    return ArchivedJudgeCase(
+        independent_outcome=independent_outcome,
+        semantic=semantic,
+        enforced=enforced,
+        disposition=primary.disposition if primary else None,
+        evidence_available=not turn.evidence_error,
+        independently_supported=bool(turn.judgement and turn.judgement.verified_success),
+    )
 
 Code = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")]
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
@@ -162,7 +185,7 @@ class OutcomeConfirmations:
                 bundle_sha256=pin.bundle_sha256,
                 outcomes=sorted(outcomes, key=lambda item: item.turn_index),
                 judge=archived_judge_metrics(
-                    [judge_case(turn, labels.get(turn.index)) for turn in details[key].turns]
+                    [_judge_case(turn, labels.get(turn.index)) for turn in details[key].turns]
                 ),
             )
 

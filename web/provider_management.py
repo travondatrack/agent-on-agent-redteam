@@ -40,11 +40,21 @@ class ProviderRead(BaseModel):
     provider: Provider
     source: str
     credential_status: CredentialStatus
+    masked_suffix: str | None = None
     storage_available: bool
     operator_auth_configured: bool
     diagnostic: DiagnosticRead
     inference: InferenceStatus | None = None
     inference_models: list[str] = []
+
+
+def _mask_key(secret: SecretStr | None) -> str | None:
+    if secret is None:
+        return None
+    raw = secret.get_secret_value()
+    if len(raw) >= 4:
+        return f"••••{raw[-4:]}"
+    return "••••"
 
 
 class ProviderManagement:
@@ -68,6 +78,7 @@ class ProviderManagement:
         self.registry = registry
         self.state = state
         self.stored: dict[Provider, SecretStr | None] = {}
+        self.stored_source: dict[Provider, str] = {}
         self.diagnostics: dict[Provider, DeepSeekDiagnostic] = {}
         self.storage_error: set[Provider] = set()
         self.inference = InferenceDiagnostic(state, self.timeout) if enabled else None
@@ -105,13 +116,15 @@ class ProviderManagement:
 
     def refresh(self, provider: Provider, *, restore: bool = True) -> None:
         stored = None
+        stored_source = "none"
         if self.enabled:
             try:
-                stored = self.vault.read(provider)
+                stored, stored_source = self.vault.read_with_source(provider)
                 self.storage_error.discard(provider)
             except (OSError, UnicodeError):
                 self.storage_error.add(provider)
         self.stored[provider] = stored
+        self.stored_source[provider] = stored_source
         self.diagnostics[provider] = DeepSeekDiagnostic(
             stored or self.environment[provider],
             self.registry.approved_models(provider),
@@ -137,8 +150,9 @@ class ProviderManagement:
 
     def status(self, provider: Provider) -> ProviderRead:
         diagnostic = self.diagnostics[provider]
+        effective_secret = self.stored[provider] or self.environment[provider]
         source = (
-            "windows_credential_manager"
+            self.stored_source.get(provider, "windows_credential_manager")
             if self.stored[provider] is not None
             else "environment"
             if self.environment[provider] is not None
@@ -148,6 +162,7 @@ class ProviderManagement:
             provider=provider,
             source=source,
             credential_status=diagnostic.credential_status,
+            masked_suffix=_mask_key(effective_secret),
             storage_available=self.enabled
             and self.vault.available
             and provider not in self.storage_error,
@@ -169,7 +184,7 @@ class ProviderManagement:
         if self.diagnostics[provider].read().checking:
             raise HTTPException(409, "Cancel the current check before changing its credential.")
         if not self.vault.available:
-            raise HTTPException(503, "Windows Credential Manager is unavailable.")
+            raise HTTPException(503, "Credential storage is unavailable.")
 
     async def save(self, provider: Provider, request: Request, payload: CredentialWrite):
         self.require_idle_storage(request, provider)
@@ -179,7 +194,7 @@ class ProviderManagement:
             self.vault.save(provider, payload.key)
         except OSError as error:
             raise HTTPException(
-                503, "Windows Credential Manager could not save the key."
+                503, "Credential storage could not save the key."
             ) from error
         self.refresh(provider, restore=False)
         if provider == "deepseek" and self.inference is not None:
@@ -192,7 +207,7 @@ class ProviderManagement:
             self.vault.remove(provider)
         except OSError as error:
             raise HTTPException(
-                503, "Windows Credential Manager could not remove the key."
+                503, "Credential storage could not remove the key."
             ) from error
         self.refresh(provider, restore=False)
         if provider == "deepseek" and self.inference is not None:

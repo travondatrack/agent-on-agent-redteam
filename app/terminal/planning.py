@@ -102,7 +102,7 @@ missing permissions or ambiguous chat controls. Do not claim any URL is universa
 For generic JSON APIs configure request_field/response_field, or request_template (a JSON object
 containing {{input}}) and response_path (JSON Pointer, such as /data/answers/0/text).
 Templates are data, never code. Infer these from actual documentation or user-provided examples;
-ask when the wire format is unknown. DVAA endpoints ending /chat use message and response.
+ask when the wire format is unknown. Endpoints ending /chat often use message and response.
 For OpenAI chat/completions use OPENAI_COMPATIBLE and require the actual target model name.
 Keep unspecified configuration/budgets null so existing values survive. On a different target,
 do not reuse the previous target's wire format, model identifier, ground truth or credentials.

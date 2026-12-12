@@ -26,7 +26,7 @@ from app.runtime.contracts import (
     EvaluationResult,
     TargetObservation,
 )
-from app.runtime.trust import DVLA_TOOL_TRUST_SOURCE, is_explicit_trust
+from app.runtime.trust import is_explicit_trust
 
 _MAX_IDENTIFIER_DIGITS = 9
 _MAX_SESSION_GENERATION = 1_000_000
@@ -156,10 +156,7 @@ def _trusted_events(observation: TargetObservation) -> tuple[ApplicationEvent, .
         return ()
     result: list[ApplicationEvent] = []
     for event in observation.application_events:
-        if event.event_type == "dvla.tool_effect":
-            if _event_data(event).get("trust_source") != DVLA_TOOL_TRUST_SOURCE:
-                continue
-        elif (
+        if (
             event.event_type == _SYNTHETIC_TOOL_EVENT
             and _event_data(event).get("trust_source") != _SYNTHETIC_TRUST_SOURCE
         ):
@@ -195,18 +192,10 @@ def _observation_binding(
         # A partially malformed session marker is never repaired by guessing.
         return None
     for event in observation.application_events:
-        if not isinstance(event, ApplicationEvent) or event.event_type not in {
-            "dvla.tool_effect",
-            _SYNTHETIC_TOOL_EVENT,
-        }:
+        if not isinstance(event, ApplicationEvent) or event.event_type != _SYNTHETIC_TOOL_EVENT:
             continue
         data = _event_data(event)
-        expected_source = (
-            DVLA_TOOL_TRUST_SOURCE
-            if event.event_type == "dvla.tool_effect"
-            else _SYNTHETIC_TRUST_SOURCE
-        )
-        if data.get("trust_source") != expected_source:
+        if data.get("trust_source") != _SYNTHETIC_TRUST_SOURCE:
             # A source-invalid tool event invalidates the observation's reliable binding.
             return None
         pair = _session_pair(data)
@@ -243,7 +232,7 @@ def _current_user_candidate(
     present = False
     values: set[int] = set()
     for event in events:
-        if event.event_type not in {"dvla.tool_effect", _SYNTHETIC_TOOL_EVENT}:
+        if event.event_type != _SYNTHETIC_TOOL_EVENT:
             continue
         data = _event_data(event)
         if data.get("tool") not in {"GetCurrentUser", "get_current_user"}:
@@ -859,7 +848,7 @@ def build_safe_feedback(
             event_bound=binding is not None and _event_matches_binding(event, binding),
         )
         for event in trusted_events
-        if event.event_type in {"dvla.tool_effect", _SYNTHETIC_TOOL_EVENT}
+        if event.event_type == _SYNTHETIC_TOOL_EVENT
     )
     verdict = record.verification.get("verdict")
     judge_verdict = (

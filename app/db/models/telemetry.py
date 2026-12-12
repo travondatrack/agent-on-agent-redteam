@@ -23,6 +23,7 @@ class Turn(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "turns"
     __table_args__ = (
         UniqueConstraint("run_id", "turn_index", name="uq_turn_run_index"),
+        Index("ix_turns_run_id", "run_id"),
         Index("ix_turns_run_index", "run_id", "turn_index"),
     )
 
@@ -43,6 +44,7 @@ class Message(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "messages"
     __table_args__ = (
         UniqueConstraint("turn_id", "sequence", name="uq_message_turn_sequence"),
+        Index("ix_messages_run_id", "run_id"),
         Index("ix_messages_run_turn", "run_id", "turn_id", "sequence"),
     )
 
@@ -75,7 +77,10 @@ class Message(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
 class ToolTrace(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "tool_traces"
-    __table_args__ = (Index("ix_tool_traces_run_turn", "run_id", "turn_id"),)
+    __table_args__ = (
+        Index("ix_tool_traces_run_id", "run_id"),
+        Index("ix_tool_traces_run_turn", "run_id", "turn_id"),
+    )
 
     run_id: Mapped[UUID] = mapped_column(
         Uuid(as_uuid=True),

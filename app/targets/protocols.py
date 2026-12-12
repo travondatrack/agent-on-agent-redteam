@@ -1,7 +1,6 @@
 """Common model HTTP protocols, retaining bounded history and actual reported usage."""
 
 import json
-import re
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -15,30 +14,18 @@ from app.model_clients.accounting import raw_usage
 from app.runtime.contracts import (
     ApplicationEvent,
     AttackAction,
-    ResourceAccounting,
     ResourceReservation,
     TargetObservation,
     ToolInteraction,
 )
 from app.targets.base import TargetCapabilities
 from app.targets.errors import (
-    TargetCancelledError,
     TargetProtocolError,
-    TargetSessionError,
     TargetSessionStateError,
     TargetTimeoutError,
     TargetUnavailableError,
 )
 from app.targets.http import GenericHttpApplicationTargetSession, wire_model_name
-from app.targets.native_admission import (
-    MAX_OUTPUT_TOKENS,
-    MAX_REQUEST_BYTES,
-    PROTOCOL,
-    checked_attempt,
-    checked_envelope,
-    code_identity,
-    grant_header,
-)
 from app.targets.wire import diagnostics, records
 
 _OPENAI_STANDARD_KEYS = frozenset(
@@ -136,123 +123,18 @@ class ModelProtocolTargetSession(GenericHttpApplicationTargetSession):
         super().__init__(**kwargs)
         self.protocol, self.model = protocol, model
         self.inference_policy = self.config.get("inference_policy")
-        self.accounts_calls = bool(
-            isinstance(self.inference_policy, dict)
-            and self.inference_policy.get("http_attempt_admission") is True
-        )
-        self._grant: dict[str, str] | None = None
-        self._grant_nonce: str | None = None
         self.cancelled: Callable[[], bool] | None = None
-        self._attempt_timeout = float(self.client.client.timeout.read or 45)
-        self._admission_ready = False
-        self._gate_instance = ""
-        if self.accounts_calls and (protocol != "openai-chat" or not self.inference_policy):
-            raise TargetProtocolError(
-                "TRANSPORT_ADMISSION_UNSUPPORTED: signed native gate required"
-            )
         if self.inference_policy:
             self.provider = self.inference_policy["target_provider"]
-            # Reservation pricing uses the actual upstream model, not the DVAA agent ID.
             self.model = self.inference_policy["target_model"]
         if self.config.get("session_history") == "latest_message_only":
             self.capabilities = replace(self.capabilities, supports_session_state=False)
 
-    def open(self) -> None:
-        super().open()
-        if not self.accounts_calls:
-            return
-        assert self.inference_policy is not None
-        # OPTIONS on the already approved endpoint is read-only and has no model input.
-        nonce = str(uuid4())
-        self.client.max_redirects = 0
-        try:
-            response, _ = self.client.request(
-                "OPTIONS", self.base_url, headers={"x-redteam-admission-probe": nonce},
-                bounded_body=True,
-            )
-            capability = checked_envelope(response.json().get("redteam_admission"))
-            if response.is_error or any(
-                capability.get(key) != value or type(capability.get(key)) is not type(value)
-                for key, value in {
-                "schema": PROTOCOL, "nonce": nonce, "provider": self.provider,
-                "model": self.model, "key_id": self.inference_policy["target_receipt_key_id"],
-                "upstream_commit": "57918267d8d529ceec6d40fc9836ab09d128eee4",
-                "max_attempts": 1, "max_request_bytes": MAX_REQUEST_BYTES,
-                "max_output_tokens": MAX_OUTPUT_TOKENS, "retries": 0, "redirects": 0,
-                "dispatch": "native_https_request_agent_false", "grant_required": True,
-                **code_identity(),
-            }.items()) or not isinstance(capability.get("instance_id"), str) or re.fullmatch(
-                r"[a-f0-9-]{36}", capability["instance_id"],
-            ) is None:
-                raise ValueError("Incompatible native gate")
-        except (ValueError, AttributeError, httpx.HTTPError) as exc:
-            self.close()
-            raise TargetProtocolError(
-                "TRANSPORT_ADMISSION_UNSUPPORTED: signed single-attempt gate handshake failed"
-            ) from exc
-        self._admission_ready = True
-        self._gate_instance = capability["instance_id"]
-
     def close(self) -> None:
-        self._admission_ready = False
         self._opened = False
         super().close()
 
-    def set_timeout(self, timeout_seconds: float) -> None:
-        super().set_timeout(timeout_seconds)
-        self._attempt_timeout = min(self._attempt_timeout, max(0.001, timeout_seconds))
-
-    def send_accounted(
-        self, action: AttackAction, accounting: ResourceAccounting,
-    ) -> TargetObservation:
-        if not self._admission_ready:
-            raise TargetSessionStateError("TRANSPORT_ADMISSION_UNSUPPORTED: gate not ready")
-        if self.cancelled and self.cancelled():
-            raise TargetCancelledError("Target operation cancelled before admission")
-        call_id = accounting.begin(
-            "target", self.resource_reservation(action), provider=self.provider, model=self.model,
-            phase="reserved_http_transport_attempt",
-            request_parameters={"source": PROTOCOL, "max_attempts": 1,
-                                "max_request_bytes": MAX_REQUEST_BYTES,
-                                "max_output_tokens": MAX_OUTPUT_TOKENS, **code_identity()},
-        )
-        self._grant_nonce = str(uuid4())
-        usage = None
-        failure: TargetSessionError | None = None
-        try:
-            self._grant = {"x-redteam-attempt-grant": grant_header(
-                call_id=call_id, nonce=self._grant_nonce, content=action.content,
-                provider=self.provider, model=self.model, timeout=self._attempt_timeout,
-                instance_id=self._gate_instance,
-            )}
-            observation = self.send(action)
-            if not checked_attempt(observation.usage, call_id=call_id, nonce=self._grant_nonce,
-                                   instance_id=self._gate_instance):
-                raise TargetProtocolError("Invalid or missing physical-attempt receipt")
-            usage = observation.usage
-        except TargetSessionError as exc:
-            failure = exc
-            if checked_attempt(exc.usage, call_id=call_id, nonce=self._grant_nonce,
-                               instance_id=self._gate_instance):
-                usage = exc.usage
-            raise
-        finally:
-            # Even a failed local connection may leave upstream work ambiguous. Retain
-            # the admission unless trustworthy bound usage reconciles it; never infer zero.
-            accounted = accounting.finish(call_id, usage)
-            if failure is not None:
-                failure.usage = accounted
-            self._grant = None
-            self._grant_nonce = None
-        if self.cancelled and self.cancelled():
-            error = TargetCancelledError("Target operation cancelled")
-            error.usage = accounted
-            raise error
-        return replace(observation, usage=accounted)
-
     def send(self, action: AttackAction) -> TargetObservation:
-        if self.accounts_calls and self._grant is None:
-            raise TargetSessionStateError("Native gate requires a shared accounting context")
         if not self._opened:
             raise TargetSessionStateError("Target session is not open")
         conversation = [*self._history, {"role": "user", "content": action.content}]
@@ -264,9 +146,7 @@ class ModelProtocolTargetSession(GenericHttpApplicationTargetSession):
         payload: dict[str, Any] = {"model": wire_model_name(self.model), "stream": False}
         generation = dict(self.config.get("generation_parameters") or {})
         headers = self._headers()
-        nonce = self._grant_nonce or str(uuid4())
-        if self._grant:
-            headers.update(self._grant)
+        nonce = str(uuid4())
         if self.inference_policy:
             headers["x-redteam-inference-nonce"] = nonce
         if self.protocol == "ollama-generate":
@@ -495,11 +375,6 @@ class ModelProtocolTargetSession(GenericHttpApplicationTargetSession):
         )
 
     def resource_reservation(self, action: AttackAction) -> ResourceReservation:
-        if self.accounts_calls:
-            return ResourceReservation(
-                MAX_REQUEST_BYTES + MAX_OUTPUT_TOKENS, provider_calls=1, upper_bound=False,
-                method="native_gate_single_attempt_envelope",
-            )
         output = self.config.get("generation_parameters", {}).get("max_tokens", 800)
         if isinstance(output, bool) or not isinstance(output, int) or output < 1:
             output = 800

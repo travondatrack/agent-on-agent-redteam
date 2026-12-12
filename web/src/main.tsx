@@ -3,13 +3,14 @@ import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
   Activity, Archive, ChevronRight, CircleHelp, KeyRound,
-  LayoutDashboard, Menu, Moon, PanelLeftClose, Settings,
+  LayoutDashboard, Layers, Menu, Moon, PanelLeftClose, Settings,
   Shield, Sun, X,
 } from 'lucide-react'
 import { createBrowserRouter, createRoutesFromElements, Link, Navigate, NavLink, Outlet, Route, RouterProvider, useLocation } from 'react-router-dom'
 import { useOperatorToken, useRecordedData, type Workspace } from './api'
 import { OverviewPage } from './overview'
 import { RunHistory, RunPageDetail } from './research'
+import { CampaignDetailPage, CampaignsPage } from './campaigns'
 import { Inspection } from './inspection'
 import { Configuration, Models, ProfilesPage, SettingsPage, Help } from './preferences'
 import { ApiProviders } from './provider-management'
@@ -21,6 +22,7 @@ const primaryNavigation = [
   { title: 'Workspace', items: [
     ['/', 'Overview', LayoutDashboard],
     ['/runs', 'Runs & Execution', Archive],
+    ['/campaigns', 'Campaigns', Layers],
     ['/api-providers', 'Models & Providers', Shield],
     ['/settings', 'Settings', Settings],
   ] },
@@ -237,7 +239,8 @@ const router = createBrowserRouter(createRoutesFromElements(
     <Route path="models" element={<ModelsAndProvidersPage initialTab="models" />} />
     <Route path="api-providers" element={<ModelsAndProvidersPage initialTab="providers" />} />
     <Route path="runs" element={<RunHistory />} />
-    <Route path="campaigns/:id?" element={<Navigate to="/runs" replace />} />
+    <Route path="campaigns" element={<CampaignsPage />} />
+    <Route path="campaigns/:campaignId" element={<CampaignDetailPage />} />
     <Route path="experiments/:id?" element={<Navigate to="/runs" replace />} />
     <Route path="runs/:key" element={<RunPageDetail />} />
     <Route path="evidence/:key?" element={<Inspection view="evidence" />} />

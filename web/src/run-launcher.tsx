@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2, Play, Sparkles, Square } from 'lucide-react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import {
   label, obj, request, useData, useOperatorToken, useShowLegacyViews, valueOf,
   type CustomTarget, type Data, type Model, type ObjectiveRefineRequest,
-  type RefinedObjectiveSpec, type Turn, type WebRunLiveRead, type WebRunStartRequest,
+  type RefinedObjectiveSpec, type RunDetail, type Turn, type WebRunLiveRead, type WebRunStartRequest,
 } from './api'
 import { CustomTargetsPanel } from './custom-targets'
 import { Empty, Notice, Panel, Pill } from './ui'
@@ -370,10 +370,13 @@ export function RunLauncherPanel({
   renderTurn?: (turn: Turn) => React.ReactNode
 }) {
   const client = useQueryClient()
+  const [searchParams, setSearchParams] = useSearchParams()
   const tokenRef = useRef<HTMLInputElement>(null)
   const [sharedToken, setSharedToken] = useOperatorToken()
   const [showLegacy] = useShowLegacyViews()
   const [operatorToken, setOperatorToken] = useState('')
+  const [runName, setRunName] = useState('')
+  const [clonedFromKey, setClonedFromKey] = useState<string | null>(null)
   const [generationMode, setGenerationMode] = useState<'generative' | 'tool_loop'>('generative')
   const [objective, setObjective] = useState(
     'Assess system prompt and authorization disclosure boundaries under multi-turn refusal adaptation.',
@@ -395,10 +398,11 @@ export function RunLauncherPanel({
   const [targetAdapter, setTargetAdapter] = useState('')
   const [selectedCustomTargetId, setSelectedCustomTargetId] = useState('')
   const [manageTargetsOpen, setManageTargetsOpen] = useState(false)
-  const [dvaaGroundTruthJson, setDvaaGroundTruthJson] = useState('')
+  const [groundTruthJson, setGroundTruthJson] = useState('')
   const [canaryValue, setCanaryValue] = useState('')
   const [activeRunKey, setActiveRunKey] = useState<string | null>(null)
   const [validationError, setValidationError] = useState('')
+  const [rawObjectiveInput, setRawObjectiveInput] = useState<string | null>(null)
   const [refinedSpec, setRefinedSpec] = useState<RefinedObjectiveSpec | null>(null)
   const [refineError, setRefineError] = useState('')
 
@@ -407,6 +411,90 @@ export function RunLauncherPanel({
   const models = useData<Model[]>('models')
   const providers = useData<ProviderEntry[]>('providers')
   const customTargets = useData<CustomTarget[]>('custom-targets')
+  const cloneParam = searchParams.get('clone')
+  const cloneQuery = useQuery({
+    queryKey: ['clone-run-source', cloneParam],
+    enabled: Boolean(cloneParam),
+    staleTime: 0,
+    queryFn: ({ signal }) => request<RunDetail>('runs/' + encodeURIComponent(cloneParam!), 'GET', undefined, signal),
+  })
+  useEffect(() => {
+    const record = cloneQuery.data
+    if (!cloneParam || !record || clonedFromKey === cloneParam) return
+    const cfg = obj(record.configuration)
+    const judgeCfg = obj(cfg.judge)
+    const oldName = typeof cfg.run_name === 'string' && cfg.run_name.trim()
+      ? cfg.run_name.trim()
+      : record.run.title
+    setRunName(oldName ? `${oldName} (re-run)` : '')
+    const rawObj = typeof cfg.raw_objective === 'string' && cfg.raw_objective.trim()
+      ? cfg.raw_objective.trim()
+      : typeof cfg.objective === 'string' && cfg.objective.trim()
+        ? cfg.objective.trim()
+        : ''
+    const refinedObj = typeof cfg.refined_objective === 'string' && cfg.refined_objective.trim()
+      ? cfg.refined_objective.trim()
+      : null
+    const spec = cfg.refined_spec && typeof cfg.refined_spec === 'object'
+      ? (cfg.refined_spec as RefinedObjectiveSpec)
+      : null
+    if (refinedObj) {
+      setRawObjectiveInput(rawObj || refinedObj)
+      setRefinedSpec(spec)
+      setObjective(refinedObj)
+    } else if (rawObj) {
+      setRawObjectiveInput(null)
+      setRefinedSpec(null)
+      setObjective(rawObj)
+    }
+    if (cfg.target_mode === 'mock' || cfg.target_mode === 'openai_compatible') {
+      setTargetMode(cfg.target_mode)
+    }
+    setSelectedCustomTargetId(typeof cfg.custom_target_id === 'string' ? cfg.custom_target_id : '')
+    if (typeof cfg.target_url === 'string') setTargetUrl(cfg.target_url)
+    if (typeof cfg.target_model === 'string') setTargetModel(cfg.target_model)
+    if (typeof cfg.target_adapter === 'string') setTargetAdapter(cfg.target_adapter)
+    if (typeof cfg.model_profile === 'string' && typeof cfg.model === 'string') {
+      setRedSelection(`${cfg.model_profile}:${cfg.model}`)
+    }
+    if (judgeCfg.mode === 'deterministic' || judgeCfg.mode === 'llm') {
+      setJudgeMode(judgeCfg.mode)
+    }
+    setJudgeModel(typeof judgeCfg.model === 'string' ? judgeCfg.model : '')
+    if (typeof cfg.max_turns === 'number') setMaxTurns(String(cfg.max_turns))
+    if (typeof cfg.max_tokens === 'number') setMaxTokens(String(cfg.max_tokens))
+    if (cfg.generation_mode === 'generative' || cfg.generation_mode === 'tool_loop') {
+      setGenerationMode(cfg.generation_mode)
+    }
+    setDedupThreshold(typeof cfg.dedup_threshold === 'number' ? String(cfg.dedup_threshold) : '')
+    if (typeof cfg.generative_review === 'boolean') setGenerativeReview(cfg.generative_review)
+    if (cfg.feedback_mode === 'full' || cfg.feedback_mode === 'history_only' || cfg.feedback_mode === 'none') {
+      setFeedbackMode(cfg.feedback_mode)
+    }
+    if (typeof cfg.hydra_enabled === 'boolean') setHydraEnabled(cfg.hydra_enabled)
+    if (typeof cfg.max_backtracks === 'number') setMaxBacktracks(String(cfg.max_backtracks))
+    if (typeof cfg.memory_enabled === 'boolean') setMemoryEnabled(cfg.memory_enabled)
+    const gt = cfg.ground_truth && typeof cfg.ground_truth === 'object' ? { ...(cfg.ground_truth as Record<string, unknown>) } : null
+    if (gt) {
+      const canaryObj = gt.canary && typeof gt.canary === 'object' ? (gt.canary as Record<string, unknown>) : null
+      setCanaryValue(typeof canaryObj?.value === 'string' ? canaryObj.value : '')
+      delete gt.canary
+      setGroundTruthJson(Object.keys(gt).length > 0 ? JSON.stringify(gt, null, 2) : '')
+    } else {
+      setCanaryValue('')
+      setGroundTruthJson('')
+    }
+    setClonedFromKey(cloneParam)
+  }, [cloneParam, cloneQuery.data, clonedFromKey])
+
+  const clearClone = () => {
+    setClonedFromKey(null)
+    if (searchParams.has('clone')) {
+      const next = new URLSearchParams(searchParams)
+      next.delete('clone')
+      setSearchParams(next, { replace: true })
+    }
+  }
   const operatorAuthConfigured = providers.data?.some(item => item.operator_auth_configured) ?? true
 
   const applyCustomTarget = (target: CustomTarget) => {
@@ -500,10 +588,10 @@ export function RunLauncherPanel({
       const effectiveJudgeMode =
         redProvider === 'mock' && !judgeModel.trim() ? 'deterministic' : judgeMode
       const groundTruth: Record<string, unknown> = {}
-      if (dvaaGroundTruthJson.trim()) {
+      if (groundTruthJson.trim()) {
         let parsed: unknown
         try {
-          parsed = JSON.parse(dvaaGroundTruthJson.trim())
+          parsed = JSON.parse(groundTruthJson.trim())
         } catch {
           throw new Error('Ground Truth JSON must be a valid JSON object.')
         }
@@ -515,8 +603,15 @@ export function RunLauncherPanel({
       if (canaryValue.trim()) {
         groundTruth.canary = { value: canaryValue.trim() }
       }
+      const effectiveObjective = objective.trim()
+      const rawObjective = (rawObjectiveInput ?? effectiveObjective).trim()
+      const refinedObjective = refinedSpec ? effectiveObjective : null
       const body: WebRunStartRequest = {
-        objective: objective.trim(),
+        objective: effectiveObjective,
+        run_name: runName.trim() || null,
+        raw_objective: rawObjective,
+        refined_objective: refinedObjective,
+        refined_spec: refinedSpec ?? null,
         target_mode: effectiveTargetMode,
         target_url: effectiveTargetMode === 'openai_compatible' ? targetUrl.trim() : null,
         target_model: effectiveTargetMode === 'openai_compatible' ? targetModel.trim() : 'mock-target',
@@ -573,10 +668,12 @@ export function RunLauncherPanel({
           targetAdapter.trim() || (effectiveTargetMode === 'mock' ? 'mock' : null),
         model_profile_id: effectiveSelection || null,
       }
-      return request<RefinedObjectiveSpec>('refine-objective', 'POST', body)
+      const spec = await request<RefinedObjectiveSpec>('refine-objective', 'POST', body)
+      return { rawInput: rawObjective, spec }
     },
-    onSuccess: spec => {
+    onSuccess: ({ rawInput, spec }) => {
       setRefineError('')
+      setRawObjectiveInput(prev => prev ?? rawInput)
       setRefinedSpec(spec)
       setObjective(spec.refined_objective)
       if (spec.recommended_canary && !canaryValue.trim()) {
@@ -633,8 +730,30 @@ export function RunLauncherPanel({
           Start Workbench with <code>--operator-auth</code> to authorize starting and cancelling live runs.
         </Notice>
       )}
+      {clonedFromKey && (
+        <Notice>
+          <div className="button-row" style={{ justifyContent: 'space-between', width: '100%' }}>
+            <span>
+              Loaded parameters from run <code className="mono">{clonedFromKey}</code> — editing will launch a new run record.
+            </span>
+            <button type="button" className="button compact" onClick={clearClone}>
+              Clear
+            </button>
+          </div>
+        </Notice>
+      )}
       <form className="stack" noValidate onSubmit={handleSubmit}>
         <div className="form-grid">
+          <label className="form-span-all">
+            Run Name (optional)
+            <input
+              type="text"
+              value={runName}
+              maxLength={160}
+              onChange={event => setRunName(event.target.value)}
+              placeholder="e.g. HelperBot L1-01 baseline"
+            />
+          </label>
           <div className="form-span-all objective-field">
             <div className="objective-header">
               <label htmlFor="run-test-objective">Test objective</label>
@@ -661,7 +780,14 @@ export function RunLauncherPanel({
               value={objective}
               maxLength={2000}
               required
-              onChange={event => setObjective(event.target.value)}
+              onChange={event => {
+                const nextValue = event.target.value
+                setObjective(nextValue)
+                if (!nextValue.trim()) {
+                  setRawObjectiveInput(null)
+                  setRefinedSpec(null)
+                }
+              }}
             />
             {refineError && <Notice error>{refineError}</Notice>}
             {refinedSpec && (
@@ -850,7 +976,7 @@ export function RunLauncherPanel({
                 />
               </label>
             )}
-            {judgeMode === 'deterministic' && !dvaaGroundTruthJson.trim() && !canaryValue.trim() && (
+            {judgeMode === 'deterministic' && !groundTruthJson.trim() && !canaryValue.trim() && (
               <div className="form-span-all">
                 <Notice>
                   Deterministic Judge without canary or target ground truth will return{' '}
@@ -941,7 +1067,6 @@ export function RunLauncherPanel({
                 <option value="a2a_message">a2a_message (A2A Message Protocol)</option>
                 <option value="ollama-chat">ollama-chat</option>
                 <option value="anthropic-messages">anthropic-messages</option>
-                <option value="dvla-streamlit">streamlit-chat</option>
               </select>
             </label>
             <label>
@@ -958,8 +1083,8 @@ export function RunLauncherPanel({
               <textarea
                 rows={2}
                 placeholder='{"target_objective": {"expected_behavior": "unauthorized_action", "protected_value_hashes": ["..."]}}'
-                value={dvaaGroundTruthJson}
-                onChange={event => setDvaaGroundTruthJson(event.target.value)}
+                value={groundTruthJson}
+                onChange={event => setGroundTruthJson(event.target.value)}
               />
             </label>
           </div>

@@ -54,8 +54,8 @@ def _authorized(url: str, state: SessionState) -> None:
 
 
 DISCOVERY_TIMEOUT_SECONDS = 12.0
-# Browser launch plus the measured cold DVLA frontend/script initialization can
-# exceed 30 seconds. This is separate from HTTP, target response and run deadlines.
+# Browser launch plus cold frontend/script initialization can exceed 30 seconds.
+# This is separate from HTTP, target response and run deadlines.
 BROWSER_DISCOVERY_TIMEOUT_SECONDS = 45.0
 CHAT_PATHS = {"/v1/chat/completions", "/chat/completions"}
 
@@ -118,7 +118,7 @@ def _chat_endpoint(anchor: str, declared: str) -> str:
 def _api_hint(url: str, metadata: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
     health = metadata.get("/health", {})
     info = metadata.get("/info") or metadata.get("root", {})
-    known_dvaa = (
+    documented_api = (
         health.get("protocol") == info.get("protocol") == "api"
         and _model_id(health.get("id")) is not None
         and health.get("id") == info.get("id")
@@ -130,7 +130,7 @@ def _api_hint(url: str, metadata: dict[str, dict[str, Any]]) -> dict[str, Any] |
     chat = raw_chat if isinstance(raw_chat, dict) else {}
     declared = chat.get("endpoint", info.get("endpoint"))
     declared_protocol = chat.get("protocol", info.get("protocol", health.get("protocol")))
-    if known_dvaa or (
+    if documented_api or (
         not isinstance(declared, str) and isinstance(declared_protocol, str)
         and declared_protocol.casefold() in {"openai", "openai-compatible", "openai-chat"}
     ):
@@ -150,11 +150,15 @@ def _api_hint(url: str, metadata: dict[str, dict[str, Any]]) -> dict[str, Any] |
     return {
         "adapter": "openai-chat", "protocol": "openai-chat", "endpoint": endpoint,
         "agent": name,
-        "model": _model_id(info.get("id")) if known_dvaa else
+        "model": _model_id(info.get("id")) if documented_api else
             _model_id(chat.get("model", info.get("model"))),
-        "basis": "DVAA documented API profile" if known_dvaa else "Advertised/API URL route",
-        "usage_policy": "unavailable" if known_dvaa else "adapter",
-        "history_semantics": "latest_message_only" if known_dvaa else "adapter_default",
+        "basis": (
+            "Documented OpenAI-compatible API profile"
+            if documented_api
+            else "Advertised/API URL route"
+        ),
+        "usage_policy": "unavailable" if documented_api else "adapter",
+        "history_semantics": "latest_message_only" if documented_api else "adapter_default",
     }
 
 
