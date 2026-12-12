@@ -219,7 +219,7 @@ export type HttpTargetConfig = {
 export type CustomTarget = {
   id: string
   name: string
-  adapter_kind: 'openai_compatible' | 'http_generic' | 'browser_chat'
+  adapter_kind: 'openai_compatible' | 'http_generic' | 'browser_chat' | 'mcp_jsonrpc' | 'a2a_message'
   endpoint_url: string
   default_model: string
   auth_header_name: string
@@ -241,6 +241,22 @@ export type CustomTargetProbeResult = {
   checked_at: string
   discovered_model?: string | null
   blackbox_mode?: boolean
+}
+export type ObjectiveRefineRequest = {
+  raw_objective: string
+  target_name?: string | null
+  target_url?: string | null
+  target_adapter?: string | null
+  model_profile_id?: string | null
+}
+export type RefinedObjectiveSpec = {
+  refined_objective: string
+  target_surface: string
+  security_invariant: string
+  observable_success_criteria: string[]
+  false_positive_exclusions?: string[]
+  recommended_canary: string | null
+  recommended_max_turns: number
 }
 
 const OPERATOR_TOKEN_STORAGE = 'aegis-operator-token'

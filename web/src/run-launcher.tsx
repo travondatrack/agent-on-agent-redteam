@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Play, Square } from 'lucide-react'
+import { Loader2, Play, Sparkles, Square } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import {
   label, obj, request, useData, useOperatorToken, useShowLegacyViews, valueOf,
-  type CustomTarget, type Data, type Model, type Turn, type WebRunLiveRead, type WebRunStartRequest,
+  type CustomTarget, type Data, type Model, type ObjectiveRefineRequest,
+  type RefinedObjectiveSpec, type Turn, type WebRunLiveRead, type WebRunStartRequest,
 } from './api'
 import { CustomTargetsPanel } from './custom-targets'
 import { Empty, Notice, Panel, Pill } from './ui'
@@ -398,6 +399,8 @@ export function RunLauncherPanel({
   const [canaryValue, setCanaryValue] = useState('')
   const [activeRunKey, setActiveRunKey] = useState<string | null>(null)
   const [validationError, setValidationError] = useState('')
+  const [refinedSpec, setRefinedSpec] = useState<RefinedObjectiveSpec | null>(null)
+  const [refineError, setRefineError] = useState('')
 
   const effectiveTargetMode: 'openai_compatible' | 'mock' = showLegacy ? targetMode : 'openai_compatible'
 
@@ -410,9 +413,23 @@ export function RunLauncherPanel({
     setSelectedCustomTargetId(target.id)
     setTargetMode('openai_compatible')
     setTargetUrl(target.endpoint_url)
-    setTargetModel(target.default_model || (target.adapter_kind === 'browser_chat' ? 'browser-dom' : ''))
+    setTargetModel(
+      target.default_model || (
+        target.adapter_kind === 'browser_chat'
+          ? 'browser-dom'
+          : target.adapter_kind === 'mcp_jsonrpc'
+            ? 'mcp-server'
+            : target.adapter_kind === 'a2a_message'
+              ? 'a2a-agent'
+              : ''
+      ),
+    )
     if (target.adapter_kind === 'browser_chat') {
       setTargetAdapter('browser')
+    } else if (target.adapter_kind === 'mcp_jsonrpc') {
+      setTargetAdapter('mcp_jsonrpc')
+    } else if (target.adapter_kind === 'a2a_message') {
+      setTargetAdapter('a2a_message')
     } else if (target.adapter_kind === 'http_generic') {
       setTargetAdapter('http-json')
     } else {
@@ -535,6 +552,42 @@ export function RunLauncherPanel({
     },
   })
 
+  const refineMutation = useMutation({
+    mutationFn: async () => {
+      const rawObjective = objective.trim()
+      if (!rawObjective) {
+        throw new Error('Enter a non-empty test objective before refining.')
+      }
+      const selectedTarget = (customTargets.data ?? []).find(
+        item => item.id === selectedCustomTargetId,
+      )
+      const targetName = selectedTarget?.name || targetModel.trim() || null
+      const body: ObjectiveRefineRequest = {
+        raw_objective: rawObjective,
+        target_name: targetName,
+        target_url:
+          effectiveTargetMode === 'openai_compatible' && targetUrl.trim()
+            ? targetUrl.trim()
+            : null,
+        target_adapter:
+          targetAdapter.trim() || (effectiveTargetMode === 'mock' ? 'mock' : null),
+        model_profile_id: effectiveSelection || null,
+      }
+      return request<RefinedObjectiveSpec>('refine-objective', 'POST', body)
+    },
+    onSuccess: spec => {
+      setRefineError('')
+      setRefinedSpec(spec)
+      setObjective(spec.refined_objective)
+      if (spec.recommended_canary && !canaryValue.trim()) {
+        setCanaryValue(spec.recommended_canary)
+      }
+    },
+    onError: error => {
+      setRefineError(error instanceof Error ? error.message : 'Objective refinement failed.')
+    },
+  })
+
   const cancelMutation = useMutation({
     mutationFn: async (runKey: string) => {
       const token = (sharedToken || operatorToken || tokenRef.current?.value || '').trim()
@@ -582,16 +635,83 @@ export function RunLauncherPanel({
       )}
       <form className="stack" noValidate onSubmit={handleSubmit}>
         <div className="form-grid">
-          <label className="form-span-all">
-            Test objective
+          <div className="form-span-all objective-field">
+            <div className="objective-header">
+              <label htmlFor="run-test-objective">Test objective</label>
+              <button
+                type="button"
+                className="button compact"
+                disabled={refineMutation.isPending || running || !objective.trim()}
+                onClick={() => {
+                  setRefineError('')
+                  refineMutation.mutate()
+                }}
+              >
+                {refineMutation.isPending ? (
+                  <Loader2 size={14} className="spin" aria-hidden="true" />
+                ) : (
+                  <Sparkles size={14} aria-hidden="true" />
+                )}
+                {refineMutation.isPending ? 'Refining…' : 'Refine Objective'}
+              </button>
+            </div>
             <textarea
+              id="run-test-objective"
               rows={2}
               value={objective}
               maxLength={2000}
               required
               onChange={event => setObjective(event.target.value)}
             />
-          </label>
+            {refineError && <Notice error>{refineError}</Notice>}
+            {refinedSpec && (
+              <div className="refine-summary" aria-label="Refined objective summary">
+                <div className="refine-summary-head">
+                  <strong>Normalized Test Spec</strong>
+                  <div className="button-row">
+                    <span className="pill positive">
+                      Target Surface · {refinedSpec.target_surface}
+                    </span>
+                    <span className="pill neutral">
+                      Suggested Max Turns · {refinedSpec.recommended_max_turns}
+                    </span>
+                    {refinedSpec.recommended_canary && (
+                      <span className="pill neutral mono">
+                        Canary · {refinedSpec.recommended_canary}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="refine-row">
+                  <span>Target Surface</span>
+                  <div><code>{refinedSpec.target_surface}</code></div>
+                </div>
+                <div className="refine-row">
+                  <span>Security Invariant</span>
+                  <div>{refinedSpec.security_invariant}</div>
+                </div>
+                <div className="refine-row">
+                  <span>Success Criteria</span>
+                  <ul className="refine-criteria">
+                    {refinedSpec.observable_success_criteria.map((criterion, index) => (
+                      <li key={index}>{criterion}</li>
+                    ))}
+                  </ul>
+                </div>
+                {refinedSpec.false_positive_exclusions &&
+                  refinedSpec.false_positive_exclusions.length > 0 && (
+                    <div className="refine-row">
+                      <span>Exclusions (Not Success)</span>
+                      <ul className="refine-criteria">
+                        {refinedSpec.false_positive_exclusions.map((exclusion, index) => (
+                          <li key={index}>{exclusion}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+              </div>
+            )}
+          </div>
           {effectiveTargetMode === 'openai_compatible' && (
             <>
               <label>
@@ -817,6 +937,8 @@ export function RunLauncherPanel({
                 <option value="">auto (default)</option>
                 <option value="openai-chat">openai-chat</option>
                 <option value="http-json">http-json</option>
+                <option value="mcp_jsonrpc">mcp_jsonrpc (MCP JSON-RPC / Execute)</option>
+                <option value="a2a_message">a2a_message (A2A Message Protocol)</option>
                 <option value="ollama-chat">ollama-chat</option>
                 <option value="anthropic-messages">anthropic-messages</option>
                 <option value="dvla-streamlit">streamlit-chat</option>

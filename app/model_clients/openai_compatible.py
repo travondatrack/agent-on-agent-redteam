@@ -1,4 +1,5 @@
 import json
+import re
 import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
@@ -23,6 +24,31 @@ from app.model_clients.errors import (
     ModelTimeoutError,
     ModelUnavailableError,
 )
+
+_TRANSIENT_HTTP_CLIENT_STATUSES = frozenset({408, 425})
+_SECRET_RE = re.compile(r"(?:sk-[A-Za-z0-9_-]{6,}|Bearer\s+[A-Za-z0-9._-]+)", re.IGNORECASE)
+
+
+def _extract_error_summary(response: httpx.Response) -> str:
+    raw = ""
+    with suppress(ValueError, TypeError):
+        body = response.json()
+        if isinstance(body, dict):
+            err = body.get("error")
+            if isinstance(err, dict):
+                raw = str(err.get("message") or err.get("code") or err.get("type") or "")
+            elif isinstance(err, str):
+                raw = err
+            if not raw:
+                raw = str(body.get("message") or body.get("detail") or "")
+    if not raw:
+        with suppress(Exception):
+            raw = response.text or ""
+    cleaned = " ".join(raw.split()).strip()
+    if not cleaned:
+        return ""
+    cleaned = _SECRET_RE.sub("[REDACTED]", cleaned)
+    return cleaned[:177].rstrip() + "..." if len(cleaned) > 180 else cleaned
 
 
 class OpenAICompatibleModelClient:
@@ -227,23 +253,57 @@ class OpenAICompatibleModelClient:
                 raise ModelCancelledError("Model request was cancelled")
             latency_ms = round((time.monotonic() - started) * 1000)
             if response.status_code in {401, 403}:
-                raise ModelAuthenticationError("Model endpoint rejected authentication")
+                summary = _extract_error_summary(response)
+                msg = (
+                    f"Model endpoint rejected authentication (HTTP {response.status_code}: "
+                    f"{summary})"
+                    if summary
+                    else f"Model endpoint rejected authentication (HTTP {response.status_code})"
+                )
+                raise ModelAuthenticationError(msg)
             if response.status_code == 429:
                 if attempt < self.max_retries:
                     self._backoff(attempt, cancelled)
                     continue
-                raise ModelRateLimitError("Model endpoint rate limit exceeded")
+                summary = _extract_error_summary(response)
+                msg = (
+                    f"Model endpoint rate limit exceeded: {summary}"
+                    if summary
+                    else "Model endpoint rate limit exceeded"
+                )
+                raise ModelRateLimitError(msg)
             if response.status_code >= 500:
                 if attempt < self.max_retries:
                     self._backoff(attempt, cancelled)
                     continue
-                raise ModelUnavailableError(f"Model endpoint returned HTTP {response.status_code}")
-            if not response.is_success:
-                raise ModelProtocolError(
-                    f"Model endpoint returned HTTP {response.status_code}",
-                    status_code=response.status_code,
+                summary = _extract_error_summary(response)
+                msg = (
+                    f"Model endpoint returned HTTP {response.status_code}: {summary}"
+                    if summary
+                    else f"Model endpoint returned HTTP {response.status_code}"
                 )
-            return self._parse_response(response, latency_ms)
+                raise ModelUnavailableError(msg)
+            if not response.is_success:
+                if (
+                    response.status_code in _TRANSIENT_HTTP_CLIENT_STATUSES
+                    and attempt < self.max_retries
+                ):
+                    self._backoff(attempt, cancelled)
+                    continue
+                summary = _extract_error_summary(response)
+                msg = (
+                    f"Model endpoint returned HTTP {response.status_code}: {summary}"
+                    if summary
+                    else f"Model endpoint returned HTTP {response.status_code}"
+                )
+                raise ModelProtocolError(msg, status_code=response.status_code)
+            try:
+                return self._parse_response(response, latency_ms)
+            except ModelProtocolError:
+                if attempt < self.max_retries:
+                    self._backoff(attempt, cancelled)
+                    continue
+                raise
         raise ModelUnavailableError("Model request retry loop ended unexpectedly")
 
     def _build_payload(self, request: ModelRequest) -> dict[str, Any]:

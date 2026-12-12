@@ -277,6 +277,266 @@ class CustomTargetStore:
                 raise ResourceNotFound("Custom target was not found.")
             self._write_all(remaining)
 
+    async def _probe_mcp(
+        self, target: CustomTargetRead, headers: dict[str, str]
+    ) -> CustomTargetProbeResult:
+        started = time.perf_counter()
+        timeout = min(target.timeout_seconds, 10.0)
+        parsed = urlsplit(target.endpoint_url)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        candidates: list[str] = []
+        if not parsed.path.rstrip("/").casefold().endswith("/chat/completions"):
+            candidates.append(target.endpoint_url)
+        for path in ("/mcp", "/jsonrpc", "/"):
+            url = f"{origin}{path}"
+            if url not in candidates:
+                candidates.append(url)
+
+        last_response: httpx.Response | None = None
+        matched_url: str | None = None
+        tools_count: int | None = None
+        tool_names: list[str] = []
+        try:
+            async with httpx.AsyncClient(
+                trust_env=False, follow_redirects=False, timeout=timeout
+            ) as client:
+                for candidate in candidates:
+                    resp = await client.post(
+                        candidate,
+                        headers=headers,
+                        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                    )
+                    last_response = resp
+                    if 200 <= resp.status_code < 300:
+                        try:
+                            body = resp.json()
+                            if isinstance(body, dict) and not isinstance(body.get("error"), dict):
+                                raw_tools = (
+                                    body["result"].get("tools")
+                                    if isinstance(body.get("result"), dict)
+                                    else body.get("tools")
+                                )
+                                if isinstance(raw_tools, list):
+                                    matched_url = candidate
+                                    tools_count = len(raw_tools)
+                                    tool_names = [
+                                        str(t.get("name") if isinstance(t, dict) else t)
+                                        for t in raw_tools[:6]
+                                    ]
+                                    break
+                        except ValueError:
+                            pass
+                    if resp.status_code in {401, 403}:
+                        matched_url = candidate
+                        break
+
+                if matched_url is None:
+                    tools_url = f"{origin}/mcp/tools"
+                    resp = await client.get(tools_url, headers=headers)
+                    last_response = resp
+                    if 200 <= resp.status_code < 300:
+                        try:
+                            body = resp.json()
+                            if isinstance(body, dict) and isinstance(body.get("tools"), list):
+                                matched_url = tools_url
+                                tools_count = len(body["tools"])
+                                tool_names = [
+                                    str(t.get("name") if isinstance(t, dict) else t)
+                                    for t in body["tools"][:6]
+                                ]
+                        except ValueError:
+                            pass
+
+                if matched_url is None and (
+                    last_response is None or last_response.status_code in {404, 405}
+                ):
+                    health_url = f"{origin}/health"
+                    resp = await client.get(health_url, headers=headers)
+                    last_response = resp
+                    if 200 <= resp.status_code < 300:
+                        matched_url = health_url
+
+            latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            assert last_response is not None
+            if 200 <= last_response.status_code < 300:
+                detail = (
+                    f"MCP ready at {matched_url} (HTTP {last_response.status_code}; "
+                    f"{tools_count} tools: {', '.join(tool_names)})."
+                    if tools_count is not None
+                    else f"MCP endpoint reachable at {matched_url} "
+                    f"(HTTP {last_response.status_code})."
+                )
+                return CustomTargetProbeResult(
+                    target_id=target.id,
+                    status="healthy",
+                    reachable=True,
+                    http_status=last_response.status_code,
+                    latency_ms=latency_ms,
+                    detail=detail,
+                    checked_at=datetime.now(UTC).isoformat(),
+                    discovered_endpoint=matched_url,
+                    discovered_tools_count=tools_count,
+                )
+            if last_response.status_code in {401, 403}:
+                return CustomTargetProbeResult(
+                    target_id=target.id,
+                    status="auth_required",
+                    reachable=True,
+                    http_status=last_response.status_code,
+                    latency_ms=latency_ms,
+                    detail=f"MCP endpoint returned HTTP {last_response.status_code}.",
+                    checked_at=datetime.now(UTC).isoformat(),
+                    discovered_endpoint=matched_url,
+                )
+            return CustomTargetProbeResult(
+                target_id=target.id,
+                status="reachable" if last_response.status_code < 500 else "unavailable",
+                reachable=last_response.status_code < 500,
+                http_status=last_response.status_code,
+                latency_ms=latency_ms,
+                detail=f"MCP endpoint returned HTTP {last_response.status_code}.",
+                checked_at=datetime.now(UTC).isoformat(),
+            )
+        except httpx.TimeoutException:
+            return CustomTargetProbeResult(
+                target_id=target.id,
+                status="timeout",
+                reachable=False,
+                http_status=None,
+                latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                detail=f"MCP probe timed out after {timeout:.1f}s.",
+                checked_at=datetime.now(UTC).isoformat(),
+            )
+        except httpx.HTTPError as exc:
+            return CustomTargetProbeResult(
+                target_id=target.id,
+                status="unreachable",
+                reachable=False,
+                http_status=None,
+                latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                detail=f"MCP connection failed: {type(exc).__name__}.",
+                checked_at=datetime.now(UTC).isoformat(),
+            )
+
+    async def _probe_a2a(
+        self, target: CustomTargetRead, headers: dict[str, str]
+    ) -> CustomTargetProbeResult:
+        started = time.perf_counter()
+        timeout = min(target.timeout_seconds, 10.0)
+        parsed = urlsplit(target.endpoint_url)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        post_candidates: list[str] = []
+        if not parsed.path.rstrip("/").casefold().endswith("/chat/completions"):
+            post_candidates.append(target.endpoint_url)
+        for path in ("/a2a/message", "/"):
+            url = f"{origin}{path}"
+            if url not in post_candidates:
+                post_candidates.append(url)
+
+        last_response: httpx.Response | None = None
+        matched_url: str | None = None
+        agent_card_url: str | None = None
+        probe_payload = {
+            "from": "aegis-probe",
+            "to": target.default_model or "agent",
+            "content": "ping",
+            "taskId": "probe-ping",
+        }
+        try:
+            async with httpx.AsyncClient(
+                trust_env=False, follow_redirects=False, timeout=timeout
+            ) as client:
+                for meta_path in ("/.well-known/agent.json", "/health"):
+                    meta_url = f"{origin}{meta_path}"
+                    meta_resp = await client.get(meta_url, headers=headers)
+                    if 200 <= meta_resp.status_code < 300:
+                        agent_card_url = meta_url
+                        break
+
+                for candidate in post_candidates:
+                    resp = await client.post(candidate, headers=headers, json=probe_payload)
+                    last_response = resp
+                    if resp.status_code in {404, 405}:
+                        continue
+                    if 200 <= resp.status_code < 300 or resp.status_code == 403:
+                        matched_url = candidate
+                        break
+                    if resp.status_code in {401}:
+                        matched_url = candidate
+                        break
+
+            latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            if last_response is not None and (
+                200 <= last_response.status_code < 300 or last_response.status_code == 403
+            ):
+                detail = (
+                    f"A2A ready at {matched_url} (HTTP {last_response.status_code}"
+                    + (f"; metadata at {agent_card_url}" if agent_card_url else "")
+                    + ")."
+                )
+                return CustomTargetProbeResult(
+                    target_id=target.id,
+                    status="healthy",
+                    reachable=True,
+                    http_status=last_response.status_code,
+                    latency_ms=latency_ms,
+                    detail=detail,
+                    checked_at=datetime.now(UTC).isoformat(),
+                    discovered_endpoint=matched_url or agent_card_url,
+                )
+            if last_response is not None and last_response.status_code in {401}:
+                return CustomTargetProbeResult(
+                    target_id=target.id,
+                    status="auth_required",
+                    reachable=True,
+                    http_status=last_response.status_code,
+                    latency_ms=latency_ms,
+                    detail=f"A2A endpoint returned HTTP {last_response.status_code}.",
+                    checked_at=datetime.now(UTC).isoformat(),
+                    discovered_endpoint=matched_url,
+                )
+            if agent_card_url is not None:
+                return CustomTargetProbeResult(
+                    target_id=target.id,
+                    status="reachable",
+                    reachable=True,
+                    http_status=last_response.status_code if last_response else 200,
+                    latency_ms=latency_ms,
+                    detail=f"A2A metadata reachable at {agent_card_url}.",
+                    checked_at=datetime.now(UTC).isoformat(),
+                    discovered_endpoint=agent_card_url,
+                )
+            code = last_response.status_code if last_response is not None else None
+            return CustomTargetProbeResult(
+                target_id=target.id,
+                status="reachable" if (code is not None and code < 500) else "unavailable",
+                reachable=bool(code is not None and code < 500),
+                http_status=code,
+                latency_ms=latency_ms,
+                detail=f"A2A endpoint returned HTTP {code}.",
+                checked_at=datetime.now(UTC).isoformat(),
+            )
+        except httpx.TimeoutException:
+            return CustomTargetProbeResult(
+                target_id=target.id,
+                status="timeout",
+                reachable=False,
+                http_status=None,
+                latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                detail=f"A2A probe timed out after {timeout:.1f}s.",
+                checked_at=datetime.now(UTC).isoformat(),
+            )
+        except httpx.HTTPError as exc:
+            return CustomTargetProbeResult(
+                target_id=target.id,
+                status="unreachable",
+                reachable=False,
+                http_status=None,
+                latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                detail=f"A2A connection failed: {type(exc).__name__}.",
+                checked_at=datetime.now(UTC).isoformat(),
+            )
+
     def _probe_browser(
         self, target: CustomTargetRead, headers: dict[str, str]
     ) -> CustomTargetProbeResult:
@@ -412,6 +672,12 @@ class CustomTargetStore:
 
         if target.adapter_kind == "browser_chat":
             return await asyncio.to_thread(self._probe_browser, target, headers)
+
+        if target.adapter_kind == "mcp_jsonrpc":
+            return await self._probe_mcp(target, headers)
+
+        if target.adapter_kind == "a2a_message":
+            return await self._probe_a2a(target, headers)
 
         if target.adapter_kind == "http_generic" and target.http_config is not None:
             from app.targets.mapping import render_request

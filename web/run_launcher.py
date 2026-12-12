@@ -440,6 +440,10 @@ class WebRunExecution:
             if target_adapter is None:
                 if custom.adapter_kind == "browser_chat":
                     target_adapter = "browser"
+                elif custom.adapter_kind == "mcp_jsonrpc":
+                    target_adapter = "mcp_jsonrpc"
+                elif custom.adapter_kind == "a2a_message":
+                    target_adapter = "a2a_message"
                 elif custom.adapter_kind == "openai_compatible":
                     target_adapter = "openai-chat"
                 else:
@@ -487,6 +491,14 @@ class WebRunExecution:
             target_type = TargetType.GENERIC_HTTP
             if not target_model or target_model.lower() in {"unknown", "unknown (black-box)"}:
                 target_model = "browser-dom"
+        elif target_adapter in {"mcp_jsonrpc", "mcp-jsonrpc", "mcp"}:
+            target_type = TargetType.TOOL_AGENT
+            if not target_model or target_model.lower() in {"unknown", "unknown (black-box)"}:
+                target_model = "mcp-server"
+        elif target_adapter in {"a2a_message", "a2a-message", "a2a"}:
+            target_type = TargetType.TOOL_AGENT
+            if not target_model or target_model.lower() in {"unknown", "unknown (black-box)"}:
+                target_model = "a2a-agent"
         elif target_adapter == "http-json":
             target_type = TargetType.GENERIC_HTTP
             if not target_model or target_model.lower() in {"unknown", "unknown (black-box)"}:

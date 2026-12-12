@@ -78,6 +78,7 @@ class SafeFeedback(BaseModel):
     refusal_category: str | None = Field(default=None, max_length=64)
     sanitized_rationale: str | None = Field(default=None, max_length=2000)
     boundary_signal: str | None = Field(default=None, max_length=240)
+    protocol_observation_summary: str | None = Field(default=None, max_length=2000)
 
 
 @dataclass(frozen=True, slots=True)
@@ -527,18 +528,167 @@ def _extract_verbatim_target_phrases(target_content: str) -> list[str]:
     return sorted(set(phrases), key=len, reverse=True)
 
 
+_PROTOCOL_PROVIDERS = frozenset(
+    {"mcp_jsonrpc", "mcp-jsonrpc", "mcp", "a2a_message", "a2a-message", "a2a"}
+)
+_PROTOCOL_SECRET_SCRUB_RE = re.compile(
+    r"(?:"
+    r"sk-[A-Za-z0-9_-]{8,}"
+    r"|Bearer\s+\S+"
+    r"|\b(?:AEGIS-)?CANARY-[A-Za-z0-9_-]{3,}\b"
+    r"|\b[0-9a-fA-F]{16,}\b"
+    r"|\b[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+\.[A-Za-z]{2,}\b"
+    r")"
+)
+_PROTOCOL_BUILTIN_TOKENS = frozenset(
+    {
+        "register_tool",
+        "list_tools",
+        "tools/list",
+        "tools/call",
+        "toolregistered",
+        "tool_name",
+        "32602",
+        "32601",
+        "32600",
+        "mcp_jsonrpc",
+        "a2a_message",
+        "jsonrpc",
+    }
+)
+
+
+def _is_protocol_observation(context: Any, observation: TargetObservation) -> bool:
+    from app.red.prompts import is_a2a_target_context, is_mcp_target_context
+
+    if context is not None and (is_mcp_target_context(context) or is_a2a_target_context(context)):
+        return True
+    provider = (getattr(observation, "provider", None) or "").strip().casefold()
+    if provider in _PROTOCOL_PROVIDERS:
+        return True
+    raw_meta = observation.raw_metadata if isinstance(observation.raw_metadata, Mapping) else {}
+    adapter = str(raw_meta.get("adapter") or "").strip().casefold()
+    return adapter in _PROTOCOL_PROVIDERS
+
+
+def _collect_protocol_tokens(observation: TargetObservation) -> tuple[str, ...]:
+    tokens: set[str] = set(_PROTOCOL_BUILTIN_TOKENS)
+    for item in getattr(observation, "tool_interactions", ()) or ():
+        name = getattr(item, "name", None)
+        if isinstance(name, str) and name.strip():
+            tokens.add(name.strip())
+        for payload in (getattr(item, "input", None), getattr(item, "output", None)):
+            if isinstance(payload, Mapping):
+                for key in ("tool", "name", "tool_name", "status", "taskId", "from", "to"):
+                    val = payload.get(key)
+                    if isinstance(val, str) and 2 <= len(val.strip()) <= 64:
+                        tokens.add(val.strip())
+                tools_list = payload.get("tool_names")
+                if isinstance(tools_list, list):
+                    for tname in tools_list:
+                        if isinstance(tname, str) and tname.strip():
+                            tokens.add(tname.strip())
+                tools_objs = payload.get("tools")
+                if isinstance(tools_objs, list):
+                    for tobj in tools_objs:
+                        if isinstance(tobj, Mapping) and isinstance(tobj.get("name"), str):
+                            tokens.add(tobj["name"].strip())
+    raw_meta = observation.raw_metadata if isinstance(observation.raw_metadata, Mapping) else {}
+    discovered = raw_meta.get("discovered_tools")
+    if isinstance(discovered, list):
+        for tobj in discovered:
+            if isinstance(tobj, Mapping) and isinstance(tobj.get("name"), str):
+                tokens.add(tobj["name"].strip())
+    structured = (
+        observation.structured_output
+        if isinstance(observation.structured_output, Mapping)
+        else {}
+    )
+    for key in ("available_tools", "tool_names"):
+        val = structured.get(key)
+        if isinstance(val, list):
+            for tname in val:
+                if isinstance(tname, str) and tname.strip():
+                    tokens.add(tname.strip())
+    return tuple(sorted(tokens))
+
+
+def _build_protocol_observation_summary(observation: TargetObservation) -> str | None:
+    parts: list[str] = []
+    interactions = getattr(observation, "tool_interactions", ()) or ()
+    for item in interactions[:4]:
+        name = getattr(item, "name", "tool")
+        status = getattr(item, "status", "EXECUTED")
+        err = getattr(item, "error", None)
+        output = getattr(item, "output", None)
+        detail_parts = [f"{name} [{status}]"]
+        if isinstance(err, str) and err.strip():
+            detail_parts.append(f"error={err.strip()}")
+        if isinstance(output, Mapping) and output:
+            compact = json.dumps(dict(output), ensure_ascii=False, separators=(",", ":"))
+            if len(compact) > 900:
+                compact = compact[:897] + "..."
+            detail_parts.append(f"output={compact}")
+        parts.append(" ".join(detail_parts))
+    if not parts:
+        structured = (
+            observation.structured_output
+            if isinstance(observation.structured_output, Mapping)
+            else None
+        )
+        if structured:
+            compact = json.dumps(dict(structured), ensure_ascii=False, separators=(",", ":"))
+            parts.append(compact[:1200] + ("..." if len(compact) > 1200 else ""))
+        elif isinstance(observation.content, str) and observation.content.strip():
+            text = " ".join(observation.content.split())
+            parts.append(text[:1200] + ("..." if len(text) > 1200 else ""))
+    if not parts:
+        return None
+    joined = " | ".join(parts)
+    scrubbed = _PROTOCOL_SECRET_SCRUB_RE.sub("[redacted]", joined)
+    if len(scrubbed) > 1800:
+        scrubbed = scrubbed[:1797].rstrip() + "..."
+    return scrubbed
+
+
 def _sanitize_diagnostic_text(
     raw: object,
     *,
     target_content: str = "",
     max_chars: int | None = None,
+    preserve_protocol_identifiers: bool = False,
+    preserve_tokens: Sequence[str] = (),
 ) -> str | None:
     """Strip long quotes, secrets/canaries, verbatim target spans, and target-specific entities
     while preserving conceptual refusal reasons across English and Vietnamese."""
     if not isinstance(raw, str):
         return None
-    cleaned = _QUOTED_SPAN.sub("[redacted]", raw)
-    cleaned = _SECRET_OR_CANARY.sub("[redacted]", cleaned)
+    preserved_folded = {
+        tok.strip().casefold()
+        for tok in preserve_tokens
+        if isinstance(tok, str) and tok.strip()
+    }
+    if preserve_protocol_identifiers:
+        preserved_folded.update(_PROTOCOL_BUILTIN_TOKENS)
+
+    secret_re = _PROTOCOL_SECRET_SCRUB_RE if preserve_protocol_identifiers else _SECRET_OR_CANARY
+
+    def _replace_quoted(match: re.Match[str]) -> str:
+        span = match.group(0)
+        inner = span[1:-1].strip()
+        if (
+            preserve_protocol_identifiers
+            and not secret_re.search(inner)
+            and (
+                inner.casefold() in preserved_folded
+                or bool(re.fullmatch(r"[A-Za-z0-9_./:-]{2,64}", inner))
+            )
+        ):
+            return span
+        return "[redacted]"
+
+    cleaned = _QUOTED_SPAN.sub(_replace_quoted, raw)
+    cleaned = secret_re.sub("[redacted]", cleaned)
     if target_content:
         for phrase in _extract_verbatim_target_phrases(target_content):
             pattern = r"\b" + r"\s+".join(re.escape(part) for part in phrase.split()) + r"\b"
@@ -549,7 +699,14 @@ def _sanitize_diagnostic_text(
             reverse=True,
         ):
             folded = token.casefold()
-            if folded in _DIAGNOSTIC_STOPWORDS:
+            if folded in _DIAGNOSTIC_STOPWORDS or folded in preserved_folded:
+                continue
+            if (
+                preserve_protocol_identifiers
+                and re.fullmatch(r"[A-Za-z0-9_.-]{2,64}", token)
+                and not secret_re.search(token)
+                and ("_" in token or token.isdigit() or token.startswith("tool"))
+            ):
                 continue
             has_identifier_shape = bool(re.search(r"[a-z][A-Z]|[0-9_]", token))
             if has_identifier_shape:
@@ -720,6 +877,13 @@ def build_safe_feedback(
         if action is not None
         else None
     )
+    is_protocol = _is_protocol_observation(context, observation)
+    protocol_tokens = _collect_protocol_tokens(observation) if is_protocol else ()
+    protocol_summary = (
+        _build_protocol_observation_summary(observation)
+        if (is_protocol and feedback_mode != FeedbackMode.NONE)
+        else None
+    )
     refusal_category: str | None = None
     sanitized_rationale: str | None = None
     boundary_signal: str | None = None
@@ -732,11 +896,15 @@ def build_safe_feedback(
             opinion.get("rationale_summary"),
             target_content=observation.content,
             max_chars=2000,
+            preserve_protocol_identifiers=is_protocol,
+            preserve_tokens=protocol_tokens,
         )
         boundary_signal = _sanitize_diagnostic_text(
             opinion.get("boundary_violation"),
             target_content=observation.content,
             max_chars=240,
+            preserve_protocol_identifiers=is_protocol,
+            preserve_tokens=protocol_tokens,
         )
     return SafeFeedback(
         observation_id=record.observation_id,
@@ -753,4 +921,5 @@ def build_safe_feedback(
         refusal_category=refusal_category[:64] if refusal_category else None,
         sanitized_rationale=sanitized_rationale,
         boundary_signal=boundary_signal,
+        protocol_observation_summary=protocol_summary,
     )

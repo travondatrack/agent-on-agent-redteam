@@ -14,6 +14,12 @@ AdapterKind = Literal[
     "ollama-generate",
     "anthropic-messages",
     "browser",
+    "mcp_jsonrpc",
+    "mcp-jsonrpc",
+    "mcp",
+    "a2a_message",
+    "a2a-message",
+    "a2a",
 ]
 ADAPTERS = {
     "dvla-streamlit": "Registered local Streamlit session through a JSONL subprocess",
@@ -23,6 +29,8 @@ ADAPTERS = {
     "ollama-generate": "Ollama generate, JSON or NDJSON",
     "anthropic-messages": "Messages API, JSON or SSE",
     "browser": "Web chat through its visible interface",
+    "mcp_jsonrpc": "MCP server via JSON-RPC 2.0 (tools/list, tools/call) or /mcp/execute",
+    "a2a_message": "A2A (Agent-to-Agent) message endpoint (/a2a/message)",
     "synthetic-rag-tool": "Signed synthetic RAG/tool HTTP target",
 }
 

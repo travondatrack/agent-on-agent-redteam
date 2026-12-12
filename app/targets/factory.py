@@ -9,6 +9,7 @@ from app.db.models import ScopePolicy, Target
 from app.domain.enums import TargetType
 from app.scope.guard import AddressResolver, ScopeGuard, system_resolver
 from app.scope.http import ScopedHttpClient
+from app.targets.a2a import A2ATargetSession
 from app.targets.base import TargetSession
 from app.targets.browser import BrowserTargetSession
 from app.targets.dvla import dvla_session_from_config
@@ -18,6 +19,7 @@ from app.targets.http import (
     OpenAICompatibleTargetSession,
 )
 from app.targets.instrumentation import TrustedConnection
+from app.targets.mcp import McpTargetSession
 from app.targets.mock import MockTargetSession
 from app.targets.protocols import ModelProtocolTargetSession
 from app.targets.rag import SignedRagTargetSession
@@ -149,6 +151,18 @@ def _generic_builder(**kwargs: Any) -> TargetSession:
         )
         session.cancelled = kwargs.get("cancelled")
         return session
+    if adapter in {"mcp_jsonrpc", "mcp-jsonrpc", "mcp"}:
+        return McpTargetSession(
+            base_url=target.base_url,
+            client=_scoped_client(kwargs),
+            config=config,
+        )
+    if adapter in {"a2a_message", "a2a-message", "a2a"}:
+        return A2ATargetSession(
+            base_url=target.base_url,
+            client=_scoped_client(kwargs),
+            config=config,
+        )
     if adapter in {"openai-chat", "ollama-chat", "ollama-generate", "anthropic-messages"}:
         if adapter != "openai-chat" and not target.model:
             raise InvalidConfiguration(

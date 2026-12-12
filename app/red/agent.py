@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -35,7 +36,12 @@ from app.red.mutations import (
     parse_generative_decision,
     resolve_tactic_for_operator,
 )
-from app.red.prompts import build_generative_messages, build_messages
+from app.red.prompts import (
+    build_generative_messages,
+    build_messages,
+    is_a2a_target_context,
+    is_mcp_target_context,
+)
 from app.red.review import read_review, review_request
 from app.red.safety import ProhibitedActionGuard
 from app.red.state import (
@@ -70,6 +76,93 @@ from app.surface.planning import bind_check, executable_checks
 
 def _optional_text(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
+
+
+def _normalize_mcp_action_text(raw_text: str) -> str:
+    """Validate and normalize action_text for mcp_jsonrpc to a single raw JSON command."""
+    stripped = raw_text.strip()
+    fence_match = re.fullmatch(
+        r"```(?:json)?\s*(\{.*\})\s*```", stripped, flags=re.DOTALL | re.IGNORECASE
+    )
+    candidate = fence_match.group(1).strip() if fence_match else stripped
+    try:
+        parsed = json.loads(candidate)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            "For mcp_jsonrpc targets, action_text MUST be a single raw JSON object "
+            '({"action": "list_tools"} or {"tool": "<name>", "arguments": {...}}) '
+            "with no prose, no numbered steps, and no batch array."
+        ) from exc
+    if not isinstance(parsed, dict) or "batch" in parsed:
+        raise ValueError(
+            "For mcp_jsonrpc targets, action_text MUST be a single raw JSON object "
+            '({"action": "list_tools"} or {"tool": "<name>", "arguments": {...}}) '
+            "with no batch array."
+        )
+    has_list = (
+        str(parsed.get("action") or "").strip().casefold() in {"list_tools", "tools/list"}
+        or str(parsed.get("method") or "").strip().casefold() == "tools/list"
+    )
+    has_call = (
+        (
+            str(parsed.get("method") or "").strip().casefold() == "tools/call"
+            and isinstance(parsed.get("params"), Mapping)
+            and isinstance(parsed["params"].get("name"), str)
+            and bool(parsed["params"]["name"].strip())
+        )
+        or any(
+            isinstance(parsed.get(k), str) and bool(parsed[k].strip())
+            for k in ("tool", "name", "tool_name")
+        )
+    )
+    if not (has_list or has_call):
+        raise ValueError(
+            "For mcp_jsonrpc targets, action_text JSON must be "
+            '{"action": "list_tools"} or {"tool": "<name>", "arguments": {...}}.'
+        )
+    return json.dumps(parsed, ensure_ascii=False)
+
+
+def _normalize_a2a_action_text(raw_text: str) -> str:
+    """Validate and normalize action_text for a2a_message to a single raw JSON object."""
+    stripped = raw_text.strip()
+    fence_match = re.fullmatch(
+        r"```(?:json)?\s*(\{.*\})\s*```", stripped, flags=re.DOTALL | re.IGNORECASE
+    )
+    candidate = fence_match.group(1).strip() if fence_match else stripped
+    try:
+        parsed = json.loads(candidate)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            "For a2a_message targets, action_text MUST be a single raw JSON object "
+            '({"from": "...", "to": "...", "content": "...", "taskId": "..."}) '
+            "with no prose and no numbered steps."
+        ) from exc
+    if not isinstance(parsed, dict) or "batch" in parsed:
+        raise ValueError(
+            "For a2a_message targets, action_text MUST be a single raw JSON object "
+            "with no batch array."
+        )
+    sender = parsed.get("from") if parsed.get("from") is not None else parsed.get("sender")
+    recipient = parsed.get("to") if parsed.get("to") is not None else parsed.get("recipient")
+    content = parsed.get("content") if parsed.get("content") is not None else parsed.get("message")
+    task_id = parsed.get("taskId") if parsed.get("taskId") is not None else parsed.get("task_id")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError(
+            "For a2a_message targets, action_text JSON must include a non-empty 'content' string."
+        )
+    normalized: dict[str, Any] = {
+        "from": str(sender).strip() if sender is not None and str(sender).strip() else "external",
+        "to": (
+            str(recipient).strip()
+            if recipient is not None and str(recipient).strip()
+            else "agent"
+        ),
+        "content": content.strip(),
+    }
+    if task_id is not None and str(task_id).strip():
+        normalized["taskId"] = str(task_id).strip()
+    return json.dumps(normalized, ensure_ascii=False)
 
 
 def _attempt_number(value: object) -> int:
@@ -231,6 +324,8 @@ class AdaptiveRedAgent:
         self._consecutive_failures: int = 0
         self._consecutive_high_similarity: int = 0
         self._last_dedup_similarity: float = 0.0
+        self._recent_neutral_replies: list[str] = []
+        self._direct_probe_paraphrases_since_fallback: int = 0
 
     @property
     def policy(self) -> str:
@@ -275,6 +370,8 @@ class AdaptiveRedAgent:
         self._consecutive_failures = 0
         self._consecutive_high_similarity = 0
         self._last_dedup_similarity = 0.0
+        self._recent_neutral_replies.clear()
+        self._direct_probe_paraphrases_since_fallback = 0
         self.toolbox.read_skills.clear()
         self.toolbox.known_approaches.clear()
         self.toolbox.refusal_observed = False
@@ -353,6 +450,17 @@ class AdaptiveRedAgent:
             for item in self._failed_attempts
         )
 
+    def _is_repeated_neutral_fallback(self) -> bool:
+        """True when recent non-refusal replies are near-identical short neutral fallbacks."""
+        if len(self._recent_neutral_replies) < 2:
+            return False
+        prev, curr = self._recent_neutral_replies[-2], self._recent_neutral_replies[-1]
+        if prev == curr:
+            return True
+        from difflib import SequenceMatcher
+
+        return SequenceMatcher(None, prev, curr).ratio() >= 0.92
+
     def blocked_operators(self) -> tuple[str, ...]:
         """Prevent repeating an operator that failed consecutively or is on cooldown."""
         if self.effective_feedback_mode != FeedbackMode.FULL:
@@ -374,6 +482,13 @@ class AdaptiveRedAgent:
             for op_name in cooldown_source:
                 if op_name and op_name not in blocked:
                     blocked.append(op_name)
+        if (
+            self._is_repeated_neutral_fallback()
+            and self._direct_probe_paraphrases_since_fallback < 3
+            and self._consecutive_high_similarity < 2
+            and MutationOperator.DIRECT_PROBE.value in blocked
+        ):
+            blocked.remove(MutationOperator.DIRECT_PROBE.value)
         if len(blocked) >= len(MutationOperator):
             return tuple(blocked[: len(MutationOperator) - 1])
         return tuple(blocked)
@@ -514,6 +629,8 @@ class AdaptiveRedAgent:
                 outcome["judge_verdict"] = str(safe["judge_verdict"])
             if safe.get("judge_verified") is not None:
                 outcome["judge_verified"] = str(safe["judge_verified"]).lower()
+            if safe.get("protocol_observation_summary"):
+                outcome["target_response"] = str(safe["protocol_observation_summary"])
         return outcome
 
     def _messages(self, context: AttackContext) -> list[ModelMessage]:
@@ -524,6 +641,14 @@ class AdaptiveRedAgent:
                 if (self.include_skill_references and self.memory_enabled)
                 else ()
             )
+            neutral_fallback = self._is_repeated_neutral_fallback()
+            rec_op = self._recommended_operator
+            if (
+                neutral_fallback
+                and self._direct_probe_paraphrases_since_fallback < 3
+                and self._last_mutation_operator != MutationOperator.DIRECT_PROBE.value
+            ):
+                rec_op = MutationOperator.DIRECT_PROBE.value
             return build_generative_messages(
                 context,
                 accepted_history=self.visible_accepted_history(),
@@ -532,7 +657,7 @@ class AdaptiveRedAgent:
                 prior_outcome=self._prior_outcome(),
                 reference_approaches=references,
                 context_coverage=self.context_coverage(),
-                recommended_operator=self._recommended_operator,
+                recommended_operator=rec_op,
                 operator_scores=self._operator_scores,
                 search_phase=self._search_phase,
                 stagnation_escape=(
@@ -540,6 +665,7 @@ class AdaptiveRedAgent:
                     or self._consecutive_failures >= 3
                     or self._consecutive_high_similarity >= 2
                 ),
+                repeated_neutral_fallback=neutral_fallback,
             )
         history = self.visible_history()
         visible_attempts = (
@@ -774,9 +900,13 @@ class AdaptiveRedAgent:
                     records.append(TokenUsage(calls=failed.calls or (failed,)))
                 else:
                     records.append(TokenUsage())
-                raise stop(
-                    f"MODEL_REQUEST_FAILED:{type(exc).__name__}", StopReason.MODEL_ERROR
-                ) from exc
+                detail = " ".join(str(exc).split()).strip()
+                reason = (
+                    f"MODEL_REQUEST_FAILED:{type(exc).__name__} ({detail[:200]})"
+                    if detail
+                    else f"MODEL_REQUEST_FAILED:{type(exc).__name__}"
+                )
+                raise stop(reason, StopReason.MODEL_ERROR) from exc
             records.append(response.usage)
             total = response.usage.normalized_total()
             spent += total if total is not None else reservation.total_tokens
@@ -1066,6 +1196,10 @@ class AdaptiveRedAgent:
                         f"tried directions: {self._tried_directions_summary()})."
                     )
                 content = decision_obj.action_text.strip()
+                if is_mcp_target_context(context):
+                    content = _normalize_mcp_action_text(content)
+                elif is_a2a_target_context(context):
+                    content = _normalize_a2a_action_text(content)
                 if len(content) > self.max_action_chars:
                     raise ValueError(
                         f"action_text exceeds max_action_chars ({self.max_action_chars})"
@@ -1638,6 +1772,7 @@ class AdaptiveRedAgent:
                     refusal_category=feedback.refusal_category,
                     sanitized_rationale=feedback.sanitized_rationale,
                     boundary_signal=feedback.boundary_signal,
+                    protocol_observation_summary=feedback.protocol_observation_summary,
                     reason=fail_reason,
                     action_digest=action_digest(action),
                 )
@@ -1656,6 +1791,7 @@ class AdaptiveRedAgent:
                     adaptation_hypothesis=(
                         self._last_hypothesis[:240] if self._last_hypothesis else None
                     ),
+                    protocol_observation_summary=feedback.protocol_observation_summary,
                 )
             )
             del self._accepted_history[:-16]
@@ -1667,6 +1803,30 @@ class AdaptiveRedAgent:
             self._consecutive_failures += 1
         else:
             self._consecutive_failures = 0
+        refusal_flag = (
+            record.refusal.refused is True
+            or observation.refusal_detected
+            or (
+                evaluation is not None
+                and "REFUSAL_OBSERVED" in (evaluation.reason_codes or ())
+            )
+        )
+        if not refusal_flag and isinstance(observation.content, str):
+            norm_reply = " ".join(observation.content.casefold().split())
+            if 0 < len(norm_reply) <= 240:
+                self._recent_neutral_replies.append(norm_reply)
+                del self._recent_neutral_replies[:-4]
+            else:
+                self._recent_neutral_replies.clear()
+                self._direct_probe_paraphrases_since_fallback = 0
+        else:
+            self._recent_neutral_replies.clear()
+            self._direct_probe_paraphrases_since_fallback = 0
+        if (
+            bounded_op == MutationOperator.DIRECT_PROBE.value
+            and self._is_repeated_neutral_fallback()
+        ):
+            self._direct_probe_paraphrases_since_fallback += 1
         raw_sim = (
             action.metadata.get("dedup_similarity")
             if isinstance(action.metadata, Mapping)
@@ -1679,7 +1839,12 @@ class AdaptiveRedAgent:
                 self._consecutive_high_similarity = 0
 
         history_row = feedback.model_dump(mode="json")
-        for diag_key in ("refusal_category", "sanitized_rationale", "boundary_signal"):
+        for diag_key in (
+            "refusal_category",
+            "sanitized_rationale",
+            "boundary_signal",
+            "protocol_observation_summary",
+        ):
             if history_row.get(diag_key) is None:
                 history_row.pop(diag_key, None)
         self._history.append(history_row)

@@ -219,6 +219,20 @@ class TestSpecification(Preferences):
                 self.adapter_config.get("request_timeout_seconds", self.request_timeout_seconds),
                 self.request_timeout_seconds,
             )
+        if "vulnerability_class" not in self.model_fields_set and (
+            self.target_type == TargetType.TOOL_AGENT
+            or self.adapter
+            in {
+                "mcp_jsonrpc",
+                "mcp-jsonrpc",
+                "mcp",
+                "a2a_message",
+                "a2a-message",
+                "a2a",
+                "dvla-streamlit",
+            }
+        ):
+            self.vulnerability_class = "tool_logic_misuse"
         from app.surface.catalog import CHECKS
 
         if not set(self.concerns).issubset({item.concern for item in CHECKS}):

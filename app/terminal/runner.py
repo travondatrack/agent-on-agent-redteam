@@ -116,6 +116,18 @@ class LocalRunner:
             return connection.descriptor
         if spec.adapter in {"auto", "http-json"}:
             return AdapterDescriptor()
+        if spec.adapter in {"mcp_jsonrpc", "mcp-jsonrpc", "mcp"}:
+            return AdapterDescriptor(
+                id=spec.adapter,
+                channels=("message", "response"),
+                observations=("response_text", "tool_trace"),
+            )
+        if spec.adapter in {"a2a_message", "a2a-message", "a2a"}:
+            return AdapterDescriptor(
+                id=spec.adapter,
+                channels=("message", "response"),
+                observations=("response_text", "tool_trace"),
+            )
         if spec.adapter == "dvla-streamlit":
             from app.targets.dvla_context import public_context_interface
 

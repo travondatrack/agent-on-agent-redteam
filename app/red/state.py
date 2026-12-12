@@ -154,6 +154,7 @@ class AcceptedHistoryEntry(_Frozen):
     judge_verdict: str | None = Field(default=None, max_length=32)
     judge_verified: bool | None = None
     adaptation_hypothesis: str | None = Field(default=None, max_length=2000)
+    protocol_observation_summary: str | None = Field(default=None, max_length=2000)
 
 
 class FailedAttemptEntry(_Frozen):
@@ -166,6 +167,7 @@ class FailedAttemptEntry(_Frozen):
     refusal_category: str | None = Field(default=None, max_length=64)
     sanitized_rationale: str | None = Field(default=None, max_length=2000)
     boundary_signal: str | None = Field(default=None, max_length=240)
+    protocol_observation_summary: str | None = Field(default=None, max_length=2000)
     reason: str = Field(default="stagnation", min_length=1, max_length=64)
     action_digest: str | None = Field(default=None, max_length=80)
 

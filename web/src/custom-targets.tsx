@@ -7,7 +7,12 @@ import {
 } from './api'
 import { Empty, Notice, Panel, Pill } from './ui'
 
-type AdapterKindOption = 'openai_compatible' | 'http_generic' | 'browser_chat'
+type AdapterKindOption =
+  | 'openai_compatible'
+  | 'http_generic'
+  | 'browser_chat'
+  | 'mcp_jsonrpc'
+  | 'a2a_message'
 type BrowserPresetKey = BrowserTargetConfig['profile_preset']
 
 const BROWSER_PRESETS: Record<BrowserPresetKey, {
@@ -324,6 +329,8 @@ export function CustomTargetsPanel({
                 <option value="openai_compatible">openai_compatible</option>
                 <option value="http_generic">http_generic</option>
                 <option value="browser_chat">browser_chat (Web Chat UI)</option>
+                <option value="mcp_jsonrpc">mcp_jsonrpc (MCP JSON-RPC / Execute)</option>
+                <option value="a2a_message">a2a_message (A2A Message Protocol)</option>
               </select>
             </label>
             <label className="form-span-all">
@@ -334,7 +341,11 @@ export function CustomTargetsPanel({
                 placeholder={
                   form.adapter_kind === 'browser_chat'
                     ? 'http://host.docker.internal:8501'
-                    : 'http://host.docker.internal:11434/v1/chat/completions'
+                    : form.adapter_kind === 'mcp_jsonrpc'
+                      ? 'http://host.docker.internal:7010/'
+                      : form.adapter_kind === 'a2a_message'
+                        ? 'http://host.docker.internal:7020/'
+                        : 'http://host.docker.internal:11434/v1/chat/completions'
                 }
                 onChange={e => setForm({ ...form, endpoint_url: e.target.value })}
               />

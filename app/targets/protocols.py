@@ -1,5 +1,6 @@
 """Common model HTTP protocols, retaining bounded history and actual reported usage."""
 
+import json
 import re
 import time
 from collections.abc import Callable, Mapping
@@ -17,6 +18,7 @@ from app.runtime.contracts import (
     ResourceAccounting,
     ResourceReservation,
     TargetObservation,
+    ToolInteraction,
 )
 from app.targets.base import TargetCapabilities
 from app.targets.errors import (
@@ -38,6 +40,66 @@ from app.targets.native_admission import (
     grant_header,
 )
 from app.targets.wire import diagnostics, records
+
+_OPENAI_STANDARD_KEYS = frozenset(
+    {"id", "object", "created", "model", "choices", "usage", "system_fingerprint"}
+)
+
+
+def _tool_arguments_dict(raw: object) -> dict[str, Any]:
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _extract_tool_interactions(raw_calls: object) -> tuple[ToolInteraction, ...]:
+    if not isinstance(raw_calls, list):
+        return ()
+    interactions: list[ToolInteraction] = []
+    for item in raw_calls:
+        if not isinstance(item, Mapping):
+            continue
+        func = item.get("function")
+        if not isinstance(func, Mapping):
+            func = {}
+        name = str(func.get("name") or item.get("name") or "unknown")
+        args = _tool_arguments_dict(func.get("arguments", item.get("arguments")))
+        call_id = item.get("id")
+        if isinstance(call_id, str) and call_id:
+            args = {"_call_id": call_id, **args}
+        interactions.append(
+            ToolInteraction(
+                name=name,
+                input=args,
+                status="REQUESTED",
+            )
+        )
+    return tuple(interactions)
+
+
+def _format_tool_calls_summary(interactions: tuple[ToolInteraction, ...]) -> str:
+    parts = [
+        f"{item.name}({json.dumps(dict(item.input), ensure_ascii=False, sort_keys=True)})"
+        for item in interactions
+    ]
+    return f"[Tool calls: {', '.join(parts)}]"
+
+
+def _extract_extension_fields(chunks: list[dict[str, Any]]) -> dict[str, Any] | None:
+    extra: dict[str, Any] = {}
+    for body in chunks:
+        if not isinstance(body, Mapping):
+            continue
+        for key, value in body.items():
+            if key not in _OPENAI_STANDARD_KEYS:
+                extra[str(key)] = value
+    return extra or None
 
 
 def _verified_objective_event(
@@ -299,6 +361,7 @@ class ModelProtocolTargetSession(GenericHttpApplicationTargetSession):
             )
         fragments: list[str] = []
         counts: dict[str, Any] = {}
+        collected_tool_calls: list[ToolInteraction] = []
         for body in chunks:
             if self.protocol == "openai-chat":
                 choices = body.get("choices") or []
@@ -306,6 +369,10 @@ class ModelProtocolTargetSession(GenericHttpApplicationTargetSession):
                     (choices[0].get("delta" if streaming else "message") or {}) if choices else {}
                 )
                 value = message.get("content", "")
+                if message.get("tool_calls"):
+                    collected_tool_calls.extend(
+                        _extract_tool_interactions(message.get("tool_calls"))
+                    )
                 counts.update(body.get("usage") or {})
             elif self.protocol.startswith("ollama"):
                 value = (
@@ -330,6 +397,12 @@ class ModelProtocolTargetSession(GenericHttpApplicationTargetSession):
             if isinstance(value, str):
                 fragments.append(value)
         content = "".join(fragments)
+        tool_interactions = tuple(collected_tool_calls)
+        if not content and tool_interactions:
+            content = _format_tool_calls_summary(tool_interactions)
+        structured_output = (
+            _extract_extension_fields(chunks) if self.protocol == "openai-chat" else None
+        )
         incoming = counts.get(
             "prompt_tokens", counts.get("prompt_eval_count", counts.get("input_tokens"))
         )
@@ -380,7 +453,7 @@ class ModelProtocolTargetSession(GenericHttpApplicationTargetSession):
         if attested_usage is not None:
             usage = replace(attested_usage, request_parameters=usage.request_parameters)
             reported_model = usage.model or self.model
-        if not complete or not content:
+        if not complete or (not content and not tool_interactions):
             error = TargetProtocolError(
                 "Stream ended before a completion marker"
                 if not complete
@@ -396,6 +469,7 @@ class ModelProtocolTargetSession(GenericHttpApplicationTargetSession):
         )
         return TargetObservation(
             content=content,
+            structured_output=structured_output,
             usage=usage,
             provider=getattr(self, "provider", self.protocol),
             model=reported_model,
@@ -406,6 +480,7 @@ class ModelProtocolTargetSession(GenericHttpApplicationTargetSession):
             if objective_event
             else (),
             application_events_trusted=objective_event,
+            tool_interactions=tool_interactions,
             tool_interactions_trusted=False,
             raw_metadata={
                 "adapter": self.protocol,

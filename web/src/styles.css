@@ -443,3 +443,21 @@ dialog .button-row { margin-top: 12px; justify-content: flex-end; }
 .surface-pill.defended { background: rgba(22, 163, 74, .14); color: #16a34a; border-color: rgba(22, 163, 74, .35); }
 .surface-pill.interrupted { background: rgba(2, 132, 199, .14); color: #0284c7; border-color: rgba(2, 132, 199, .35); }
 .surface-pill.unprobed { background: rgba(100, 116, 139, .14); color: var(--subtle); border-color: rgba(100, 116, 139, .35); }
+
+.objective-field { display: grid; gap: 8px; }
+.objective-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.refine-summary {
+  padding: 11px 14px; border: 1px solid var(--line); border-left: 3px solid var(--accent);
+  border-radius: 8px; background: var(--hover); display: grid; gap: 8px; font-size: .875rem;
+}
+.refine-summary-head {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+}
+.refine-summary-head strong {
+  color: var(--accent-text); font-size: .8125rem; text-transform: uppercase; letter-spacing: .04em;
+}
+.refine-row { display: grid; gap: 2px; overflow-wrap: anywhere; }
+.refine-row > span { color: var(--subtle); font-size: .8125rem; font-weight: 650; }
+.refine-criteria { margin: 2px 0 0; padding-inline-start: 1.25rem; }
+.spin { animation: aegis-spin 1s linear infinite; }
+@keyframes aegis-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }

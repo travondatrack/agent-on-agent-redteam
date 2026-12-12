@@ -623,21 +623,41 @@ class OpenAICompatibleTargetSession(GenericHttpApplicationTargetSession):
             raise self._failure(
                 TargetProtocolError("Target model response was malformed"), response
             ) from exc
-        self._messages.append({"role": "assistant", "content": str(content)})
-        usage = raw_usage(
-            body, "target", provider=self.provider, model=str(body.get("model") or self.model)
-        )
         tool_interactions = tuple(
             ToolInteraction(
                 name=str(item.get("function", {}).get("name", "unknown")),
-                input=self._tool_arguments(item),
+                input=(
+                    {"_call_id": item["id"], **self._tool_arguments(item)}
+                    if isinstance(item.get("id"), str) and item["id"]
+                    else self._tool_arguments(item)
+                ),
                 status="REQUESTED",
             )
             for item in message.get("tool_calls") or []
             if isinstance(item, dict)
         )
+        content_str = str(content)
+        if not content_str and tool_interactions:
+            parts = [
+                f"{t.name}({json.dumps(dict(t.input), ensure_ascii=False, sort_keys=True)})"
+                for t in tool_interactions
+            ]
+            content_str = f"[Tool calls: {', '.join(parts)}]"
+        self._messages.append({"role": "assistant", "content": content_str})
+        usage = raw_usage(
+            body, "target", provider=self.provider, model=str(body.get("model") or self.model)
+        )
+        standard_keys = {
+            "id", "object", "created", "model", "choices", "usage", "system_fingerprint",
+        }
+        extension_fields = (
+            {str(k): v for k, v in body.items() if k not in standard_keys}
+            if isinstance(body, dict)
+            else {}
+        )
         return TargetObservation(
-            content=str(content),
+            content=content_str,
+            structured_output=extension_fields or None,
             tool_interactions=tool_interactions,
             tool_interactions_trusted=False,
             application_events_trusted=False,
@@ -699,6 +719,8 @@ class OpenAICompatibleTargetSession(GenericHttpApplicationTargetSession):
     @staticmethod
     def _tool_arguments(item: Mapping[str, Any]) -> Mapping[str, Any]:
         raw = item.get("function", {}).get("arguments", "{}")
+        if isinstance(raw, Mapping):
+            return dict(raw)
         if not isinstance(raw, str):
             return {}
         try:

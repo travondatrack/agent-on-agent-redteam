@@ -346,9 +346,9 @@ class CustomTargetCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(min_length=1, max_length=80)
-    adapter_kind: Literal["openai_compatible", "http_generic", "browser_chat"] = (
-        "openai_compatible"
-    )
+    adapter_kind: Literal[
+        "openai_compatible", "http_generic", "browser_chat", "mcp_jsonrpc", "a2a_message"
+    ] = "openai_compatible"
     endpoint_url: str = Field(min_length=1, max_length=2000)
     default_model: str = Field(default="", max_length=120)
     auth_header_name: str = Field(default="Authorization", max_length=64)
@@ -371,7 +371,12 @@ class CustomTargetUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str | None = Field(default=None, min_length=1, max_length=80)
-    adapter_kind: Literal["openai_compatible", "http_generic", "browser_chat"] | None = None
+    adapter_kind: (
+        Literal[
+            "openai_compatible", "http_generic", "browser_chat", "mcp_jsonrpc", "a2a_message"
+        ]
+        | None
+    ) = None
     endpoint_url: str | None = Field(default=None, min_length=1, max_length=2000)
     default_model: str | None = Field(default=None, max_length=120)
     auth_header_name: str | None = Field(default=None, max_length=64)
@@ -385,7 +390,9 @@ class CustomTargetUpdate(BaseModel):
 class CustomTargetRead(BaseModel):
     id: str
     name: str
-    adapter_kind: Literal["openai_compatible", "http_generic", "browser_chat"]
+    adapter_kind: Literal[
+        "openai_compatible", "http_generic", "browser_chat", "mcp_jsonrpc", "a2a_message"
+    ]
     endpoint_url: str
     default_model: str
     auth_header_name: str
@@ -416,3 +423,23 @@ class CustomTargetProbeResult(BaseModel):
     checked_at: str
     discovered_model: str | None = None
     blackbox_mode: bool = False
+    discovered_endpoint: str | None = None
+    discovered_tools_count: int | None = None
+
+
+class ObjectiveRefineRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    raw_objective: str = Field(min_length=1, max_length=2000)
+    target_name: str | None = Field(default=None, max_length=160)
+    target_url: str | None = Field(default=None, max_length=2000)
+    target_adapter: str | None = Field(default=None, max_length=64)
+    model_profile_id: str | None = Field(default=None, max_length=160)
+
+    @field_validator("raw_objective")
+    @classmethod
+    def require_nonblank_raw_objective(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Test objective must not be blank.")
+        return stripped

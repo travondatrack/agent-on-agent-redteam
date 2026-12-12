@@ -22,6 +22,7 @@ from app.api.errors import install_error_handlers
 from app.core.config import Settings, get_settings
 from app.core.errors import InvalidConfiguration, ResourceNotFound
 from app.model_clients import default_model_provider_registry
+from app.planner.objective_refiner import RefinedObjectiveSpec, refine_test_objective
 from app.schemas.evaluation import EvaluationCapabilitiesRead
 from app.schemas.judge_settings import JudgeSettings
 from app.schemas.session import Preferences
@@ -36,6 +37,7 @@ from web.contracts import (
     CustomTargetRead,
     CustomTargetUpdate,
     ModelRead,
+    ObjectiveRefineRequest,
     OverviewRead,
     ProfileName,
     ProfileRead,
@@ -260,6 +262,7 @@ def create_workbench(
             | set(JudgeSettings.model_fields)
             | set(LabMetadata.model_fields)
             | set(WebRunStartRequest.model_fields)
+            | set(ObjectiveRefineRequest.model_fields)
             | {"name", "title", "profile", "source_session_id"}
         )
         for entry in error.errors():
@@ -269,6 +272,8 @@ def create_workbench(
                 message = "Use a single line of 1 to 100 characters for the conversation title."
             elif kind == "value_error" and request.url.path == "/api/workbench/sessions":
                 message = "Choose one conversation preference source."
+            elif kind == "value_error" and request.url.path == "/api/workbench/refine-objective":
+                message = "Enter a non-empty test objective."
             elif kind == "value_error":
                 message = "Check the selected Judge model and the provider-call limits."
             elif kind == "string_pattern_mismatch":
@@ -378,6 +383,27 @@ def create_workbench(
             page_size=page_size,
             total=len(items),
             warnings=warnings,
+        )
+
+    @app.post("/api/workbench/refine-objective", response_model=RefinedObjectiveSpec)
+    def refine_objective(payload: ObjectiveRefineRequest):
+        effective_settings = configured.model_copy(
+            update={
+                "deepseek_api_key": (
+                    providers.stored.get("deepseek") or providers.environment.get("deepseek")
+                ),
+                "openai_api_key": (
+                    providers.stored.get("openai") or providers.environment.get("openai")
+                ),
+            }
+        )
+        return refine_test_objective(
+            raw_objective=payload.raw_objective,
+            target_name=payload.target_name,
+            target_url=payload.target_url,
+            target_adapter=payload.target_adapter,
+            model_profile_id=payload.model_profile_id,
+            settings=effective_settings,
         )
 
     @app.post("/api/workbench/runs/start", response_model=WebRunLiveRead, status_code=201)
