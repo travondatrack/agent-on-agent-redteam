@@ -301,13 +301,14 @@ def create_workbench(
 
     @app.get("/api/workbench/status", response_model=WorkspaceRead)
     def status():
-        _, warnings = history.catalog()
+        _, history_warnings = history.catalog()
+        workspace_warnings = [*history_warnings, *web_runs.workspace_warnings()]
         return WorkspaceRead(
-            status="degraded" if warnings else "ready",
+            status="degraded" if workspace_warnings else "ready",
             mode="demo" if demo else "historical",
             clean_research=clean_research,
             local_history=history.local is not None,
-            warnings=warnings,
+            warnings=workspace_warnings,
         )
 
     @app.get("/api/workbench/overview", response_model=OverviewRead)

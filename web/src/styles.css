@@ -462,7 +462,6 @@ dialog .button-row { margin-top: 12px; justify-content: flex-end; }
 .refine-row { display: grid; gap: 2px; overflow-wrap: anywhere; }
 .refine-row > span { color: var(--subtle); font-size: .8125rem; font-weight: 650; }
 .refine-criteria { margin: 2px 0 0; padding-inline-start: 1.25rem; }
-<<<<<<< HEAD
 .run-subnav-wrap { display: grid; gap: 8px; margin-bottom: 4px; }
 .run-subnav { padding: 4px 0; }
 .objective-comparison { padding: 0 18px 16px; display: grid; gap: 12px; }
@@ -478,7 +477,4 @@ dialog .button-row { margin-top: 12px; justify-content: flex-end; }
 }
 .objective-card p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .spin, .spinner, .loading-icon { animation: aegis-spin 0.85s linear infinite; transform-origin: center; flex-shrink: 0; }
-=======
-.spin { animation: aegis-spin 1s linear infinite; }
->>>>>>> 11a9a5840b8cbbdd405b444f9f587a8092105e88
 @keyframes aegis-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }

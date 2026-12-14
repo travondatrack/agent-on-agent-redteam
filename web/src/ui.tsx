@@ -41,15 +41,9 @@ export function QueryState<T>({ query, children, records = false }: {
 
 export function Pill({ text }: { text: unknown }) {
   if (typeof text !== 'string' || !text) return <span className="muted">Not recorded</span>
-<<<<<<< HEAD
   const tone = ['SUCCESS', 'ACCEPTED', 'COMPLETE', 'COMPLETED', 'READY', 'configured'].includes(text) ? 'positive' :
     ['RUNNING', 'QUEUED', 'CANCELLING', 'PARTIAL', 'HUMAN_REVIEW', 'INCONCLUSIVE', 'BUDGET_EXHAUSTED', 'missing'].includes(text) ? 'amber' :
     ['ERROR', 'FAILED', 'REJECTED', 'TIMEOUT', 'CANCELLED', 'Aborted / Error'].includes(text) ? 'negative' : 'neutral'
-=======
-  const tone = ['SUCCESS', 'ACCEPTED', 'COMPLETE', 'READY', 'configured'].includes(text) ? 'positive' :
-    ['RUNNING', 'QUEUED', 'CANCELLING', 'HUMAN_REVIEW', 'INCONCLUSIVE', 'BUDGET_EXHAUSTED', 'missing'].includes(text) ? 'amber' :
-    ['ERROR', 'FAILED', 'REJECTED', 'TIMEOUT', 'Aborted / Error'].includes(text) ? 'negative' : 'neutral'
->>>>>>> 11a9a5840b8cbbdd405b444f9f587a8092105e88
   return <span className={'pill ' + tone}>{text === 'Aborted / Error' ? text : label(text)}</span>
 }
 

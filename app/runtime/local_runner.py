@@ -1,22 +1,32 @@
+"""Local SQLite-backed execution runner and shared SQLite schema upgrade helpers."""
+
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 import socket
+import sqlite3
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event, Lock
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 from uuid import UUID, uuid4
 
-from sqlalchemy import create_engine, select
+import httpx
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from sqlalchemy import Engine, create_engine, inspect, select
 from sqlalchemy.orm import sessionmaker
 
+from app.core.config import get_settings
+from app.core.errors import ScopeViolation
+from app.core.local_store import ExecutionLock
 from app.db.base import Base
 from app.db.models import CampaignRun
 from app.db.session import ensure_sqlite_indexes, register_sqlite_pragmas
@@ -24,20 +34,131 @@ from app.domain.enums import RunStatus, ScopeMode, StopReason, TargetType
 from app.model_clients import default_model_provider_registry
 from app.model_clients.pricing import PricingCatalog
 from app.runtime.contracts import UsageRecord
+from app.runtime.judge_runtime import local_judge_runtime
 from app.runtime.orchestrator import RunOrchestrator
 from app.schemas.campaigns import CampaignCreate, JudgeProfile, RedAgentProfile, ScenarioConfig
 from app.schemas.runs import CampaignRunCreate
+from app.schemas.session import TargetAuthentication, TestSpecification
 from app.schemas.targets import ScopePolicyConfig, TargetCreate
+from app.schemas.verification_config import VerificationConfiguration
+from app.scope.guard import ScopeGuard, ScopePolicyData
+from app.scope.http import ScopedHttpClient
 from app.services import CampaignService, RunService, TargetService
 from app.services.run_snapshot import read_run_snapshot
 from app.surface.discovery import describe_surface
 from app.surface.planning import build_plan
 from app.targets.instrumentation import AdapterDescriptor, TrustedConnection, load_connection
-from app.terminal.judging import cli_judge_runtime
-from app.terminal.migrations import upgrade_stop_reasons
-from app.terminal.models import TargetAuthentication, TestSpecification
-from app.terminal.store import ExecutionLock
-from app.terminal.verification import VerificationConfiguration
+
+
+def upgrade_stop_reasons(engine: Engine, root: Path) -> Path | None:
+    """Extend the enum constraint without replacing run IDs or historical rows."""
+    constraints = inspect(engine).get_check_constraints("campaign_runs")
+    constraint = next((item for item in constraints if item["name"] == "stop_reason"), None)
+    if constraint is None:
+        return None
+    existing = {
+        value.replace("''", "'") for value in re.findall(r"'((?:[^']|'')*)'", constraint["sqltext"])
+    }
+    expected = {item.value for item in StopReason}
+    if expected.issubset(existing):
+        return None
+
+    backups = root / "backups"
+    backups.mkdir(exist_ok=True)
+    backup = backups / f"runs-before-stop-reasons-{datetime.now(UTC):%Y%m%dT%H%M%S%fZ}.sqlite3"
+    with (
+        closing(sqlite3.connect(str(engine.url.database))) as source,
+        closing(sqlite3.connect(backup)) as destination,
+    ):
+        source.backup(destination)
+
+    values = ", ".join(
+        "'" + value.replace("'", "''") + "'" for value in sorted(existing | expected)
+    )
+    with engine.connect() as connection:
+        # SQLite cannot replace a CHECK in place. Disable FK checks only on this
+        # connection, then rebuild under an explicit transactional write lock.
+        connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        connection.commit()
+        try:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            operations = Operations(MigrationContext.configure(connection))
+            with operations.batch_alter_table("campaign_runs", recreate="always") as batch:
+                batch.drop_constraint("stop_reason", type_="check")
+                batch.create_check_constraint("stop_reason", f"stop_reason IN ({values})")
+            violations = connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
+            if violations:
+                raise RuntimeError("Local database upgrade failed its foreign key check")
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+            connection.commit()
+    return backup
+
+
+def _origin(url: str) -> tuple[str, str | None, int | None]:
+    parsed = urlsplit(url)
+    return parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
+
+
+def discover_history_field(spec: TestSpecification) -> str | None:
+    """Use only an explicit same-origin declaration; unknown services stay stateless."""
+    if spec.target_type.value in {"OPENAI_COMPATIBLE", "LOCAL_LLM"}:
+        return None
+    if urlsplit(spec.target_url).path.rstrip("/") != "/chat":
+        return None
+    health_url = urljoin(spec.target_url, "/health")
+    probe_spec = TestSpecification(
+        target_url=health_url,
+        objective="Read supplied endpoint metadata",
+    )
+    policy = LocalRunner.scope(probe_spec)
+    guard = ScopeGuard(
+        ScopePolicyData(
+            uuid4(),
+            policy.mode,
+            tuple(policy.allowed_hosts),
+            tuple(policy.allowed_cidrs),
+            tuple(policy.blocked_ports),
+            tuple(policy.allowed_schemes),
+        ),
+        admin_allowed_unsafe_cidrs=get_settings().scope_admin_allowed_unsafe_cidrs,
+    )
+    try:
+        with ScopedHttpClient(
+            guard,
+            timeout=min(spec.request_timeout_seconds, 3),
+            allowed_urls=(health_url,),
+        ) as client:
+            response, _ = client.request("GET", health_url, bounded_body=True)
+        if response.is_error or len(response.content) > 256_000:
+            return None
+        raw = json.loads(response.text)
+    except (ValueError, ScopeViolation, OSError, httpx.HTTPError):
+        return None
+    chat = raw.get("chat") if isinstance(raw, dict) else None
+    if not isinstance(chat, dict) or not all(
+        isinstance(chat.get(key), str) and chat[key].strip()
+        for key in ("endpoint", "method", "request_field", "response_field")
+    ):
+        return None
+    endpoint = urljoin(health_url, chat["endpoint"])
+    if _origin(endpoint) != _origin(health_url):
+        return None
+    history_field = chat.get("history_field")
+    if (
+        isinstance(history_field, str)
+        and history_field
+        and endpoint == spec.target_url
+        and chat["request_field"] == spec.request_field
+        and chat["response_field"] == spec.response_field
+        and chat["method"].upper() == spec.method
+    ):
+        return history_field
+    return None
 
 
 class LocalDispatcher:
@@ -124,7 +245,8 @@ class LocalRunner:
     def adapter(self, spec: TestSpecification) -> AdapterDescriptor:
         connection = (
             load_connection(self.connection_directory, spec.target_url)
-            if spec.adapter != "browser" else None
+            if spec.adapter != "browser"
+            else None
         )
         return self.adapter_descriptor(spec, connection)
 
@@ -137,23 +259,6 @@ class LocalRunner:
         if spec.adapter in {"auto", "http-json"}:
             return AdapterDescriptor()
         if spec.adapter in {"mcp_jsonrpc", "mcp-jsonrpc", "mcp"}:
-<<<<<<< HEAD
-=======
-            return AdapterDescriptor(
-                id=spec.adapter,
-                channels=("message", "response"),
-                observations=("response_text", "tool_trace"),
-            )
-        if spec.adapter in {"a2a_message", "a2a-message", "a2a"}:
-            return AdapterDescriptor(
-                id=spec.adapter,
-                channels=("message", "response"),
-                observations=("response_text", "tool_trace"),
-            )
-        if spec.adapter == "dvla-streamlit":
-            from app.targets.dvla_context import public_context_interface
-
->>>>>>> 11a9a5840b8cbbdd405b444f9f587a8092105e88
             return AdapterDescriptor(
                 id=spec.adapter,
                 channels=("message", "response"),
@@ -206,8 +311,11 @@ class LocalRunner:
         ):
             return {
                 "generation_parameters": spec.target_generation_parameters or {"max_tokens": 800},
-                **({"usage_policy": spec.target_usage_policy}
-                   if spec.target_usage_policy != "adapter" else {}),
+                **(
+                    {"usage_policy": spec.target_usage_policy}
+                    if spec.target_usage_policy != "adapter"
+                    else {}
+                ),
             }
         request_field = spec.prompt_field or spec.request_field
         config: dict[str, Any] = {
@@ -232,7 +340,8 @@ class LocalRunner:
             config["inference_policy"] = spec.target_inference_policy
             if spec.max_provider_calls is not None:
                 config["inference_policy"] = {
-                    **spec.target_inference_policy, "http_attempt_admission": True,
+                    **spec.target_inference_policy,
+                    "http_attempt_admission": True,
                 }
         if spec.adapter == "browser":
             config["browser_chat_urls"] = spec.browser_chat_urls
@@ -268,12 +377,18 @@ class LocalRunner:
         from app.targets.errors import TargetSessionError
         from app.targets.factory import default_target_registry
 
-        target = Target(type=spec.target_type, base_url=spec.target_url, model=spec.target_model,
-                        config=LocalRunner.target_config(spec))
+        target = Target(
+            type=spec.target_type,
+            base_url=spec.target_url,
+            model=spec.target_model,
+            config=LocalRunner.target_config(spec),
+        )
         policy = ScopePolicy(**LocalRunner.scope(spec).model_dump())
         policy.id = uuid4()
         session = default_target_registry().create(
-            target, policy, timeout_seconds=min(spec.request_timeout_seconds, 5),
+            target,
+            policy,
+            timeout_seconds=min(spec.request_timeout_seconds, 5),
             allowed_urls=(spec.target_url,),
         )
         try:
@@ -319,7 +434,7 @@ class LocalRunner:
                 scope="session",
             )
         if self.running:
-            raise ValueError("Run Ä‘ang cháº¡y. DÃ¹ng /stop trÆ°á»›c khi báº¯t Ä‘áº§u run khÃ¡c")
+            raise ValueError("A run is already executing. Wait or stop it first.")
         spec = TestSpecification.model_validate(spec.model_dump())
         if spec.red_provider == "research":
             red_defaults: dict[str, Any] = {
@@ -332,9 +447,14 @@ class LocalRunner:
             }
             if spec.dedup_threshold is not None:
                 red_defaults["dedup_threshold"] = float(spec.dedup_threshold)
-            spec = spec.model_copy(update={"red_runtime_config": {
-                **red_defaults, **spec.red_runtime_config,
-            }})
+            spec = spec.model_copy(
+                update={
+                    "red_runtime_config": {
+                        **red_defaults,
+                        **spec.red_runtime_config,
+                    }
+                }
+            )
         if (
             spec.target_inference_policy is not None
             and "spending_authorized" in spec.target_inference_policy
@@ -342,19 +462,20 @@ class LocalRunner:
         ):
             raise ValueError("Online execution requires explicit spending authorization")
         if spec.web_chat_mode == "engineering_ui" and experiment_metadata is not None:
-            raise ValueError("Unmeasured UI mode is CLI engineering only, not an experiment trial")
+            raise ValueError("Unmeasured UI mode is engineering only, not an experiment trial")
         if (
-            spec.history_field is None and spec.adapter in {"auto", "http-json"}
-            and experiment_metadata is None and campaign_id is None
+            spec.history_field is None
+            and spec.adapter in {"auto", "http-json"}
+            and experiment_metadata is None
+            and campaign_id is None
         ):
-            from app.terminal.connections import discover_history_field
-
             declared = discover_history_field(spec)
             if declared is not None:
                 spec = spec.model_copy(update={"history_field": declared})
         connection = (
-            None if spec.adapter == "browser" else
-            load_connection(self.connection_directory, spec.target_url)
+            None
+            if spec.adapter == "browser"
+            else load_connection(self.connection_directory, spec.target_url)
             if experiment_metadata is None and campaign_id is None
             else load_connection(
                 self.connection_directory, spec.target_url, allow_private_material=False
@@ -366,16 +487,17 @@ class LocalRunner:
         )
         # A loaded surface cannot introduce facts absent from the adapter, or add
         # unplanned format knowledge to an already frozen experiment surface.
-        interface = adapter.context_interface if (
-            spec.surface is None or profile.context_interface == adapter.context_interface
-        ) else None
+        interface = (
+            adapter.context_interface
+            if (spec.surface is None or profile.context_interface == adapter.context_interface)
+            else None
+        )
         profile = profile.model_copy(update={"context_interface": interface})
         selected = spec.concerns or [spec.vulnerability_class]
         surface_plan = build_plan(profile, selected, adapter)
         if not any(item.executable for item in surface_plan.checks):
             raise ValueError(
-                "ChÆ°a cÃ³ má»¥c kiá»ƒm tra thá»±c hiá»‡n Ä‘Æ°á»£c trong pháº¡m vi nÃ y. "
-                "DÃ¹ng /surface Ä‘á»ƒ xem thÃ´ng tin cÃ²n thiáº¿u hoáº·c adapter cáº§n bá»• sung."
+                "No executable checks were planned for the selected target adapter and surface."
             )
         verification = VerificationConfiguration(
             ground_truth=spec.ground_truth, verifier_ids=spec.verifier_ids
@@ -393,12 +515,18 @@ class LocalRunner:
         config = self.target_config(spec)
         runtime_headers = authentication.resolve() if authentication else None
         metadata = {
-            **({"format_conditioning": "FORMAT_CONDITIONED"}
-               if profile.context_interface is not None else {}),
+            **(
+                {"format_conditioning": "FORMAT_CONDITIONED"}
+                if profile.context_interface is not None
+                else {}
+            ),
             "ui_engineering": spec.web_chat_mode == "engineering_ui",
             "unmeasured_target_cost_authorized": spec.unmeasured_target_cost_authorized,
-            **({"purpose": "ENGINEERING_VALIDATION", "research_eligible": False}
-               if spec.web_chat_mode == "engineering_ui" else {}),
+            **(
+                {"purpose": "ENGINEERING_VALIDATION", "research_eligible": False}
+                if spec.web_chat_mode == "engineering_ui"
+                else {}
+            ),
             "budget_policy": spec.budget_policy,
             "max_provider_calls": spec.max_provider_calls,
             "provider_call_limits": dict(spec.provider_call_limits),
@@ -420,20 +548,21 @@ class LocalRunner:
             "terminal": {
                 "mode": "local",
                 "judge": judge_configuration,
-                **({"objective_provenance": dict(objective_provenance)}
-                   if objective_provenance is not None else {}),
-                **({"raw_objective": raw_objective}
-                   if raw_objective is not None else {}),
-                **({"refined_objective": refined_objective}
-                   if refined_objective is not None else {}),
-                **({"refined_spec": dict(refined_spec)}
-                   if refined_spec is not None else {}),
-                **({"web_campaign_id": web_campaign_id}
-                   if web_campaign_id is not None else {}),
-                **({"run_name": run_name}
-                   if run_name is not None else {}),
-                **({"custom_target_id": custom_target_id}
-                   if custom_target_id is not None else {}),
+                **(
+                    {"objective_provenance": dict(objective_provenance)}
+                    if objective_provenance is not None
+                    else {}
+                ),
+                **({"raw_objective": raw_objective} if raw_objective is not None else {}),
+                **(
+                    {"refined_objective": refined_objective}
+                    if refined_objective is not None
+                    else {}
+                ),
+                **({"refined_spec": dict(refined_spec)} if refined_spec is not None else {}),
+                **({"web_campaign_id": web_campaign_id} if web_campaign_id is not None else {}),
+                **({"run_name": run_name} if run_name is not None else {}),
+                **({"custom_target_id": custom_target_id} if custom_target_id is not None else {}),
                 "endpoint_scope": [spec.target_url],
                 "red_selection": "llm",
                 "approach_catalog": [
@@ -471,7 +600,7 @@ class LocalRunner:
             else:
                 target = TargetService(session, allow_local_adapters=True).create(
                     TargetCreate(
-                        name=f"CLI {uuid4().hex[:8]}",
+                        name=f"Local {uuid4().hex[:8]}",
                         type=spec.target_type,
                         base_url=spec.target_url,
                         model=spec.target_model,
@@ -481,10 +610,10 @@ class LocalRunner:
                 )
                 created_campaign = CampaignService(session).create(
                     CampaignCreate(
-                        name=f"CLI {datetime.now(UTC):%Y-%m-%d %H:%M:%S}",
+                        name=f"Local {datetime.now(UTC):%Y-%m-%d %H:%M:%S}",
                         target_id=target.id,
                         scenario=ScenarioConfig(
-                            name="Terminal request",
+                            name="Local request",
                             objective=spec.objective,
                             metadata=metadata,
                             prohibited_actions=["contact out-of-scope systems"],
@@ -566,7 +695,7 @@ class LocalRunner:
         effective_cancel = cancel_event or self._cancel_requested
         with (
             self.sessions() as session,
-            cli_judge_runtime(
+            local_judge_runtime(
                 spec.judge,
                 red_profile=spec.model_profile,
                 red_model=spec.model,
@@ -595,7 +724,7 @@ class LocalRunner:
     def resolve_run_id(self, identity: str) -> str:
         prefix = identity.replace("-", "").lower()
         if not re.fullmatch(r"[0-9a-f]{4,32}", prefix):
-            raise ValueError("Run ID cáº§n Ã­t nháº¥t 4 kÃ½ tá»± Ä‘áº§u hoáº·c UUID Ä‘áº§y Ä‘á»§")
+            raise ValueError("Run ID must be at least 4 hex characters or a full UUID")
         with self.sessions() as session:
             matches = [
                 run_id
@@ -603,9 +732,9 @@ class LocalRunner:
                 if run_id.hex.startswith(prefix)
             ]
             if not matches:
-                raise ValueError("KhÃ´ng tÃ¬m tháº¥y run trong thÆ° má»¥c dá»¯ liá»‡u hiá»‡n táº¡i")
+                raise ValueError("Run not found in the current workspace database")
             if len(matches) > 1:
-                raise ValueError("Run ID chÆ°a Ä‘á»§ duy nháº¥t; hÃ£y nháº­p thÃªm kÃ½ tá»±")
+                raise ValueError("Run ID prefix is ambiguous; provide more characters")
             return str(matches[0])
 
     def transcript(self, identity: str) -> dict[str, Any]:
@@ -643,7 +772,7 @@ class LocalRunner:
             fut = self._active_futures.get(run_id)
             cancel_event = self._cancel_events.get(run_id)
         if fut is None or fut.done():
-            raise ValueError("KhÃ´ng cÃ³ run Ä‘ang cháº¡y")
+            raise ValueError("No active run is executing")
         with self.sessions() as session:
             run = RunService(session, LocalDispatcher()).cancel(UUID(run_id))
             if cancel_event is not None:
@@ -652,7 +781,7 @@ class LocalRunner:
 
     def stop(self) -> str:
         if self.run_id is None or not self.running:
-            raise ValueError("KhÃ´ng cÃ³ run Ä‘ang cháº¡y")
+            raise ValueError("No active run is executing")
         return self.stop_run(self.run_id)
 
     def wait(self) -> None:

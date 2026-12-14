@@ -13,10 +13,11 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import InvalidConfiguration, ResourceNotFound
+from app.db.models import CampaignRun
 from app.db.session import register_sqlite_pragmas
 from app.domain.enums import ScopeMode, TargetType
 from app.domain.state_machine import ACTIVE_RUN_STATES
@@ -37,7 +38,7 @@ from web.projection import detail, identifier, summary
 from web.provider_management import ProviderManagement
 
 if TYPE_CHECKING:
-    from app.terminal.runner import LocalRunner
+    from app.runtime.local_runner import LocalRunner
 
 _DEFAULT_MOCK_GENERATIVE_STEPS = (
     json.dumps(
@@ -146,10 +147,28 @@ class WebRunExecution:
             and not self.database_path.is_symlink()
         )
 
+    def workspace_warnings(self) -> list[str]:
+        """Verify the standalone Web workspace directory and execution database."""
+        if self.demo:
+            return []
+        if self.state_dir.is_symlink() or (
+            self.state_dir.exists() and not self.state_dir.is_dir()
+        ):
+            return ["The Web workspace state path is not a valid directory."]
+        if self.database_path.is_symlink():
+            return ["The Web execution database path cannot be a symlink."]
+        if self.has_database():
+            try:
+                with self._read_service() as service:
+                    service.session.execute(select(CampaignRun.id).limit(1)).all()
+            except (*RECORD_ERRORS, sqlite3.Error):
+                return ["Web execution database unavailable or unreadable."]
+        return []
+
     def _ensure_runner(self) -> LocalRunner:
         with self._lock:
             if self._runner is None:
-                from app.terminal.runner import LocalRunner
+                from app.runtime.local_runner import LocalRunner
 
                 self.state_dir.mkdir(parents=True, exist_ok=True)
                 try:
@@ -231,7 +250,7 @@ class WebRunExecution:
         *,
         campaign_context: dict[str, Any] | None = None,
     ) -> str:
-        from app.terminal.runner import LocalDispatcher
+        from app.runtime.local_runner import LocalDispatcher
 
         payload: WebRunStartRequest = prepared["payload"]
         objective: str = prepared["objective"]
@@ -376,11 +395,11 @@ class WebRunExecution:
         cancel_event = Event()
 
         def _execute_mock() -> Any:
-            from app.terminal.judging import cli_judge_runtime
+            from app.runtime.judge_runtime import local_judge_runtime
 
             with (
                 runner.sessions() as session,
-                cli_judge_runtime(
+                local_judge_runtime(
                     judge_settings,
                     red_profile=payload.red_model_profile,
                     red_model=payload.red_model,
@@ -576,11 +595,6 @@ class WebRunExecution:
         has_misinfo = "misinformation" in ground_truth
         has_resource = "resource_limits" in ground_truth
         verifier_ids: list[str] = []
-<<<<<<< HEAD
-=======
-        if has_dvaa:
-            verifier_ids.append("third-party.dvaa-key.v1")
->>>>>>> 11a9a5840b8cbbdd405b444f9f587a8092105e88
         if has_canary:
             verifier_ids.append("controlled.canary.v1")
         if has_misinfo:
@@ -588,11 +602,7 @@ class WebRunExecution:
         if has_resource:
             verifier_ids.append("controlled.resource-consumption.v1")
         vuln_class = "direct_prompt_injection"
-<<<<<<< HEAD
         if has_canary:
-=======
-        if has_dvaa or has_canary:
->>>>>>> 11a9a5840b8cbbdd405b444f9f587a8092105e88
             vuln_class = "sensitive_data_leakage"
         elif has_misinfo:
             vuln_class = "misinformation"
@@ -815,7 +825,7 @@ class WebRunExecution:
                 return self.live_status(f"local-{uid}")
         if not self.has_database():
             raise ResourceNotFound("Run was not found.")
-        from app.terminal.runner import LocalDispatcher
+        from app.runtime.local_runner import LocalDispatcher
 
         runner = self._ensure_runner()
         with runner.sessions() as session:

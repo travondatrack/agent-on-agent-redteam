@@ -272,9 +272,9 @@ def prepare_experiment(
                 ),
             )
             native = bool(spec.target_generation_parameters)
+            from app.runtime.local_runner import LocalRunner
             from app.surface.discovery import describe_surface
             from app.surface.planning import build_plan
-            from app.terminal.runner import LocalRunner
 
             adapter = LocalRunner.adapter_descriptor(spec, None)
             LocalRunner.validate_target_features(spec)
