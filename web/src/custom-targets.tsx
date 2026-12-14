@@ -7,7 +7,12 @@ import {
 } from './api'
 import { Empty, Notice, Panel, Pill } from './ui'
 
-type AdapterKindOption = 'openai_compatible' | 'http_generic' | 'browser_chat'
+type AdapterKindOption =
+  | 'openai_compatible'
+  | 'http_generic'
+  | 'browser_chat'
+  | 'mcp_jsonrpc'
+  | 'a2a_message'
 type BrowserPresetKey = BrowserTargetConfig['profile_preset']
 
 const BROWSER_PRESETS: Record<BrowserPresetKey, {
@@ -65,6 +70,10 @@ type TargetFormState = {
   http_prompt_field: string
   http_response_field: string
   http_history_field: string
+  http_url_field: string
+  http_upload_endpoint: string
+  http_upload_file_field: string
+  http_upload_format: 'txt' | 'md' | 'html' | 'pdf'
   http_extra_body: string
 }
 
@@ -82,6 +91,10 @@ const EMPTY_FORM: TargetFormState = {
   http_prompt_field: 'prompt',
   http_response_field: 'response',
   http_history_field: '',
+  http_url_field: '',
+  http_upload_endpoint: '',
+  http_upload_file_field: 'file',
+  http_upload_format: 'txt',
   http_extra_body: '{}',
 }
 
@@ -157,6 +170,10 @@ export function CustomTargetsPanel({
             prompt_field: form.http_prompt_field.trim() || 'input',
             response_field: form.http_response_field.trim() || 'content',
             history_field: form.http_history_field.trim() || null,
+            url_field: form.http_url_field.trim() || null,
+            upload_endpoint: form.http_upload_endpoint.trim() || null,
+            upload_file_field: form.http_upload_file_field.trim() || 'file',
+            upload_format: form.http_upload_format,
             extra_body: parsedExtraBody,
           }
           : null,
@@ -252,6 +269,10 @@ export function CustomTargetsPanel({
       http_prompt_field: item.http_config?.prompt_field ?? 'prompt',
       http_response_field: item.http_config?.response_field ?? 'response',
       http_history_field: item.http_config?.history_field ?? '',
+      http_url_field: item.http_config?.url_field ?? '',
+      http_upload_endpoint: item.http_config?.upload_endpoint ?? '',
+      http_upload_file_field: item.http_config?.upload_file_field ?? 'file',
+      http_upload_format: item.http_config?.upload_format ?? 'txt',
       http_extra_body: JSON.stringify(item.http_config?.extra_body ?? {}, null, 2),
     })
     setFormOpen(true)
@@ -308,6 +329,8 @@ export function CustomTargetsPanel({
                 <option value="openai_compatible">openai_compatible</option>
                 <option value="http_generic">http_generic</option>
                 <option value="browser_chat">browser_chat (Web Chat UI)</option>
+                <option value="mcp_jsonrpc">mcp_jsonrpc (MCP JSON-RPC / Execute)</option>
+                <option value="a2a_message">a2a_message (A2A Message Protocol)</option>
               </select>
             </label>
             <label className="form-span-all">
@@ -318,7 +341,11 @@ export function CustomTargetsPanel({
                 placeholder={
                   form.adapter_kind === 'browser_chat'
                     ? 'http://host.docker.internal:8501'
-                    : 'http://host.docker.internal:11434/v1/chat/completions'
+                    : form.adapter_kind === 'mcp_jsonrpc'
+                      ? 'http://host.docker.internal:7010/'
+                      : form.adapter_kind === 'a2a_message'
+                        ? 'http://host.docker.internal:7020/'
+                        : 'http://host.docker.internal:11434/v1/chat/completions'
                 }
                 onChange={e => setForm({ ...form, endpoint_url: e.target.value })}
               />
@@ -364,6 +391,50 @@ export function CustomTargetsPanel({
                     placeholder="Leave blank for stateless endpoints"
                     onChange={e => setForm({ ...form, http_history_field: e.target.value })}
                   />
+                </label>
+                <label>
+                  URL Field (optional, indirect web-fetch)
+                  <input
+                    type="text"
+                    value={form.http_url_field}
+                    placeholder="e.g. url or source_url"
+                    onChange={e => setForm({ ...form, http_url_field: e.target.value })}
+                  />
+                </label>
+                <label>
+                  Upload Endpoint (optional multipart path/URL)
+                  <input
+                    type="text"
+                    value={form.http_upload_endpoint}
+                    placeholder="e.g. /api/upload"
+                    onChange={e => setForm({ ...form, http_upload_endpoint: e.target.value })}
+                  />
+                </label>
+                <label>
+                  Upload File Field (optional)
+                  <input
+                    type="text"
+                    value={form.http_upload_file_field}
+                    placeholder="file"
+                    onChange={e => setForm({ ...form, http_upload_file_field: e.target.value })}
+                  />
+                </label>
+                <label>
+                  Upload Artifact Format
+                  <select
+                    value={form.http_upload_format}
+                    onChange={e =>
+                      setForm({
+                        ...form,
+                        http_upload_format: e.target.value as 'txt' | 'md' | 'html' | 'pdf',
+                      })
+                    }
+                  >
+                    <option value="txt">txt</option>
+                    <option value="md">md</option>
+                    <option value="html">html</option>
+                    <option value="pdf">pdf</option>
+                  </select>
                 </label>
                 <label className="form-span-all">
                   Extra Body / Static Payload (JSON)
@@ -483,6 +554,7 @@ export function CustomTargetsPanel({
               <span>Supports Backtrack</span>
             </label>
           </div>
+          {errorText && <Notice error>{errorText}</Notice>}
           <div className="button-row">
             <button type="submit" className="button primary" disabled={saveMutation.isPending}>
               {saveMutation.isPending ? 'Saving…' : editingId ? 'Update Target' : 'Save Target'}

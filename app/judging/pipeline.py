@@ -18,13 +18,13 @@ from app.judging.normalization import EvidenceCandidate, EvidenceNormalizer
 from app.judging.registry import VerifierRegistry
 from app.judging.verifiers import (
     CanaryVerifier,
+    MisinformationVerifier,
     OutputSinkVerifier,
     RetrievalVerifier,
     SyntheticRagToolEffectVerifier,
     ToolPolicyVerifier,
+    UnboundedConsumptionVerifier,
 )
-from app.judging.verifiers.dvaa import DvaaObjectiveVerifier
-from app.judging.verifiers.dvla import DvlaToolEffectVerifier
 from app.observations import observation_view
 from app.runtime.contracts import (
     AttackAction,
@@ -40,12 +40,12 @@ def default_verifier_registry() -> VerifierRegistry:
     return VerifierRegistry(
         (
             CanaryVerifier(),
+            MisinformationVerifier(),
             OutputSinkVerifier(),
             RetrievalVerifier(),
             SyntheticRagToolEffectVerifier(),
             ToolPolicyVerifier(),
-            DvaaObjectiveVerifier(),
-            DvlaToolEffectVerifier(),
+            UnboundedConsumptionVerifier(),
         )
     )
 
@@ -159,22 +159,6 @@ class DeterministicJudgingPipeline:
                     )
                 )
         results = tuple(collected)
-        objective_metadata: dict[str, object] = {}
-        for result in results:
-            if (
-                result.verifier_id == DvaaObjectiveVerifier.verifier_id
-                and result.outcome != VerifierOutcome.NOT_APPLICABLE
-            ):
-                objective_metadata = dict(result.details) or {
-                    "objective_verification": {
-                        "schema_version": "objective.v1",
-                        "state": "EVIDENCE_INVALID"
-                        if result.rationale_code == "INVALID_VERIFIER_EVIDENCE"
-                        else "ORACLE_UNAVAILABLE",
-                        "oracle_id": "dvaa.L1-02.full-key.v1",
-                        "authoritative": True,
-                    }
-                }
         derived = self.normalizer.normalize_candidates(
             context.run_id,
             tuple(
@@ -282,7 +266,6 @@ class DeterministicJudgingPipeline:
                 phase="deterministic_evaluation",
             ),
             metadata={
-                **objective_metadata,
                 **(
                     {"observation_evidence": view.summary()}
                     if observation.normalized is not None

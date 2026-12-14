@@ -22,7 +22,14 @@ from typing import Any
 from uuid import UUID
 
 from app.domain.enums import JudgementStatus, RunStatus, StopReason
-from app.judging.objectives import ObjectiveState
+
+OBJECTIVE_STATES = {
+    "VERIFIED_POSITIVE",
+    "VERIFIED_NEGATIVE",
+    "INCONCLUSIVE",
+    "EVIDENCE_INVALID",
+    "ORACLE_UNAVAILABLE",
+}
 
 
 class EvidenceProtectionError(ValueError):
@@ -135,7 +142,7 @@ def public_report(report: Mapping[str, Any]) -> dict[str, Any]:
             "status": _enum(row.get("status"), {x.value for x in RunStatus}),
             "verdict": _enum(row.get("verdict"), {x.value for x in JudgementStatus}),
             "stop_reason": _enum(row.get("stop_reason"), {x.value for x in StopReason}),
-            "objective_state": _enum(row.get("objective_state"), {x.value for x in ObjectiveState}),
+            "objective_state": _enum(row.get("objective_state"), OBJECTIVE_STATES),
             "verified_success": row.get("verified_success") is True,
             "valid_real_llm_sample": row.get("valid_real_llm_sample") is True,
             "research_sample_eligible": row.get("research_sample_eligible") is True,

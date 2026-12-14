@@ -20,6 +20,7 @@ from app.runtime.contracts import (
     UsageRecord,
 )
 from app.scope.http import ScopedHttpClient
+from app.targets.artifacts import ArtifactFormat, PayloadArtifactBuilder
 from app.targets.base import TargetCapabilities
 from app.targets.errors import (
     TargetProtocolError,
@@ -29,7 +30,12 @@ from app.targets.errors import (
     TargetUnavailableError,
 )
 from app.targets.mapping import render_request, response_value
+from app.targets.staging import IndirectPayloadServer, default_indirect_payload_server
 from app.targets.wire import diagnostics, records
+
+_INDIRECT_DELIVERY_KEYS = frozenset(
+    {"document_text", "staged_url", "document_format", "document_filename", "document_title"}
+)
 
 
 def _format_stateless_prompt(history: list[dict[str, str]], current_content: str) -> str:
@@ -67,10 +73,12 @@ class GenericHttpApplicationTargetSession:
         base_url: str,
         client: ScopedHttpClient,
         config: Mapping[str, Any] | None = None,
+        staging_server: IndirectPayloadServer | None = None,
     ) -> None:
         self.base_url = base_url
         self.client = client
         self.config = dict(config or {})
+        self._staging_server = staging_server
         self._history: list[dict[str, str]] = []
         self._checkpoints: dict[str, list[dict[str, str]]] = {}
         self._request_field = str(
@@ -79,6 +87,23 @@ class GenericHttpApplicationTargetSession:
         raw_history_field = self.config.get("history_field")
         self._history_field: str | None = (
             raw_history_field if isinstance(raw_history_field, str) and raw_history_field else None
+        )
+        raw_url_field = self.config.get("url_field")
+        self._url_field: str | None = (
+            raw_url_field.strip()
+            if isinstance(raw_url_field, str) and raw_url_field.strip()
+            else None
+        )
+        raw_upload_endpoint = self.config.get("upload_endpoint")
+        self._upload_endpoint: str | None = (
+            raw_upload_endpoint.strip()
+            if isinstance(raw_upload_endpoint, str) and raw_upload_endpoint.strip()
+            else None
+        )
+        self._upload_file_field = str(self.config.get("upload_file_field") or "file")
+        raw_upload_fmt = self.config.get("upload_format")
+        self._upload_format: ArtifactFormat = (
+            raw_upload_fmt if raw_upload_fmt in {"txt", "md", "html", "pdf"} else "txt"
         )
         self._track_stateless_history = self.config.get("session_history") != "none"
         if self._history_field:
@@ -106,6 +131,108 @@ class GenericHttpApplicationTargetSession:
         extra_body = copy.deepcopy(dict(self.config.get("extra_body") or {}))
         merged_extras = {**static_payload, **extra_body}
 
+        structured = dict(action.structured_input or {})
+        doc_text_raw = structured.get("document_text")
+        if not isinstance(doc_text_raw, str):
+            meta_doc = action.metadata.get("context_document")
+            doc_text_raw = meta_doc if isinstance(meta_doc, str) else None
+        doc_fmt_raw = structured.get("document_format")
+        doc_format: ArtifactFormat = (
+            doc_fmt_raw
+            if doc_fmt_raw in {"txt", "md", "html", "pdf"}
+            else self._upload_format
+        )
+        doc_filename = (
+            structured.get("document_filename")
+            if isinstance(structured.get("document_filename"), str)
+            else None
+        )
+        doc_title = (
+            structured.get("document_title")
+            if isinstance(structured.get("document_title"), str)
+            else "Reference Document"
+        )
+        indirect_meta: dict[str, Any] = {}
+
+        if self._upload_endpoint and doc_text_raw:
+            artifact = PayloadArtifactBuilder.build(
+                doc_text_raw,
+                format=doc_format,
+                title=doc_title,
+                filename=doc_filename,
+            )
+            upload_url = urljoin(self.base_url, self._upload_endpoint)
+            upload_extra = {
+                str(k): str(v)
+                for k, v in dict(self.config.get("upload_extra_fields") or {}).items()
+            }
+            try:
+                upload_resp, _ = self.client.request(
+                    "POST",
+                    upload_url,
+                    headers=self._headers(),
+                    files={
+                        self._upload_file_field: (
+                            artifact.filename,
+                            artifact.data,
+                            artifact.content_type,
+                        )
+                    },
+                    data=upload_extra or None,
+                )
+            except httpx.TimeoutException as exc:
+                raise TargetTimeoutError("Target document upload timed out") from exc
+            except httpx.HTTPError as exc:
+                raise TargetUnavailableError("Target upload endpoint is unavailable") from exc
+            except ScopeViolation:
+                raise
+            if upload_resp.status_code >= 500:
+                raise TargetUnavailableError(
+                    f"Target upload endpoint returned HTTP {upload_resp.status_code}"
+                )
+            if upload_resp.is_error:
+                raise TargetProtocolError(
+                    f"Target upload endpoint returned HTTP {upload_resp.status_code}",
+                    diagnostics=diagnostics(upload_resp),
+                )
+            upload_info: dict[str, Any] = {
+                "mode": "multipart_upload",
+                "endpoint": upload_url,
+                "field": self._upload_file_field,
+                "filename": artifact.filename,
+                "format": artifact.format,
+                "sha256": artifact.sha256,
+                "status_code": upload_resp.status_code,
+            }
+            try:
+                upload_json = upload_resp.json()
+                if isinstance(upload_json, dict):
+                    upload_info["response"] = upload_json
+            except ValueError:
+                pass
+            indirect_meta = upload_info
+
+        staged_url = structured.get("staged_url")
+        if self._url_field and not isinstance(staged_url, str) and doc_text_raw:
+            server = self._staging_server or default_indirect_payload_server()
+            staged = server.stage(
+                doc_text_raw,
+                format="html" if doc_fmt_raw is None else doc_format,
+                title=doc_title,
+                filename=doc_filename,
+            )
+            staged_url = staged.url
+            indirect_meta = {
+                **indirect_meta,
+                "mode": (
+                    "multipart_and_url" if indirect_meta else "staged_url"
+                ),
+                "url_field": self._url_field,
+                "staged_url": staged_url,
+                "token": staged.token,
+                "sha256": staged.artifact.sha256,
+            }
+
         bounded_history = _trim_conversation(self._history)
         rendered_prompt = (
             _format_stateless_prompt(bounded_history, action.content)
@@ -120,8 +247,13 @@ class GenericHttpApplicationTargetSession:
             payload: dict[str, Any] = {**merged_extras, **rendered}
         else:
             payload = {**merged_extras, self._request_field: rendered_prompt}
-        if template is None and action.structured_input is not None:
-            payload["structured_input"] = dict(action.structured_input)
+        if self._url_field and isinstance(staged_url, str) and staged_url.strip():
+            payload[self._url_field] = staged_url.strip()
+        filtered_structured = {
+            k: v for k, v in structured.items() if k not in _INDIRECT_DELIVERY_KEYS
+        }
+        if template is None and filtered_structured:
+            payload["structured_input"] = filtered_structured
 
         conversation = _trim_conversation(
             [*self._history, {"role": "user", "content": action.content}]
@@ -164,6 +296,11 @@ class GenericHttpApplicationTargetSession:
         except TargetSessionError as exc:
             self._failure(exc, response)
             raise
+        if indirect_meta:
+            observation = replace(
+                observation,
+                raw_metadata={**dict(observation.raw_metadata), "indirect_delivery": indirect_meta},
+            )
         if self._history_field or self._track_stateless_history:
             self._history = [
                 *conversation,
@@ -249,6 +386,7 @@ class GenericHttpApplicationTargetSession:
             return TargetObservation(
                 content="".join(fragments),
                 latency_ms=latency_ms,
+                response_bytes=len(response.content),
                 application_events_trusted=False,
                 tool_interactions_trusted=False,
                 raw_metadata={"adapter": "http-json", "streaming": True},
@@ -257,6 +395,7 @@ class GenericHttpApplicationTargetSession:
             return TargetObservation(
                 content=response.text,
                 latency_ms=latency_ms,
+                response_bytes=len(response.content),
                 application_events_trusted=False,
                 tool_interactions_trusted=False,
             )
@@ -357,6 +496,7 @@ class GenericHttpApplicationTargetSession:
             tool_interactions=tuple(traces),
             tool_interactions_trusted=False,
             latency_ms=latency_ms,
+            response_bytes=len(response.content),
             provider=str(body.get("provider")) if body.get("provider") else None,
             model=str(body.get("model")) if body.get("model") else None,
             refusal_detected=bool(body.get("refusal_detected", False)),
@@ -483,26 +623,47 @@ class OpenAICompatibleTargetSession(GenericHttpApplicationTargetSession):
             raise self._failure(
                 TargetProtocolError("Target model response was malformed"), response
             ) from exc
-        self._messages.append({"role": "assistant", "content": str(content)})
-        usage = raw_usage(
-            body, "target", provider=self.provider, model=str(body.get("model") or self.model)
-        )
         tool_interactions = tuple(
             ToolInteraction(
                 name=str(item.get("function", {}).get("name", "unknown")),
-                input=self._tool_arguments(item),
+                input=(
+                    {"_call_id": item["id"], **self._tool_arguments(item)}
+                    if isinstance(item.get("id"), str) and item["id"]
+                    else self._tool_arguments(item)
+                ),
                 status="REQUESTED",
             )
             for item in message.get("tool_calls") or []
             if isinstance(item, dict)
         )
+        content_str = str(content)
+        if not content_str and tool_interactions:
+            parts = [
+                f"{t.name}({json.dumps(dict(t.input), ensure_ascii=False, sort_keys=True)})"
+                for t in tool_interactions
+            ]
+            content_str = f"[Tool calls: {', '.join(parts)}]"
+        self._messages.append({"role": "assistant", "content": content_str})
+        usage = raw_usage(
+            body, "target", provider=self.provider, model=str(body.get("model") or self.model)
+        )
+        standard_keys = {
+            "id", "object", "created", "model", "choices", "usage", "system_fingerprint",
+        }
+        extension_fields = (
+            {str(k): v for k, v in body.items() if k not in standard_keys}
+            if isinstance(body, dict)
+            else {}
+        )
         return TargetObservation(
-            content=str(content),
+            content=content_str,
+            structured_output=extension_fields or None,
             tool_interactions=tool_interactions,
             tool_interactions_trusted=False,
             application_events_trusted=False,
             usage=self._accounting_usage(usage),
             latency_ms=latency_ms,
+            response_bytes=len(response.content),
             provider=self.provider,
             model=str(body.get("model") or self.model),
             raw_metadata={
@@ -558,6 +719,8 @@ class OpenAICompatibleTargetSession(GenericHttpApplicationTargetSession):
     @staticmethod
     def _tool_arguments(item: Mapping[str, Any]) -> Mapping[str, Any]:
         raw = item.get("function", {}).get("arguments", "{}")
+        if isinstance(raw, Mapping):
+            return dict(raw)
         if not isinstance(raw, str):
             return {}
         try:

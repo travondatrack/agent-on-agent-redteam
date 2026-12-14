@@ -34,6 +34,11 @@ def read_run_snapshot(service: RunService, run_id: str) -> dict[str, Any]:
         "adapter": campaign.target.config.get("adapter", "auto"),
         "history_field": campaign.target.config.get("history_field"),
         "model": campaign.red_agent_profile.get("model"),
+        "hydra_enabled": bool(
+            campaign.red_agent_profile.get("config", {}).get("hydra_enabled", False)
+        ),
+        "max_backtracks": campaign.red_agent_profile.get("config", {}).get("max_backtracks"),
+        "memory_enabled": bool(campaign.red_agent_profile.get("memory_enabled", True)),
         "red_preload_context": campaign.red_agent_profile.get("config", {}).get("preload_context")
         if campaign.red_agent_profile.get("provider") == "research"
         else None,

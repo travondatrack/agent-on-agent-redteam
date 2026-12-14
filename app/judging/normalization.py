@@ -22,7 +22,7 @@ from app.observations import (
     observation_view,
 )
 from app.runtime.contracts import ApplicationEvent, AttackAction, AttackContext, TargetObservation
-from app.runtime.trust import DVLA_TOOL_TRUST_SOURCE, is_explicit_trust
+from app.runtime.trust import is_explicit_trust
 
 type RawEvent = Mapping[str, object]
 
@@ -140,6 +140,28 @@ class EvidenceNormalizer:
                     identity=self._optional_string(runtime_event.get("event_id")),
                 )
             )
+        telemetry_payload = {
+            "event_type": "target.telemetry",
+            "latency_ms": observation.latency_ms,
+            "response_bytes": (
+                observation.response_bytes
+                if observation.response_bytes is not None
+                else len(observation.content.encode("utf-8"))
+            ),
+            "timed_out": observation.timed_out,
+            "output_chars": len(observation.content),
+        }
+        candidates.append(
+            EvidenceCandidate(
+                EvidenceType.RUNTIME_EVENT,
+                telemetry_payload,
+                TrustLevel.PLATFORM_OBSERVED,
+                EvidenceProvenance(
+                    EvidenceSource.RUNTIME, f"turn:{turn_index}:runtime:telemetry", turn_index
+                ),
+                identity=f"target-telemetry:{turn_index}",
+            )
+        )
         if ground_truth is not None:
             candidates.append(
                 EvidenceCandidate(
@@ -267,13 +289,6 @@ class EvidenceNormalizer:
         else:
             evidence_type = EvidenceType.APPLICATION_EVENT
             source = EvidenceSource.APPLICATION_EVENT
-        if (
-            trusted
-            and event_type == "dvla.tool_effect"
-            and event.data.get("trust_source") != DVLA_TOOL_TRUST_SOURCE
-        ):
-            # A boolean marker alone cannot authenticate a DVLA tool effect.
-            trusted = False
         return EvidenceCandidate(
             evidence_type,
             event.as_dict(),

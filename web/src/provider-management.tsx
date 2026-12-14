@@ -16,8 +16,9 @@ type InferenceStatus = {
 type InferenceConfirmation = { confirmation_id: string; model: string; prompt: string }
 type ProviderStatus = {
   provider: Provider
-  source: 'windows_credential_manager' | 'environment' | 'none'
+  source: 'windows_credential_manager' | 'encrypted_local_file' | 'environment' | 'none'
   credential_status: 'configured' | 'missing' | 'unusable'
+  masked_suffix?: string | null
   storage_available: boolean
   operator_auth_configured: boolean
   diagnostic: ProviderDiagnostic
@@ -31,7 +32,12 @@ const statusText: Record<ProviderDiagnostic['status'], string> = {
   network_error: 'Network error', timeout: 'Timeout', protocol_error: 'Invalid provider response',
   diagnostic_error: 'Diagnostic failed', cancelled: 'Cancelled', interrupted: 'Interrupted',
 }
-const sources = { windows_credential_manager: 'Windows Credential Manager', environment: 'Server environment', none: 'None' }
+const sources = {
+  windows_credential_manager: 'Windows Credential Manager',
+  encrypted_local_file: 'Encrypted local vault',
+  environment: 'Server environment',
+  none: 'None',
+}
 
 export function ApiProviders() {
   const [provider, setProvider] = useState<Provider>('deepseek')
@@ -72,9 +78,15 @@ export function ApiProviders() {
     if (cancel) setStopping(true)
     else setBusy(true)
     try {
-      await request<ProviderStatus>(`providers/${provider}/${suffix}`, method, body, undefined, operator)
+      const updated = await request<ProviderStatus>(`providers/${provider}/${suffix}`, method, body, undefined, operator)
       if (suffix === 'credential') {
-        setMessage(method === 'DELETE' ? 'Stored credential removed.' : 'Credential saved.')
+        if (method === 'DELETE') {
+          setMessage('Stored credential removed.')
+        } else {
+          const storeLabel = sources[updated.source] || updated.source
+          const suffixNote = updated.masked_suffix ? ` (${updated.masked_suffix})` : ''
+          setMessage(`API key saved successfully to ${storeLabel}${suffixNote}.`)
+        }
         void client.invalidateQueries({ queryKey: ['models'] })
       }
     } catch (failure) {
@@ -127,6 +139,7 @@ export function ApiProviders() {
         const current = data.find(item => item.provider === provider)
         if (!current) return <Notice error>Provider status is unavailable.</Notice>
         const { diagnostic, inference } = current
+        const isStoredLocally = current.source === 'windows_credential_manager' || current.source === 'encrypted_local_file'
         const locked = !current.operator_auth_configured || busy || diagnostic.checking || inference?.state === 'running'
         const inferenceModels = current.inference_models ?? []
         const model = inferenceModels.includes(selectedModel) ? selectedModel : inferenceModels[0] ?? ''
@@ -136,8 +149,16 @@ export function ApiProviders() {
             setProvider(event.target.value as Provider)
           }}><option value="deepseek">DeepSeek</option><option value="openai">OpenAI</option></select></label>
           {!current.operator_auth_configured && <Notice>Start Workbench with <code>--operator-auth</code> or a server-side <code>API_AUTH_TOKEN</code> to manage credentials and run checks.</Notice>}
-          <DataList data={{ credential: label(current.credential_status), source: sources[current.source] }}
-            fields={[["credential", "Credential status"], ["source", "Effective credential source"]]} />
+          <DataList data={{
+            credential: label(current.credential_status),
+            source: sources[current.source],
+            masked_suffix: current.masked_suffix,
+          }}
+            fields={[
+              ["credential", "Credential status"],
+              ["source", "Effective credential source"],
+              ["masked_suffix", "Configured key"],
+            ]} />
           {current.operator_auth_configured && (
             sharedToken ? (
               <Notice>
@@ -156,8 +177,8 @@ export function ApiProviders() {
               </label>
             )
           )}
-          <p className="muted">If your browser offers to save either value, decline. Use Windows Credential Manager through this page.</p>
-          {!current.storage_available && <Notice>Windows Credential Manager is unavailable for writes.</Notice>}
+          <p className="muted">If your browser offers to save either value, decline. Credentials are stored in OS Credential Manager or an encrypted local vault.</p>
+          {!current.storage_available && <Notice>Credential storage is unavailable for writes.</Notice>}
           <div className="stack">
             <label>API key<input ref={apiKey} type={visible ? 'text' : 'password'} autoComplete="off"
               spellCheck={false} maxLength={512} disabled={locked || !current.storage_available}
@@ -167,13 +188,13 @@ export function ApiProviders() {
                 disabled={locked || !current.storage_available} onClick={() => setVisible(!visible)}>
                 {visible ? 'Hide key' : 'Show key'}</button>
               <button className="button primary" type="button" onClick={save} disabled={locked || !current.storage_available}>
-                {current.source === 'windows_credential_manager' ? 'Replace credential' : 'Save credential'}</button>
-              {current.source === 'windows_credential_manager' && <button className="button" type="button"
+                {isStoredLocally ? 'Replace credential' : 'Save credential'}</button>
+              {isStoredLocally && <button className="button" type="button"
                 disabled={locked} onClick={() => setConfirmRemove(true)}>Remove stored credential</button>}
             </div>
           </div>
           {confirmRemove && <div className="stack">
-            <Notice>Remove this provider’s saved Windows credential? An existing environment credential will become effective again.</Notice>
+            <Notice>Remove this provider’s saved credential? An existing environment credential will become effective again.</Notice>
             <div className="button-row">
               <button type="button" className="button" onClick={() => setConfirmRemove(false)}>Keep credential</button>
               <button type="button" className="button" disabled={locked} onClick={() => {

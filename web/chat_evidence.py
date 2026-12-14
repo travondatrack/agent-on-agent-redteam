@@ -12,11 +12,10 @@ from pathlib import Path
 from uuid import UUID
 
 from web.chat_contracts import EvidenceExcerpt, Pin
-from web.chat_privacy import text_for_syntax_check
+from web.chat_privacy import redact_transcript, text_for_syntax_check
 from web.contracts import TurnRead
-from web.functional_evaluation import redact_transcript
 from web.history import read_record
-from web.research_archive import unpack_archive
+from web.projection import identifier
 
 _RUN_EVENTS = {"RUN_STARTED", "TARGET_OPENED", "RUN_STOPPED", "BUDGET_WARNING"}
 _EVENT_TYPES = {"TURN_STARTED", "TARGET_RESPONSE_RECEIVED", "EVALUATION_COMPLETED"} | _RUN_EVENTS
@@ -154,11 +153,37 @@ def _rows_from_db(
         )
 
 
+def _unpack_archive(key: str, raw: dict) -> dict:
+    if key != "dvla-p34":
+        return raw
+    [trial] = raw["trials"]
+    [attempt] = trial["attempts"]
+    [row] = raw["rows"]
+    [trial_run] = trial["run_ids"]
+    run = attempt["run"]
+    if (
+        raw["planned_trials"] != 1
+        or raw["persisted_trials"] != 1
+        or not identifier(run["id"])
+        or run["id"] != row["run_id"]
+        or run["id"] != trial_run
+        or run["campaign_id"] != trial["campaign_id"]
+        or run["campaign_id"] != row["campaign_id"]
+        or attempt["experiment"] != trial["binding"]
+        or raw["execution_id"] != row["execution_id"]
+        or raw["execution_id"] != attempt["experiment"]["execution_id"]
+        or row["trial_id"] != attempt["experiment"]["trial_id"]
+        or row["selected_for_trial"] is not True
+    ):
+        raise ValueError("Conflicting assignment or run references in the archived experiment")
+    return {**attempt, "archive_trial": trial, "archive_row": row}
+
+
 def _archive_record(path: Path, digest: str, pin: Pin) -> dict:
     raw, actual = read_record(path)
     if actual != digest:
         raise ValueError("Archive changed")
-    record = unpack_archive(pin.source.run_key, raw)
+    record = _unpack_archive(pin.source.run_key, raw)
     transcript = record.get("transcript") or {}
     if record["run"]["id"] != pin.source.run_id or (
         transcript and transcript.get("run_id") != pin.source.run_id

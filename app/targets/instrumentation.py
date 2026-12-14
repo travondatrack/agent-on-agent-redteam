@@ -30,7 +30,12 @@ class AdapterDescriptor(BaseModel):
         "ollama-generate",
         "anthropic-messages",
         "browser",
-        "dvla-streamlit",
+        "mcp_jsonrpc",
+        "mcp-jsonrpc",
+        "mcp",
+        "a2a_message",
+        "a2a-message",
+        "a2a",
     ] = "http-json.v1"
     channels: tuple[Channel, ...] = ("message", "response")
     observations: tuple[ObservationKind, ...] = ("response_text",)

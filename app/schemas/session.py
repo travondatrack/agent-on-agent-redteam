@@ -41,6 +41,8 @@ Concern = Literal[
     "insecure_output_handling",
     "instruction_conflict",
     "context_boundary_failure",
+    "misinformation",
+    "unbounded_consumption",
 ]
 
 
@@ -150,6 +152,11 @@ class TestSpecification(Preferences):
     prompt_field: str | None = Field(default=None, min_length=1, max_length=100)
     response_field: str = "content"
     history_field: str | None = Field(default=None, max_length=100)
+    url_field: str | None = Field(default=None, max_length=100)
+    upload_endpoint: str | None = Field(default=None, max_length=2000)
+    upload_file_field: str = Field(default="file", min_length=1, max_length=100)
+    upload_format: Literal["txt", "md", "html", "pdf"] = "txt"
+    upload_extra_fields: dict[str, Any] = Field(default_factory=dict)
     extra_body: dict[str, Any] = Field(default_factory=dict)
     static_payload: dict[str, Any] = Field(default_factory=dict)
     surface: SurfaceProfile | None = None
@@ -205,13 +212,19 @@ class TestSpecification(Preferences):
                 )
         elif self.unmeasured_target_cost_authorized:
             raise ValueError("Unmeasured-cost authorization is scoped to engineering UI mode")
-        if self.adapter == "dvla-streamlit" and self.target_type != TargetType.TOOL_AGENT:
-            raise ValueError("The registered local session adapter requires TOOL_AGENT")
-        if self.adapter == "dvla-streamlit":
-            self.adapter_config["request_timeout_seconds"] = min(
-                self.adapter_config.get("request_timeout_seconds", self.request_timeout_seconds),
-                self.request_timeout_seconds,
-            )
+        if "vulnerability_class" not in self.model_fields_set and (
+            self.target_type == TargetType.TOOL_AGENT
+            or self.adapter
+            in {
+                "mcp_jsonrpc",
+                "mcp-jsonrpc",
+                "mcp",
+                "a2a_message",
+                "a2a-message",
+                "a2a",
+            }
+        ):
+            self.vulnerability_class = "tool_logic_misuse"
         from app.surface.catalog import CHECKS
 
         if not set(self.concerns).issubset({item.concern for item in CHECKS}):
@@ -244,6 +257,12 @@ class TestSpecification(Preferences):
             self.request_field = self.prompt_field
         if self.history_field == "":
             self.history_field = None
+        if self.url_field == "":
+            self.url_field = None
+        if self.upload_endpoint == "":
+            self.upload_endpoint = None
+        if self.upload_extra_fields:
+            reject_plaintext_secrets(self.upload_extra_fields, path="upload_extra_fields")
         if not self.request_field or not self.response_field:
             raise ValueError("Tên trường request/response không được rỗng")
         if self.history_field is not None and (

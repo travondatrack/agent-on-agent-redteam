@@ -8,6 +8,7 @@ import warnings
 from contextlib import asynccontextmanager
 from getpass import GetPassWarning, getpass
 from pathlib import Path
+from threading import Thread
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -22,10 +23,17 @@ from app.api.errors import install_error_handlers
 from app.core.config import Settings, get_settings
 from app.core.errors import InvalidConfiguration, ResourceNotFound
 from app.model_clients import default_model_provider_registry
+from app.planner.objective_refiner import RefinedObjectiveSpec, refine_test_objective
 from app.schemas.evaluation import EvaluationCapabilitiesRead
 from app.schemas.judge_settings import JudgeSettings
 from app.schemas.session import Preferences
 from app.services.evaluation import evaluation_capabilities
+from web.campaigns import (
+    CampaignCreateRequest,
+    CampaignDetailRead,
+    CampaignExecutionManager,
+    CampaignSummaryRead,
+)
 from web.chat_api import ChatMountContext, mount_chat
 from web.chat_context import RunSources
 from web.chat_contracts import ChatError
@@ -40,6 +48,7 @@ from web.contracts import (
     CustomTargetRead,
     CustomTargetUpdate,
     ModelRead,
+    ObjectiveRefineRequest,
     OverviewRead,
     ProfileName,
     ProfileRead,
@@ -55,17 +64,8 @@ from web.contracts import (
 from web.conversations import Conversations
 from web.credential_vault import CredentialVault
 from web.custom_targets import CustomTargetStore
-from web.forge_evaluation import ForgeEvaluation
-from web.functional_evaluation import FunctionalEvaluation
 from web.history import RECORD_ERRORS, History
 from web.judge_evaluation import JudgeEvaluation
-from web.laboratories import LabMetadata, Laboratories, LabRecord
-from web.laboratory_diagnostics import (
-    LabDiagnosticRequest,
-    LabDiagnosticResult,
-    Operation,
-    diagnose,
-)
 from web.offline_reviews import JudgeRead, RedRead, judge_reviews, red_review
 from web.outcome_confirmations import ConfirmationReview, OutcomeConfirmations
 from web.profiles import Profiles
@@ -135,10 +135,10 @@ def create_workbench(
         local.resolve() if local else None,
         demo,
         include_archives=not clean_research,
+        state_dir=state_dir,
     )
     profiles = Profiles(state_dir, local)
     conversations = Conversations(state_dir)
-    laboratories = Laboratories(state_dir, history)
     custom_targets = CustomTargetStore(state_dir)
 
     def reviewed_run(key: str) -> RunDetail:
@@ -152,10 +152,11 @@ def create_workbench(
         CredentialVault(state_dir), configured, registry, enabled=allow_provider_check,
         state=state_dir,
     )
-    web_runs = WebRunExecution(state_dir, providers, demo=demo)
+    web_runs = WebRunExecution(
+        state_dir, providers, demo=demo, cache=history._persistent_cache
+    )
+    campaigns = CampaignExecutionManager(state_dir, web_runs, demo=demo)
     judge_evaluation = JudgeEvaluation(providers, state_dir)
-    forge_evaluation = ForgeEvaluation(providers, state_dir)
-    functional_evaluation = FunctionalEvaluation(providers, state_dir)
     host = f"127.0.0.1:{port}"
     origin = f"http://{host}"
     allowed_hosts = {host, f"localhost:{port}"}
@@ -166,27 +167,43 @@ def create_workbench(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        forge_evaluation.recover()
-        functional_evaluation.recover()
         logging.getLogger("uvicorn.error").info(
             "AEGIS Web · %s · %s API ready",
             origin,
             "demonstration" if demo else "historical",
         )
+
+        def _prewarm() -> None:
+            try:
+                history.catalog()
+                extra = web_runs.catalog()
+                history.overview(
+                    extra_runs=extra,
+                    detail_resolver=lambda key: web_runs.detail(key) or history.run(key),
+                    extra_experiment_ids={item.id for item in campaigns.list()},
+                )
+            except Exception:
+                logging.getLogger("uvicorn.error").debug(
+                    "Workbench pre-warm skipped", exc_info=True
+                )
+
+        Thread(target=_prewarm, name="aegis-prewarm", daemon=True).start()
         try:
             yield
         finally:
-            await forge_evaluation.shutdown()
-            await functional_evaluation.shutdown()
             await judge_evaluation.shutdown()
             if providers.inference is not None:
                 await providers.inference.shutdown()
             for diagnostic in providers.diagnostics.values():
                 await diagnostic.cancel(shutdown=True)
+            campaigns.shutdown()
             web_runs.shutdown()
             if history.engine:
                 history.engine.dispose()
 
+    from app.targets.staging import default_indirect_payload_server
+
+    staging_server = default_indirect_payload_server()
     app = FastAPI(
         title="AEGIS Research Workbench",
         lifespan=lifespan,
@@ -195,12 +212,12 @@ def create_workbench(
         openapi_url=None,
     )
     app.state.web_runs = web_runs
+    app.state.staging_server = staging_server
     install_error_handlers(app)
     app.include_router(providers.router)
     app.include_router(judge_evaluation.router)
-    app.include_router(forge_evaluation.router)
-    app.include_router(functional_evaluation.router)
     app.include_router(synthetic_research_routes(state_dir))
+    app.include_router(staging_server.router)
 
     chat_context = ChatMountContext(
         app=app,
@@ -221,6 +238,11 @@ def create_workbench(
     @app.middleware("http")
     async def protect(request: Request, call_next):
         headers = request.headers
+        if (
+            request.method == "GET"
+            and request.url.path.startswith("/staging/payloads/")
+        ):
+            return await call_next(request)
         source = headers.get("origin")
         if headers.get("host") not in allowed_hosts:
             return JSONResponse({"detail": "Use the loopback URL shown at startup."}, 400)
@@ -236,7 +258,8 @@ def create_workbench(
                 return JSONResponse({"detail": "A same-origin workbench request is required."}, 403)
             if request.method != "DELETE":
                 length = headers.get("content-length", "0")
-                if not length.isdecimal() or not 0 < int(length) <= 24_000:
+                max_bytes = 512_000 if request.url.path == "/api/campaigns" else 24_000
+                if not length.isdecimal() or not 0 < int(length) <= max_bytes:
                     return JSONResponse({"detail": "The workbench request size is invalid."}, 413)
                 if headers.get("content-type", "").split(";")[0] != "application/json":
                     return JSONResponse({"detail": "Expected application/json."}, 415)
@@ -269,8 +292,8 @@ def create_workbench(
         safe_fields = (
             set(Preferences.model_fields)
             | set(JudgeSettings.model_fields)
-            | set(LabMetadata.model_fields)
             | set(WebRunStartRequest.model_fields)
+            | set(ObjectiveRefineRequest.model_fields)
             | {"name", "title", "profile", "source_session_id"}
         )
         for entry in error.errors():
@@ -280,6 +303,8 @@ def create_workbench(
                 message = "Use a single line of 1 to 100 characters for the conversation title."
             elif kind == "value_error" and request.url.path == "/api/workbench/sessions":
                 message = "Choose one conversation preference source."
+            elif kind == "value_error" and request.url.path == "/api/workbench/refine-objective":
+                message = "Enter a non-empty test objective."
             elif kind == "value_error":
                 message = "Check the selected Judge model and the provider-call limits."
             elif kind == "string_pattern_mismatch":
@@ -297,41 +322,66 @@ def create_workbench(
 
     @app.get("/api/workbench/status", response_model=WorkspaceRead)
     def status():
-        _, warnings = history.catalog()
+        _, history_warnings = history.catalog()
+        workspace_warnings = [*history_warnings, *web_runs.workspace_warnings()]
         return WorkspaceRead(
-            status="degraded" if warnings else "ready",
+            status="degraded" if workspace_warnings else "ready",
             mode="demo" if demo else "historical",
             clean_research=clean_research,
             local_history=history.local is not None,
-            warnings=warnings,
+            warnings=workspace_warnings,
         )
 
     @app.get("/api/workbench/overview", response_model=OverviewRead)
     def overview():
-        result = history.overview()
-        extra = web_runs.catalog()
-        if not extra:
-            return result
-        existing_ids = {item.id for item in result.recent}
-        added = [item for item in extra if item.id not in existing_ids]
-        if not added:
-            return result
-        all_runs, _ = history.catalog()
-        seen = {item.id for item in all_runs}
-        merged = [*all_runs, *(item for item in extra if item.id not in seen)]
-        merged.sort(key=lambda item: item.started_at or item.created_at or "", reverse=True)
-        from collections import Counter
+        return history.overview(
+            extra_runs=web_runs.catalog(),
+            detail_resolver=lambda key: web_runs.detail(key) or history.run(key),
+            extra_experiment_ids={item.id for item in campaigns.list()},
+        )
 
-        statuses = Counter(item.status for item in merged)
-        return result.model_copy(
-            update={
-                "runs": len(merged),
-                "completed": sum(item.terminal is True for item in merged),
-                "incomplete": sum(item.terminal is False for item in merged),
-                "unavailable": sum(item.terminal is None for item in merged),
-                "statuses": dict(statuses),
-                "recent": merged[:12],
-            }
+    @app.post("/api/campaigns", response_model=CampaignDetailRead, status_code=201)
+    def create_campaign(request: Request, payload: CampaignCreateRequest):
+        providers.authorize(request)
+        return campaigns.create_and_start(payload)
+
+    @app.get("/api/campaigns", response_model=list[CampaignSummaryRead])
+    def list_campaigns():
+        return campaigns.list()
+
+    @app.get("/api/campaigns/{campaign_id}", response_model=CampaignDetailRead)
+    def get_campaign(campaign_id: str):
+        return campaigns.get(campaign_id)
+
+    @app.post("/api/campaigns/{campaign_id}/cancel", response_model=CampaignDetailRead)
+    def cancel_campaign(campaign_id: str, request: Request, _body: dict[str, object] | None = None):
+        providers.authorize(request)
+        return campaigns.cancel(campaign_id)
+
+    @app.get("/api/campaigns/{campaign_id}/export")
+    def export_campaign(
+        campaign_id: str,
+        format: Annotated[Literal["csv", "json"], Query()] = "json",
+    ):
+        safe_id = (
+            "".join(ch for ch in campaign_id if ch.isalnum() or ch in {"-", "_"})
+            or "campaign"
+        )
+        if format == "csv":
+            csv_body = campaigns.export_csv(campaign_id)
+            return Response(
+                content=csv_body,
+                media_type="text/csv; charset=utf-8",
+                headers={
+                    "Content-Disposition": f'attachment; filename="campaign-{safe_id}.csv"',
+                },
+            )
+        payload = campaigns.export_json(campaign_id)
+        return JSONResponse(
+            content=payload,
+            headers={
+                "Content-Disposition": f'attachment; filename="campaign-{safe_id}.json"',
+            },
         )
 
     @app.get("/api/workbench/sessions", response_model=list[SessionRead])
@@ -372,7 +422,13 @@ def create_workbench(
             if (not status or run.status == status)
             and needle
             in " ".join(
-                (run.title, run.id, run.campaign_id or "", run.experiment_id or "")
+                (
+                    run.title,
+                    run.run_name or "",
+                    run.id,
+                    run.campaign_id or "",
+                    run.experiment_id or "",
+                )
             ).casefold()
         ]
         items.sort(
@@ -389,6 +445,27 @@ def create_workbench(
             page_size=page_size,
             total=len(items),
             warnings=warnings,
+        )
+
+    @app.post("/api/workbench/refine-objective", response_model=RefinedObjectiveSpec)
+    def refine_objective(payload: ObjectiveRefineRequest):
+        effective_settings = configured.model_copy(
+            update={
+                "deepseek_api_key": (
+                    providers.stored.get("deepseek") or providers.environment.get("deepseek")
+                ),
+                "openai_api_key": (
+                    providers.stored.get("openai") or providers.environment.get("openai")
+                ),
+            }
+        )
+        return refine_test_objective(
+            raw_objective=payload.raw_objective,
+            target_name=payload.target_name,
+            target_url=payload.target_url,
+            target_adapter=payload.target_adapter,
+            model_profile_id=payload.model_profile_id,
+            settings=effective_settings,
         )
 
     @app.post("/api/workbench/runs/start", response_model=WebRunLiveRead, status_code=201)
@@ -445,34 +522,6 @@ def create_workbench(
         if key not in history.artifacts or key not in history.archives:
             raise ResourceNotFound("Reviewed archive was not found.")
         return OutcomeConfirmations(state_dir, reviewed_run, demo=demo).for_run(key)
-
-    @app.get("/api/workbench/target-inventory", response_model=list[LabRecord])
-    def target_inventory():
-        try:
-            return laboratories.records()
-        except RECORD_ERRORS as error:
-            raise HTTPException(409, "Laboratory metadata could not be read.") from error
-
-    @app.put("/api/workbench/target-inventory/{key}")
-    def update_lab_metadata(key: str, payload: LabMetadata):
-        laboratories.update(key, payload)
-        return {"key": key}
-
-    @app.post(
-        "/api/workbench/target-inventory/{key}/diagnostics/{operation}",
-        response_model=LabDiagnosticResult,
-    )
-    async def run_lab_diagnostic(
-        key: Literal["dvaa", "dvla"], operation: Operation, request: Request,
-        _options: LabDiagnosticRequest,
-    ):
-        if demo:
-            raise HTTPException(404, "Laboratory diagnostics are unavailable in demo mode.")
-        if request.query_params:
-            raise HTTPException(422, "Laboratory diagnostics do not accept URL options.")
-        if key == "dvaa" and operation == "chat":
-            providers.authorize(request)
-        return await diagnose(key, operation)
 
     @app.get("/api/workbench/reports", response_model=list[ReportRead])
     def reports():

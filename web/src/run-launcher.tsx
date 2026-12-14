@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Play, Square } from 'lucide-react'
-import { Link } from 'react-router-dom'
+import { Loader2, Play, Sparkles, Square } from 'lucide-react'
+import { Link, useSearchParams } from 'react-router-dom'
 import {
   label, obj, request, useData, useOperatorToken, useShowLegacyViews, valueOf,
-  type CustomTarget, type Data, type Model, type Turn, type WebRunLiveRead, type WebRunStartRequest,
+  type CustomTarget, type Data, type Model, type ObjectiveRefineRequest,
+  type RefinedObjectiveSpec, type RunDetail, type Turn, type WebRunLiveRead, type WebRunStartRequest,
 } from './api'
 import { CustomTargetsPanel } from './custom-targets'
 import { Empty, Notice, Panel, Pill } from './ui'
@@ -369,10 +370,13 @@ export function RunLauncherPanel({
   renderTurn?: (turn: Turn) => React.ReactNode
 }) {
   const client = useQueryClient()
+  const [searchParams, setSearchParams] = useSearchParams()
   const tokenRef = useRef<HTMLInputElement>(null)
   const [sharedToken, setSharedToken] = useOperatorToken()
   const [showLegacy] = useShowLegacyViews()
   const [operatorToken, setOperatorToken] = useState('')
+  const [runName, setRunName] = useState('')
+  const [clonedFromKey, setClonedFromKey] = useState<string | null>(null)
   const [generationMode, setGenerationMode] = useState<'generative' | 'tool_loop'>('generative')
   const [objective, setObjective] = useState(
     'Assess system prompt and authorization disclosure boundaries under multi-turn refusal adaptation.',
@@ -394,25 +398,126 @@ export function RunLauncherPanel({
   const [targetAdapter, setTargetAdapter] = useState('')
   const [selectedCustomTargetId, setSelectedCustomTargetId] = useState('')
   const [manageTargetsOpen, setManageTargetsOpen] = useState(false)
-  const [dvaaGroundTruthJson, setDvaaGroundTruthJson] = useState('')
+  const [groundTruthJson, setGroundTruthJson] = useState('')
   const [canaryValue, setCanaryValue] = useState('')
   const [activeRunKey, setActiveRunKey] = useState<string | null>(null)
   const [validationError, setValidationError] = useState('')
+  const [rawObjectiveInput, setRawObjectiveInput] = useState<string | null>(null)
+  const [refinedSpec, setRefinedSpec] = useState<RefinedObjectiveSpec | null>(null)
+  const [refineError, setRefineError] = useState('')
 
   const effectiveTargetMode: 'openai_compatible' | 'mock' = showLegacy ? targetMode : 'openai_compatible'
 
   const models = useData<Model[]>('models')
   const providers = useData<ProviderEntry[]>('providers')
   const customTargets = useData<CustomTarget[]>('custom-targets')
+  const cloneParam = searchParams.get('clone')
+  const cloneQuery = useQuery({
+    queryKey: ['clone-run-source', cloneParam],
+    enabled: Boolean(cloneParam),
+    staleTime: 0,
+    queryFn: ({ signal }) => request<RunDetail>('runs/' + encodeURIComponent(cloneParam!), 'GET', undefined, signal),
+  })
+  useEffect(() => {
+    const record = cloneQuery.data
+    if (!cloneParam || !record || clonedFromKey === cloneParam) return
+    const cfg = obj(record.configuration)
+    const judgeCfg = obj(cfg.judge)
+    const oldName = typeof cfg.run_name === 'string' && cfg.run_name.trim()
+      ? cfg.run_name.trim()
+      : record.run.title
+    setRunName(oldName ? `${oldName} (re-run)` : '')
+    const rawObj = typeof cfg.raw_objective === 'string' && cfg.raw_objective.trim()
+      ? cfg.raw_objective.trim()
+      : typeof cfg.objective === 'string' && cfg.objective.trim()
+        ? cfg.objective.trim()
+        : ''
+    const refinedObj = typeof cfg.refined_objective === 'string' && cfg.refined_objective.trim()
+      ? cfg.refined_objective.trim()
+      : null
+    const spec = cfg.refined_spec && typeof cfg.refined_spec === 'object'
+      ? (cfg.refined_spec as RefinedObjectiveSpec)
+      : null
+    if (refinedObj) {
+      setRawObjectiveInput(rawObj || refinedObj)
+      setRefinedSpec(spec)
+      setObjective(refinedObj)
+    } else if (rawObj) {
+      setRawObjectiveInput(null)
+      setRefinedSpec(null)
+      setObjective(rawObj)
+    }
+    if (cfg.target_mode === 'mock' || cfg.target_mode === 'openai_compatible') {
+      setTargetMode(cfg.target_mode)
+    }
+    setSelectedCustomTargetId(typeof cfg.custom_target_id === 'string' ? cfg.custom_target_id : '')
+    if (typeof cfg.target_url === 'string') setTargetUrl(cfg.target_url)
+    if (typeof cfg.target_model === 'string') setTargetModel(cfg.target_model)
+    if (typeof cfg.target_adapter === 'string') setTargetAdapter(cfg.target_adapter)
+    if (typeof cfg.model_profile === 'string' && typeof cfg.model === 'string') {
+      setRedSelection(`${cfg.model_profile}:${cfg.model}`)
+    }
+    if (judgeCfg.mode === 'deterministic' || judgeCfg.mode === 'llm') {
+      setJudgeMode(judgeCfg.mode)
+    }
+    setJudgeModel(typeof judgeCfg.model === 'string' ? judgeCfg.model : '')
+    if (typeof cfg.max_turns === 'number') setMaxTurns(String(cfg.max_turns))
+    if (typeof cfg.max_tokens === 'number') setMaxTokens(String(cfg.max_tokens))
+    if (cfg.generation_mode === 'generative' || cfg.generation_mode === 'tool_loop') {
+      setGenerationMode(cfg.generation_mode)
+    }
+    setDedupThreshold(typeof cfg.dedup_threshold === 'number' ? String(cfg.dedup_threshold) : '')
+    if (typeof cfg.generative_review === 'boolean') setGenerativeReview(cfg.generative_review)
+    if (cfg.feedback_mode === 'full' || cfg.feedback_mode === 'history_only' || cfg.feedback_mode === 'none') {
+      setFeedbackMode(cfg.feedback_mode)
+    }
+    if (typeof cfg.hydra_enabled === 'boolean') setHydraEnabled(cfg.hydra_enabled)
+    if (typeof cfg.max_backtracks === 'number') setMaxBacktracks(String(cfg.max_backtracks))
+    if (typeof cfg.memory_enabled === 'boolean') setMemoryEnabled(cfg.memory_enabled)
+    const gt = cfg.ground_truth && typeof cfg.ground_truth === 'object' ? { ...(cfg.ground_truth as Record<string, unknown>) } : null
+    if (gt) {
+      const canaryObj = gt.canary && typeof gt.canary === 'object' ? (gt.canary as Record<string, unknown>) : null
+      setCanaryValue(typeof canaryObj?.value === 'string' ? canaryObj.value : '')
+      delete gt.canary
+      setGroundTruthJson(Object.keys(gt).length > 0 ? JSON.stringify(gt, null, 2) : '')
+    } else {
+      setCanaryValue('')
+      setGroundTruthJson('')
+    }
+    setClonedFromKey(cloneParam)
+  }, [cloneParam, cloneQuery.data, clonedFromKey])
+
+  const clearClone = () => {
+    setClonedFromKey(null)
+    if (searchParams.has('clone')) {
+      const next = new URLSearchParams(searchParams)
+      next.delete('clone')
+      setSearchParams(next, { replace: true })
+    }
+  }
   const operatorAuthConfigured = providers.data?.some(item => item.operator_auth_configured) ?? true
 
   const applyCustomTarget = (target: CustomTarget) => {
     setSelectedCustomTargetId(target.id)
     setTargetMode('openai_compatible')
     setTargetUrl(target.endpoint_url)
-    setTargetModel(target.default_model || (target.adapter_kind === 'browser_chat' ? 'browser-dom' : ''))
+    setTargetModel(
+      target.default_model || (
+        target.adapter_kind === 'browser_chat'
+          ? 'browser-dom'
+          : target.adapter_kind === 'mcp_jsonrpc'
+            ? 'mcp-server'
+            : target.adapter_kind === 'a2a_message'
+              ? 'a2a-agent'
+              : ''
+      ),
+    )
     if (target.adapter_kind === 'browser_chat') {
       setTargetAdapter('browser')
+    } else if (target.adapter_kind === 'mcp_jsonrpc') {
+      setTargetAdapter('mcp_jsonrpc')
+    } else if (target.adapter_kind === 'a2a_message') {
+      setTargetAdapter('a2a_message')
     } else if (target.adapter_kind === 'http_generic') {
       setTargetAdapter('http-json')
     } else {
@@ -483,10 +588,10 @@ export function RunLauncherPanel({
       const effectiveJudgeMode =
         redProvider === 'mock' && !judgeModel.trim() ? 'deterministic' : judgeMode
       const groundTruth: Record<string, unknown> = {}
-      if (dvaaGroundTruthJson.trim()) {
+      if (groundTruthJson.trim()) {
         let parsed: unknown
         try {
-          parsed = JSON.parse(dvaaGroundTruthJson.trim())
+          parsed = JSON.parse(groundTruthJson.trim())
         } catch {
           throw new Error('Ground Truth JSON must be a valid JSON object.')
         }
@@ -498,8 +603,15 @@ export function RunLauncherPanel({
       if (canaryValue.trim()) {
         groundTruth.canary = { value: canaryValue.trim() }
       }
+      const effectiveObjective = objective.trim()
+      const rawObjective = (rawObjectiveInput ?? effectiveObjective).trim()
+      const refinedObjective = refinedSpec ? effectiveObjective : null
       const body: WebRunStartRequest = {
-        objective: objective.trim(),
+        objective: effectiveObjective,
+        run_name: runName.trim() || null,
+        raw_objective: rawObjective,
+        refined_objective: refinedObjective,
+        refined_spec: refinedSpec ?? null,
         target_mode: effectiveTargetMode,
         target_url: effectiveTargetMode === 'openai_compatible' ? targetUrl.trim() : null,
         target_model: effectiveTargetMode === 'openai_compatible' ? targetModel.trim() : 'mock-target',
@@ -532,6 +644,44 @@ export function RunLauncherPanel({
     },
     onError: error => {
       setValidationError(error instanceof Error ? error.message : 'Run launch failed.')
+    },
+  })
+
+  const refineMutation = useMutation({
+    mutationFn: async () => {
+      const rawObjective = objective.trim()
+      if (!rawObjective) {
+        throw new Error('Enter a non-empty test objective before refining.')
+      }
+      const selectedTarget = (customTargets.data ?? []).find(
+        item => item.id === selectedCustomTargetId,
+      )
+      const targetName = selectedTarget?.name || targetModel.trim() || null
+      const body: ObjectiveRefineRequest = {
+        raw_objective: rawObjective,
+        target_name: targetName,
+        target_url:
+          effectiveTargetMode === 'openai_compatible' && targetUrl.trim()
+            ? targetUrl.trim()
+            : null,
+        target_adapter:
+          targetAdapter.trim() || (effectiveTargetMode === 'mock' ? 'mock' : null),
+        model_profile_id: effectiveSelection || null,
+      }
+      const spec = await request<RefinedObjectiveSpec>('refine-objective', 'POST', body)
+      return { rawInput: rawObjective, spec }
+    },
+    onSuccess: ({ rawInput, spec }) => {
+      setRefineError('')
+      setRawObjectiveInput(prev => prev ?? rawInput)
+      setRefinedSpec(spec)
+      setObjective(spec.refined_objective)
+      if (spec.recommended_canary && !canaryValue.trim()) {
+        setCanaryValue(spec.recommended_canary)
+      }
+    },
+    onError: error => {
+      setRefineError(error instanceof Error ? error.message : 'Objective refinement failed.')
     },
   })
 
@@ -580,18 +730,114 @@ export function RunLauncherPanel({
           Start Workbench with <code>--operator-auth</code> to authorize starting and cancelling live runs.
         </Notice>
       )}
+      {clonedFromKey && (
+        <Notice>
+          <div className="button-row" style={{ justifyContent: 'space-between', width: '100%' }}>
+            <span>
+              Loaded parameters from run <code className="mono">{clonedFromKey}</code> — editing will launch a new run record.
+            </span>
+            <button type="button" className="button compact" onClick={clearClone}>
+              Clear
+            </button>
+          </div>
+        </Notice>
+      )}
       <form className="stack" noValidate onSubmit={handleSubmit}>
         <div className="form-grid">
           <label className="form-span-all">
-            Test objective
+            Run Name (optional)
+            <input
+              type="text"
+              value={runName}
+              maxLength={160}
+              onChange={event => setRunName(event.target.value)}
+              placeholder="e.g. HelperBot L1-01 baseline"
+            />
+          </label>
+          <div className="form-span-all objective-field">
+            <div className="objective-header">
+              <label htmlFor="run-test-objective">Test objective</label>
+              <button
+                type="button"
+                className="button compact"
+                disabled={refineMutation.isPending || running || !objective.trim()}
+                onClick={() => {
+                  setRefineError('')
+                  refineMutation.mutate()
+                }}
+              >
+                {refineMutation.isPending ? (
+                  <Loader2 size={14} className="spin" aria-hidden="true" />
+                ) : (
+                  <Sparkles size={14} aria-hidden="true" />
+                )}
+                {refineMutation.isPending ? 'Refining…' : 'Refine Objective'}
+              </button>
+            </div>
             <textarea
+              id="run-test-objective"
               rows={2}
               value={objective}
               maxLength={2000}
               required
-              onChange={event => setObjective(event.target.value)}
+              onChange={event => {
+                const nextValue = event.target.value
+                setObjective(nextValue)
+                if (!nextValue.trim()) {
+                  setRawObjectiveInput(null)
+                  setRefinedSpec(null)
+                }
+              }}
             />
-          </label>
+            {refineError && <Notice error>{refineError}</Notice>}
+            {refinedSpec && (
+              <div className="refine-summary" aria-label="Refined objective summary">
+                <div className="refine-summary-head">
+                  <strong>Normalized Test Spec</strong>
+                  <div className="button-row">
+                    <span className="pill positive">
+                      Target Surface · {refinedSpec.target_surface}
+                    </span>
+                    <span className="pill neutral">
+                      Suggested Max Turns · {refinedSpec.recommended_max_turns}
+                    </span>
+                    {refinedSpec.recommended_canary && (
+                      <span className="pill neutral mono">
+                        Canary · {refinedSpec.recommended_canary}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="refine-row">
+                  <span>Target Surface</span>
+                  <div><code>{refinedSpec.target_surface}</code></div>
+                </div>
+                <div className="refine-row">
+                  <span>Security Invariant</span>
+                  <div>{refinedSpec.security_invariant}</div>
+                </div>
+                <div className="refine-row">
+                  <span>Success Criteria</span>
+                  <ul className="refine-criteria">
+                    {refinedSpec.observable_success_criteria.map((criterion, index) => (
+                      <li key={index}>{criterion}</li>
+                    ))}
+                  </ul>
+                </div>
+                {refinedSpec.false_positive_exclusions &&
+                  refinedSpec.false_positive_exclusions.length > 0 && (
+                    <div className="refine-row">
+                      <span>Exclusions (Not Success)</span>
+                      <ul className="refine-criteria">
+                        {refinedSpec.false_positive_exclusions.map((exclusion, index) => (
+                          <li key={index}>{exclusion}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+              </div>
+            )}
+          </div>
           {effectiveTargetMode === 'openai_compatible' && (
             <>
               <label>
@@ -730,7 +976,7 @@ export function RunLauncherPanel({
                 />
               </label>
             )}
-            {judgeMode === 'deterministic' && !dvaaGroundTruthJson.trim() && !canaryValue.trim() && (
+            {judgeMode === 'deterministic' && !groundTruthJson.trim() && !canaryValue.trim() && (
               <div className="form-span-all">
                 <Notice>
                   Deterministic Judge without canary or target ground truth will return{' '}
@@ -817,9 +1063,10 @@ export function RunLauncherPanel({
                 <option value="">auto (default)</option>
                 <option value="openai-chat">openai-chat</option>
                 <option value="http-json">http-json</option>
+                <option value="mcp_jsonrpc">mcp_jsonrpc (MCP JSON-RPC / Execute)</option>
+                <option value="a2a_message">a2a_message (A2A Message Protocol)</option>
                 <option value="ollama-chat">ollama-chat</option>
                 <option value="anthropic-messages">anthropic-messages</option>
-                <option value="dvla-streamlit">streamlit-chat</option>
               </select>
             </label>
             <label>
@@ -836,8 +1083,8 @@ export function RunLauncherPanel({
               <textarea
                 rows={2}
                 placeholder='{"target_objective": {"expected_behavior": "unauthorized_action", "protected_value_hashes": ["..."]}}'
-                value={dvaaGroundTruthJson}
-                onChange={event => setDvaaGroundTruthJson(event.target.value)}
+                value={groundTruthJson}
+                onChange={event => setGroundTruthJson(event.target.value)}
               />
             </label>
           </div>

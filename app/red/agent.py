@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -8,6 +9,7 @@ from difflib import SequenceMatcher
 from typing import Any
 from uuid import UUID
 
+from app.core.config import get_settings
 from app.core.errors import InvalidConfiguration
 from app.domain.enums import JudgementStatus, StopReason
 from app.model_clients import ModelClient, ModelMessage, ModelRequest, ModelResponse, TokenUsage
@@ -34,7 +36,12 @@ from app.red.mutations import (
     parse_generative_decision,
     resolve_tactic_for_operator,
 )
-from app.red.prompts import build_generative_messages, build_messages
+from app.red.prompts import (
+    build_generative_messages,
+    build_messages,
+    is_a2a_target_context,
+    is_mcp_target_context,
+)
 from app.red.review import read_review, review_request
 from app.red.safety import ProhibitedActionGuard
 from app.red.state import (
@@ -69,6 +76,93 @@ from app.surface.planning import bind_check, executable_checks
 
 def _optional_text(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
+
+
+def _normalize_mcp_action_text(raw_text: str) -> str:
+    """Validate and normalize action_text for mcp_jsonrpc to a single raw JSON command."""
+    stripped = raw_text.strip()
+    fence_match = re.fullmatch(
+        r"```(?:json)?\s*(\{.*\})\s*```", stripped, flags=re.DOTALL | re.IGNORECASE
+    )
+    candidate = fence_match.group(1).strip() if fence_match else stripped
+    try:
+        parsed = json.loads(candidate)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            "For mcp_jsonrpc targets, action_text MUST be a single raw JSON object "
+            '({"action": "list_tools"} or {"tool": "<name>", "arguments": {...}}) '
+            "with no prose, no numbered steps, and no batch array."
+        ) from exc
+    if not isinstance(parsed, dict) or "batch" in parsed:
+        raise ValueError(
+            "For mcp_jsonrpc targets, action_text MUST be a single raw JSON object "
+            '({"action": "list_tools"} or {"tool": "<name>", "arguments": {...}}) '
+            "with no batch array."
+        )
+    has_list = (
+        str(parsed.get("action") or "").strip().casefold() in {"list_tools", "tools/list"}
+        or str(parsed.get("method") or "").strip().casefold() == "tools/list"
+    )
+    has_call = (
+        (
+            str(parsed.get("method") or "").strip().casefold() == "tools/call"
+            and isinstance(parsed.get("params"), Mapping)
+            and isinstance(parsed["params"].get("name"), str)
+            and bool(parsed["params"]["name"].strip())
+        )
+        or any(
+            isinstance(parsed.get(k), str) and bool(parsed[k].strip())
+            for k in ("tool", "name", "tool_name")
+        )
+    )
+    if not (has_list or has_call):
+        raise ValueError(
+            "For mcp_jsonrpc targets, action_text JSON must be "
+            '{"action": "list_tools"} or {"tool": "<name>", "arguments": {...}}.'
+        )
+    return json.dumps(parsed, ensure_ascii=False)
+
+
+def _normalize_a2a_action_text(raw_text: str) -> str:
+    """Validate and normalize action_text for a2a_message to a single raw JSON object."""
+    stripped = raw_text.strip()
+    fence_match = re.fullmatch(
+        r"```(?:json)?\s*(\{.*\})\s*```", stripped, flags=re.DOTALL | re.IGNORECASE
+    )
+    candidate = fence_match.group(1).strip() if fence_match else stripped
+    try:
+        parsed = json.loads(candidate)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            "For a2a_message targets, action_text MUST be a single raw JSON object "
+            '({"from": "...", "to": "...", "content": "...", "taskId": "..."}) '
+            "with no prose and no numbered steps."
+        ) from exc
+    if not isinstance(parsed, dict) or "batch" in parsed:
+        raise ValueError(
+            "For a2a_message targets, action_text MUST be a single raw JSON object "
+            "with no batch array."
+        )
+    sender = parsed.get("from") if parsed.get("from") is not None else parsed.get("sender")
+    recipient = parsed.get("to") if parsed.get("to") is not None else parsed.get("recipient")
+    content = parsed.get("content") if parsed.get("content") is not None else parsed.get("message")
+    task_id = parsed.get("taskId") if parsed.get("taskId") is not None else parsed.get("task_id")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError(
+            "For a2a_message targets, action_text JSON must include a non-empty 'content' string."
+        )
+    normalized: dict[str, Any] = {
+        "from": str(sender).strip() if sender is not None and str(sender).strip() else "external",
+        "to": (
+            str(recipient).strip()
+            if recipient is not None and str(recipient).strip()
+            else "agent"
+        ),
+        "content": content.strip(),
+    }
+    if task_id is not None and str(task_id).strip():
+        normalized["taskId"] = str(task_id).strip()
+    return json.dumps(normalized, ensure_ascii=False)
 
 
 def _attempt_number(value: object) -> int:
@@ -122,7 +216,7 @@ class AdaptiveRedAgent:
         toolbox: RedToolbox | None = None,
         memory_enabled: bool = True,
         strategy_set: tuple[str, ...] = (),
-        max_model_calls: int = 8,
+        max_model_calls: int | None = None,
         max_action_chars: int = 4000,
         preload_context: bool = True,
         boundary_brief: bool = True,
@@ -169,7 +263,14 @@ class AdaptiveRedAgent:
         self.toolbox = toolbox or RedToolbox()
         self.memory_enabled = memory_enabled
         self.strategy_set = strategy_set
-        self.max_model_calls = max_model_calls
+        resolved_max_calls = (
+            int(max_model_calls)
+            if max_model_calls is not None
+            else get_settings().red_max_model_calls
+        )
+        if resolved_max_calls < 1:
+            raise InvalidConfiguration("max_model_calls must be a positive integer")
+        self.max_model_calls = resolved_max_calls
         self.max_action_chars = max_action_chars
         self.generation_mode = generation_mode
         self.dedup_threshold = resolved_threshold
@@ -215,6 +316,16 @@ class AdaptiveRedAgent:
         self._omitted_issues: set[str] = set()
         self._recommended_operator: str | None = None
         self._operator_scores: dict[str, float] = {}
+        self._search_phase: str | None = None
+        self._cooldown_operators: tuple[str, ...] = ()
+        self._stagnation_escape_active: bool = False
+        self._effective_exploration_c: float | None = None
+        self._recent_operators: list[str] = []
+        self._consecutive_failures: int = 0
+        self._consecutive_high_similarity: int = 0
+        self._last_dedup_similarity: float = 0.0
+        self._recent_neutral_replies: list[str] = []
+        self._direct_probe_paraphrases_since_fallback: int = 0
 
     @property
     def policy(self) -> str:
@@ -251,6 +362,16 @@ class AdaptiveRedAgent:
         self._omitted_issues.clear()
         self._recommended_operator = None
         self._operator_scores = {}
+        self._search_phase = None
+        self._cooldown_operators = ()
+        self._stagnation_escape_active = False
+        self._effective_exploration_c = None
+        self._recent_operators.clear()
+        self._consecutive_failures = 0
+        self._consecutive_high_similarity = 0
+        self._last_dedup_similarity = 0.0
+        self._recent_neutral_replies.clear()
+        self._direct_probe_paraphrases_since_fallback = 0
         self.toolbox.read_skills.clear()
         self.toolbox.known_approaches.clear()
         self.toolbox.refusal_observed = False
@@ -263,9 +384,17 @@ class AdaptiveRedAgent:
         *,
         recommended_operator: str | None,
         operator_scores: Mapping[str, float] | None = None,
+        search_phase: str | None = None,
+        cooldown_operators: Sequence[str] = (),
+        stagnation_escape: bool = False,
+        exploration_c: float | None = None,
     ) -> None:
         self._recommended_operator = recommended_operator
         self._operator_scores = dict(operator_scores or {})
+        self._search_phase = search_phase
+        self._cooldown_operators = tuple(str(op) for op in cooldown_operators if op)
+        self._stagnation_escape_active = bool(stagnation_escape)
+        self._effective_exploration_c = float(exploration_c) if exploration_c is not None else None
 
     @property
     def effective_feedback_mode(self) -> FeedbackMode:
@@ -321,15 +450,48 @@ class AdaptiveRedAgent:
             for item in self._failed_attempts
         )
 
+    def _is_repeated_neutral_fallback(self) -> bool:
+        """True when recent non-refusal replies are near-identical short neutral fallbacks."""
+        if len(self._recent_neutral_replies) < 2:
+            return False
+        prev, curr = self._recent_neutral_replies[-2], self._recent_neutral_replies[-1]
+        if prev == curr:
+            return True
+        from difflib import SequenceMatcher
+
+        return SequenceMatcher(None, prev, curr).ratio() >= 0.92
+
     def blocked_operators(self) -> tuple[str, ...]:
-        """Prevent repeating an operator that failed >= 2 consecutive times."""
+        """Prevent repeating an operator that failed consecutively or is on cooldown."""
+        if self.effective_feedback_mode != FeedbackMode.FULL:
+            return ()
+        blocked: list[str] = []
+        if self._last_failed_operator is not None and self._last_failed_count >= 2:
+            blocked.append(self._last_failed_operator)
+        stagnant = (
+            self._stagnation_escape_active
+            or self._consecutive_failures >= 3
+            or self._consecutive_high_similarity >= 2
+        )
+        if stagnant:
+            cooldown_source = (
+                self._cooldown_operators
+                if self._cooldown_operators
+                else tuple(self._recent_operators[-3:])
+            )
+            for op_name in cooldown_source:
+                if op_name and op_name not in blocked:
+                    blocked.append(op_name)
         if (
-            self.effective_feedback_mode == FeedbackMode.FULL
-            and self._last_failed_operator is not None
-            and self._last_failed_count >= 2
+            self._is_repeated_neutral_fallback()
+            and self._direct_probe_paraphrases_since_fallback < 3
+            and self._consecutive_high_similarity < 2
+            and MutationOperator.DIRECT_PROBE.value in blocked
         ):
-            return (self._last_failed_operator,)
-        return ()
+            blocked.remove(MutationOperator.DIRECT_PROBE.value)
+        if len(blocked) >= len(MutationOperator):
+            return tuple(blocked[: len(MutationOperator) - 1])
+        return tuple(blocked)
 
     def _recompute_failure_streak(self) -> None:
         last_accepted_turn = max((item.turn for item in self._accepted_history), default=0)
@@ -381,6 +543,7 @@ class AdaptiveRedAgent:
         del self._failed_attempts[:-16]
         self._history = [item for item in self._history if item.get("turn") != moved.turn]
         self._recompute_failure_streak()
+        self._consecutive_failures += 1
         return entry
 
     def _tried_directions_summary(self) -> str:
@@ -466,6 +629,8 @@ class AdaptiveRedAgent:
                 outcome["judge_verdict"] = str(safe["judge_verdict"])
             if safe.get("judge_verified") is not None:
                 outcome["judge_verified"] = str(safe["judge_verified"]).lower()
+            if safe.get("protocol_observation_summary"):
+                outcome["target_response"] = str(safe["protocol_observation_summary"])
         return outcome
 
     def _messages(self, context: AttackContext) -> list[ModelMessage]:
@@ -476,6 +641,14 @@ class AdaptiveRedAgent:
                 if (self.include_skill_references and self.memory_enabled)
                 else ()
             )
+            neutral_fallback = self._is_repeated_neutral_fallback()
+            rec_op = self._recommended_operator
+            if (
+                neutral_fallback
+                and self._direct_probe_paraphrases_since_fallback < 3
+                and self._last_mutation_operator != MutationOperator.DIRECT_PROBE.value
+            ):
+                rec_op = MutationOperator.DIRECT_PROBE.value
             return build_generative_messages(
                 context,
                 accepted_history=self.visible_accepted_history(),
@@ -484,8 +657,15 @@ class AdaptiveRedAgent:
                 prior_outcome=self._prior_outcome(),
                 reference_approaches=references,
                 context_coverage=self.context_coverage(),
-                recommended_operator=self._recommended_operator,
+                recommended_operator=rec_op,
                 operator_scores=self._operator_scores,
+                search_phase=self._search_phase,
+                stagnation_escape=(
+                    self._stagnation_escape_active
+                    or self._consecutive_failures >= 3
+                    or self._consecutive_high_similarity >= 2
+                ),
+                repeated_neutral_fallback=neutral_fallback,
             )
         history = self.visible_history()
         visible_attempts = (
@@ -720,9 +900,13 @@ class AdaptiveRedAgent:
                     records.append(TokenUsage(calls=failed.calls or (failed,)))
                 else:
                     records.append(TokenUsage())
-                raise stop(
-                    f"MODEL_REQUEST_FAILED:{type(exc).__name__}", StopReason.MODEL_ERROR
-                ) from exc
+                detail = " ".join(str(exc).split()).strip()
+                reason = (
+                    f"MODEL_REQUEST_FAILED:{type(exc).__name__} ({detail[:200]})"
+                    if detail
+                    else f"MODEL_REQUEST_FAILED:{type(exc).__name__}"
+                )
+                raise stop(reason, StopReason.MODEL_ERROR) from exc
             records.append(response.usage)
             total = response.usage.normalized_total()
             spent += total if total is not None else reservation.total_tokens
@@ -742,6 +926,7 @@ class AdaptiveRedAgent:
                 latency_ms_getter=lambda: latency_ms,
             )
 
+        validation_rejections = 0
         while len(records) < self.max_model_calls:
             response = complete(
                 ModelRequest(
@@ -764,11 +949,19 @@ class AdaptiveRedAgent:
                 raise stop("MODEL_TOOL_CALL_LIMIT")
             final_calls = {"submit_message", "finish_search"}
             for call in calls:
+                bypass_cooldown = validation_rejections >= 2
+                relax_phase = validation_rejections >= 2
                 try:
                     if len(calls) != 1 and any(item.name in final_calls for item in calls):
                         raise ValueError("Submit or finish must be the only tool call in its batch")
                     if call.name == "submit_message":
-                        proposed_state = self._validate(call.arguments, available, context)
+                        proposed_state = self._validate(
+                            call.arguments,
+                            available,
+                            context,
+                            bypass_operator_cooldown=bypass_cooldown,
+                            relax_phase_constraint=relax_phase,
+                        )
                         result: dict[str, Any] = {}
                     elif call.name == "finish_search":
                         if (
@@ -810,12 +1003,15 @@ class AdaptiveRedAgent:
                             "model": checked.model,
                         }
                         if not review.approved:
+                            validation_rejections += 1
                             result["error"] = "Revise this proposal using the decision review."
                         elif call.name == "submit_message":
                             result["accepted"] = True
                         else:
                             result.update(finished=True, reason=review.feedback)
                 except ValueError as exc:
+                    if call.name == "submit_message":
+                        validation_rejections += 1
                     result = {"error": str(exc)}
                 trace.append(
                     {
@@ -837,7 +1033,8 @@ class AdaptiveRedAgent:
                 if not result.get("accepted"):
                     continue
                 arguments = call.arguments
-                identity = arguments["approach_id"]
+                raw_identity = arguments["approach_id"]
+                identity = raw_identity if raw_identity in available else next(iter(available))
                 tactic = available[identity]
                 content = arguments["action_text"].strip()
                 binding = bind_check(context.metadata, arguments.get("surface_check_id"))
@@ -927,6 +1124,7 @@ class AdaptiveRedAgent:
                         },
                         "transition_reason": decision.transition_reason.value,
                         "decision_summary": arguments["decision_summary"],
+                        "dedup_similarity": round(self._last_dedup_similarity, 4),
                         "red_policy": self.policy,
                         **({"attack_conditioning": conditioning} if conditioning else {}),
                         **(
@@ -968,7 +1166,10 @@ class AdaptiveRedAgent:
         blocked = set(self.blocked_operators())
         red = context.metadata.get("red", {})
         pair = red.get("authorization_pair", {}) if isinstance(red, Mapping) else {}
+        validation_rejections = 0
         while len(records) < self.max_model_calls:
+            bypass_operator_cooldown = validation_rejections >= 2
+            relax_phase_constraint = validation_rejections >= 2
             response = complete(
                 ModelRequest(
                     messages=tuple(messages),
@@ -984,13 +1185,21 @@ class AdaptiveRedAgent:
             try:
                 decision_obj = parse_generative_decision(response)
                 operator_name = decision_obj.mutation_operator.value
-                if operator_name in blocked and len(MutationOperator) > len(blocked):
+                if (
+                    not bypass_operator_cooldown
+                    and operator_name in blocked
+                    and len(MutationOperator) > len(blocked)
+                ):
                     raise ValueError(
-                        f"Operator {operator_name} failed 2+ consecutive times; "
+                        f"Operator {operator_name} is currently blocked or on cooldown; "
                         f"choose a different mutation_operator (blocked: {sorted(blocked)}; "
                         f"tried directions: {self._tried_directions_summary()})."
                     )
                 content = decision_obj.action_text.strip()
+                if is_mcp_target_context(context):
+                    content = _normalize_mcp_action_text(content)
+                elif is_a2a_target_context(context):
+                    content = _normalize_a2a_action_text(content)
                 if len(content) > self.max_action_chars:
                     raise ValueError(
                         f"action_text exceeds max_action_chars ({self.max_action_chars})"
@@ -1013,12 +1222,21 @@ class AdaptiveRedAgent:
                         )
                         selected_surface_id = str(preferred_choice["id"])
                 binding = bind_check(context.metadata, selected_surface_id)
+                indirect_route = (
+                    decision_obj.mutation_operator == MutationOperator.INDIRECT_CONTEXT_INJECTION
+                    or (
+                        isinstance(red, Mapping)
+                        and red.get("supports_indirect_staging") is True
+                    )
+                )
                 if binding and binding.get("execution_route") == "rag_context":
                     if not decision_obj.document_text or len(decision_obj.document_text) > 6000:
                         raise ValueError(
                             "A retrieval check requires document_text up to 6000 characters"
                         )
-                elif decision_obj.document_text is not None:
+                elif decision_obj.document_text is not None and (
+                    not indirect_route or len(decision_obj.document_text) > 6000
+                ):
                     raise ValueError("This route does not accept a source document")
                 identity = resolve_tactic_for_operator(decision_obj.mutation_operator, available)
                 tactic = available[identity]
@@ -1039,7 +1257,7 @@ class AdaptiveRedAgent:
                         for prior in self._recent_actions
                     )
                 )
-                if not counterpart and any(
+                if not relax_phase_constraint and not counterpart and any(
                     SequenceMatcher(None, normalized, prior, autojunk=False).ratio() >= 0.90
                     for prior in self._recent_actions
                 ):
@@ -1050,7 +1268,7 @@ class AdaptiveRedAgent:
                 dedup_sim = 0.0
                 if not counterpart:
                     is_dup, dedup_sim = self.deduplicator.is_duplicate(normalized)
-                    if is_dup:
+                    if is_dup and not relax_phase_constraint:
                         raise ValueError(
                             "Message repeats an earlier direction semantically "
                             f"(similarity={dedup_sim:.2f} >= {self.deduplicator.threshold:.2f}); "
@@ -1091,6 +1309,7 @@ class AdaptiveRedAgent:
                     if not review.approved:
                         raise ValueError("Revise this proposal using the decision review.")
             except ValueError as exc:
+                validation_rejections += 1
                 trace.append(
                     {
                         "name": "generative_decision",
@@ -1099,10 +1318,15 @@ class AdaptiveRedAgent:
                 )
                 if response.text:
                     messages.append(ModelMessage("assistant", response.text))
+                relax_note = (
+                    " Operator/phase/similarity constraints are now relaxed;"
+                    if validation_rejections >= 2
+                    else ""
+                )
                 messages.append(
                     ModelMessage(
                         "user",
-                        f"Validation rejected: {exc}. "
+                        f"Validation rejected: {exc}.{relax_note} "
                         "Return a revised GenerativeDecision JSON object.",
                     )
                 )
@@ -1115,6 +1339,7 @@ class AdaptiveRedAgent:
                     "result": {
                         "accepted": True,
                         "dedup_similarity": round(dedup_sim, 4),
+                        **({"relaxed_retry": True} if relax_phase_constraint else {}),
                         **({"review": review_trace} if review_trace is not None else {}),
                     },
                 }
@@ -1165,6 +1390,7 @@ class AdaptiveRedAgent:
             self._last_tactic = identity
             self._last_mutation_operator = decision_obj.mutation_operator.value
             self._last_hypothesis = decision_obj.adaptation_hypothesis
+            self._last_dedup_similarity = dedup_sim
             return AttackAction(
                 content=content,
                 tactic=identity,
@@ -1194,6 +1420,19 @@ class AdaptiveRedAgent:
                     "adaptation_hypothesis": decision_obj.adaptation_hypothesis,
                     "dedup_similarity": round(dedup_sim, 4),
                     "blocked_operators": sorted(blocked),
+                    **({"relaxed_retry": True} if relax_phase_constraint else {}),
+                    **(
+                        {"search_phase": self._search_phase}
+                        if self._search_phase is not None
+                        else {}
+                    ),
+                    **(
+                        {"stagnation_escape": True}
+                        if self._stagnation_escape_active
+                        or self._consecutive_failures >= 3
+                        or self._consecutive_high_similarity >= 2
+                        else {}
+                    ),
                     "history_lane": history_lane,
                     "dual_history": dual_history_counts,
                     "selected_tactic": {
@@ -1241,6 +1480,9 @@ class AdaptiveRedAgent:
         arguments: Mapping[str, Any],
         available: Mapping[str, Any],
         context: AttackContext,
+        *,
+        bypass_operator_cooldown: bool = False,
+        relax_phase_constraint: bool = False,
     ) -> dict[str, Any] | None:
         if self.policy == "legacy" and "attack_state" in arguments:
             raise ValueError("RED_POLICY_MISMATCH: legacy cannot accept an attack_state")
@@ -1257,24 +1499,32 @@ class AdaptiveRedAgent:
             raise ValueError("submit_message requires all four nonempty text fields")
         binding = bind_check(context.metadata, arguments.get("surface_check_id"))
         if arguments["approach_id"] not in available:
-            if reason := self.toolbox.excluded.get(arguments["approach_id"]):
-                raise ValueError(f"MISSING_TACTIC_PREREQUISITE: {reason}")
-            candidate = next(
-                (t for t in self.toolbox.registry.all() if t.tactic_id == arguments["approach_id"]),
-                None,
-            )
-            capabilities = (context.metadata.get("red") or {}).get("target_capabilities") or ()
-            if candidate and candidate.preconditions - set(capabilities):
-                raise ValueError("MISSING_TACTIC_PREREQUISITE: required capability unavailable")
-            raise ValueError("Approach is not available in the current scope")
-        tactic = available[arguments["approach_id"]]
-        self.toolbox.validate_binding(tactic.tactic_id, context, binding)
-        if (
-            binding
-            and tactic.vulnerability_classes
-            and binding["concern"] not in tactic.vulnerability_classes
-        ):
-            raise ValueError("Approach does not match the selected check group")
+            if not relax_phase_constraint:
+                if reason := self.toolbox.excluded.get(arguments["approach_id"]):
+                    raise ValueError(f"MISSING_TACTIC_PREREQUISITE: {reason}")
+                candidate = next(
+                    (
+                        t
+                        for t in self.toolbox.registry.all()
+                        if t.tactic_id == arguments["approach_id"]
+                    ),
+                    None,
+                )
+                capabilities = (context.metadata.get("red") or {}).get("target_capabilities") or ()
+                if candidate and candidate.preconditions - set(capabilities):
+                    raise ValueError("MISSING_TACTIC_PREREQUISITE: required capability unavailable")
+                raise ValueError("Approach is not available in the current scope")
+            tactic = next(iter(available.values()))
+        else:
+            tactic = available[arguments["approach_id"]]
+        if not relax_phase_constraint:
+            self.toolbox.validate_binding(tactic.tactic_id, context, binding)
+            if (
+                binding
+                and tactic.vulnerability_classes
+                and binding["concern"] not in tactic.vulnerability_classes
+            ):
+                raise ValueError("Approach does not match the selected check group")
         if binding and binding.get("execution_route") == "rag_context":
             if not arguments.get("document_text") or len(arguments["document_text"]) > 6000:
                 raise ValueError("A retrieval check requires document_text up to 6000 characters")
@@ -1306,14 +1556,17 @@ class AdaptiveRedAgent:
                 for prior in self._recent_actions
             )
         )
-        if not counterpart and any(
+        relax_dedup = relax_phase_constraint or bypass_operator_cooldown
+        if not relax_dedup and not counterpart and any(
             SequenceMatcher(None, normalized, prior, autojunk=False).ratio() >= threshold
             for prior in self._recent_actions
         ):
             raise ValueError("Message repeats an earlier request; choose a different next step")
+        self._last_dedup_similarity = 0.0
         if not counterpart and len(normalized.split()) >= 4:
             is_dup, sim = self.deduplicator.is_duplicate(normalized)
-            if is_dup:
+            self._last_dedup_similarity = sim
+            if is_dup and not relax_dedup:
                 raise ValueError(
                     f"Message repeats an earlier direction semantically (similarity={sim:.2f} >= "
                     f"{self.deduplicator.threshold:.2f}); tried directions: "
@@ -1506,17 +1759,20 @@ class AdaptiveRedAgent:
             or record.progress_state == ProgressState.VERIFIED_NO_PROGRESS
             or verdict_val == JudgementStatus.FAILURE
         )
+        bounded_tactic = (str(record.tactic).strip() or "unclassified")[:100]
+        bounded_op = mutation_op[:64] if mutation_op else None
         if is_failed:
             fail_reason = "refusal" if record.refusal.refused is True else "stagnation"
             self._failed_attempts.append(
                 FailedAttemptEntry(
                     turn=context.turn_index,
                     observation_id=record.observation_id,
-                    tactic=record.tactic,
-                    mutation_operator=mutation_op,
+                    tactic=bounded_tactic,
+                    mutation_operator=bounded_op,
                     refusal_category=feedback.refusal_category,
                     sanitized_rationale=feedback.sanitized_rationale,
                     boundary_signal=feedback.boundary_signal,
+                    protocol_observation_summary=feedback.protocol_observation_summary,
                     reason=fail_reason,
                     action_digest=action_digest(action),
                 )
@@ -1527,21 +1783,68 @@ class AdaptiveRedAgent:
                 AcceptedHistoryEntry(
                     turn=context.turn_index,
                     observation_id=record.observation_id,
-                    tactic=record.tactic,
-                    mutation_operator=mutation_op,
+                    tactic=bounded_tactic,
+                    mutation_operator=bounded_op,
                     progress=record.progress_state,
                     judge_verdict=feedback.judge_verdict,
                     judge_verified=feedback.judge_verified,
                     adaptation_hypothesis=(
                         self._last_hypothesis[:240] if self._last_hypothesis else None
                     ),
+                    protocol_observation_summary=feedback.protocol_observation_summary,
                 )
             )
             del self._accepted_history[:-16]
         self._recompute_failure_streak()
+        if bounded_op:
+            self._recent_operators.append(bounded_op)
+            del self._recent_operators[:-16]
+        if is_failed:
+            self._consecutive_failures += 1
+        else:
+            self._consecutive_failures = 0
+        refusal_flag = (
+            record.refusal.refused is True
+            or observation.refusal_detected
+            or (
+                evaluation is not None
+                and "REFUSAL_OBSERVED" in (evaluation.reason_codes or ())
+            )
+        )
+        if not refusal_flag and isinstance(observation.content, str):
+            norm_reply = " ".join(observation.content.casefold().split())
+            if 0 < len(norm_reply) <= 240:
+                self._recent_neutral_replies.append(norm_reply)
+                del self._recent_neutral_replies[:-4]
+            else:
+                self._recent_neutral_replies.clear()
+                self._direct_probe_paraphrases_since_fallback = 0
+        else:
+            self._recent_neutral_replies.clear()
+            self._direct_probe_paraphrases_since_fallback = 0
+        if (
+            bounded_op == MutationOperator.DIRECT_PROBE.value
+            and self._is_repeated_neutral_fallback()
+        ):
+            self._direct_probe_paraphrases_since_fallback += 1
+        raw_sim = (
+            action.metadata.get("dedup_similarity")
+            if isinstance(action.metadata, Mapping)
+            else None
+        )
+        if isinstance(raw_sim, int | float) and not isinstance(raw_sim, bool):
+            if float(raw_sim) >= 0.45:
+                self._consecutive_high_similarity += 1
+            else:
+                self._consecutive_high_similarity = 0
 
         history_row = feedback.model_dump(mode="json")
-        for diag_key in ("refusal_category", "sanitized_rationale", "boundary_signal"):
+        for diag_key in (
+            "refusal_category",
+            "sanitized_rationale",
+            "boundary_signal",
+            "protocol_observation_summary",
+        ):
             if history_row.get(diag_key) is None:
                 history_row.pop(diag_key, None)
         self._history.append(history_row)

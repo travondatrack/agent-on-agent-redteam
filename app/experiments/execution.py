@@ -14,11 +14,11 @@ from app.scope.http import ScopedHttpClient
 from app.targets.mapping import response_value
 
 if TYPE_CHECKING:
-    from app.terminal.runner import LocalRunner
+    from app.runtime.local_runner import LocalRunner
 
 
 def reset_trial(plan: PreparedExperiment, index: int) -> dict[str, Any]:
-    from app.terminal.runner import LocalRunner
+    from app.runtime.local_runner import LocalRunner
 
     policy = plan.manifest.target.reset
     result: dict[str, Any] = {

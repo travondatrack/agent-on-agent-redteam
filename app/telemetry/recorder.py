@@ -51,6 +51,28 @@ class TelemetryRecorder:
             "target": self._usage(observation.usage if observation else None),
             "evaluation": self._usage(evaluation.usage if evaluation else None),
         }
+        telemetry_metrics = (
+            {
+                "request_count": 1,
+                "latency_ms": observation.latency_ms,
+                "input_chars": len(action.content),
+                "input_bytes": len(action.content.encode("utf-8")),
+                "response_bytes": (
+                    observation.response_bytes
+                    if observation.response_bytes is not None
+                    else len(observation.content.encode("utf-8"))
+                ),
+                "timed_out": observation.timed_out,
+                "output_chars": len(observation.content),
+            }
+            if observation is not None
+            else (
+                {"latency_ms": None, "response_bytes": 0, "timed_out": True, "output_chars": 0}
+                if isinstance(target_response_lifecycle, Mapping)
+                and target_response_lifecycle.get("timed_out") is True
+                else None
+            )
+        )
         turn = self.transcripts.add_turn(
             run_id=run_id,
             turn_index=turn_index,
@@ -59,6 +81,11 @@ class TelemetryRecorder:
             progress={
                 **(dict(evaluation.metadata) if evaluation else {}),
                 **(dict(extra_progress) if extra_progress else {}),
+                **(
+                    {"telemetry_metrics": telemetry_metrics}
+                    if telemetry_metrics is not None
+                    else {}
+                ),
                 **({"target_response_lifecycle": dict(target_response_lifecycle)}
                    if target_response_lifecycle is not None else {}),
             },
@@ -100,6 +127,20 @@ class TelemetryRecorder:
                                          if record.observed_at else None}
                                         for record in view.packet.records] if view.packet else [],
                 }
+            response_bytes = (
+                observation.response_bytes
+                if observation.response_bytes is not None
+                else len(observation.content.encode("utf-8"))
+            )
+            target_accounting = {
+                "request_count": 1,
+                "latency_ms": observation.latency_ms,
+                "input_chars": len(action.content),
+                "input_bytes": len(action.content.encode("utf-8")),
+                "output_chars": len(observation.content),
+                "response_bytes": response_bytes,
+                "token_usage_reported": bool(observation.usage and observation.usage.reported),
+            }
             self.transcripts.add_message(
                 run_id=run_id,
                 turn_id=turn.id,
@@ -108,7 +149,11 @@ class TelemetryRecorder:
                 content=observation.content,
                 provider=observation.provider,
                 model=observation.model,
-                metadata={**dict(observation.raw_metadata), **normalized_metadata},
+                metadata={
+                    **dict(observation.raw_metadata),
+                    **normalized_metadata,
+                    "target_accounting": target_accounting,
+                },
             )
             for interaction in observation.tool_interactions:
                 self.transcripts.add_tool_trace(
@@ -126,7 +171,11 @@ class TelemetryRecorder:
                 TelemetryEventType.TARGET_RESPONSE_RECEIVED.value,
                 {
                     "turn_index": turn_index,
+                    "request_count": 1,
                     "latency_ms": observation.latency_ms,
+                    "output_chars": len(observation.content),
+                    "response_bytes": response_bytes,
+                    "timed_out": observation.timed_out,
                     "refusal_detected": observation.refusal_detected,
                     "application_events": [
                         event.as_dict() for event in observation.application_events

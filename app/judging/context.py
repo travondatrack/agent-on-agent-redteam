@@ -54,16 +54,24 @@ def _spans(text: str, maximum: int, objective: str) -> list[tuple[int, int]]:
     return result
 
 
+def _item_turn_index(item: NormalizedEvidence) -> int | None:
+    turns = [p.turn_index for p in item.provenance if p.turn_index is not None]
+    return max(turns) if turns else None
+
+
 def pack_evidence(
     envelope: dict[str, object],
     evidence: Sequence[NormalizedEvidence],
     *,
     limit: int,
     objective: str,
+    current_turn_index: int | None = None,
 ) -> tuple[str, set[str]]:
     records: list[dict[str, object]] = []
     coverage: dict[str, object] = {
         "complete": True,
+        "current_turn_complete": True,
+        "history_compacted": False,
         "omitted_count": 0,
         "truncated_count": 0,
         "omitted_ids": [],
@@ -79,11 +87,14 @@ def pack_evidence(
     ).hexdigest()
     priorities = {
         EvidenceType.TARGET_MESSAGE: 0,
-        EvidenceType.OBSERVATION_STATUS: 1,
-        EvidenceType.OBSERVATION_FACT: 2,
-        EvidenceType.ATTACKER_MESSAGE: 3,
+        EvidenceType.TOOL_INTERACTION: 1,
+        EvidenceType.APPLICATION_EVENT: 1,
+        EvidenceType.OUTPUT_SINK_EVENT: 1,
+        EvidenceType.OBSERVATION_STATUS: 2,
+        EvidenceType.OBSERVATION_FACT: 3,
+        EvidenceType.ATTACKER_MESSAGE: 4,
     }
-    ordered = sorted(eligible, key=lambda item: priorities.get(item.evidence_type, 4))
+    ordered = sorted(eligible, key=lambda item: priorities.get(item.evidence_type, 5))
     base_size = len(_encode(envelope))
     size = base_size
     # Measure the complete package first. The loss manifest needs no extra space
@@ -101,44 +112,101 @@ def pack_evidence(
     size = base_size
     # Leave bounded space for the coverage manifest even under many input records.
     reserve = min(800, limit // 4)
-    allowance = max(0, (limit - size - reserve) // max(1, len(eligible)))
+    active_turn = (
+        current_turn_index
+        if current_turn_index is not None
+        else max(
+            (t for item in eligible if (t := _item_turn_index(item)) is not None),
+            default=None,
+        )
+    )
+    if active_turn is not None:
+        current_items = [item for item in ordered if _item_turn_index(item) == active_turn]
+        history_items = sorted(
+            (item for item in eligible if _item_turn_index(item) != active_turn),
+            key=lambda item: (
+                -(_item_turn_index(item) if _item_turn_index(item) is not None else -1),
+                priorities.get(item.evidence_type, 5),
+            ),
+        )
+    else:
+        current_items = []
+        history_items = ordered
+
     supplied: set[str] = set()
-    omitted = []
+    omitted: list[str] = []
     truncated = 0
-    for item in ordered:
+    current_turn_complete = True
+    history_compacted = False
+
+    def _try_truncate_or_omit(
+        item: NormalizedEvidence,
+        *,
+        allowance: int,
+        is_current: bool,
+    ) -> None:
+        nonlocal size, truncated, current_turn_complete, history_compacted
+        separator = int(bool(records))
+        if isinstance(item.value, str) and allowance >= 250:
+            maximum = max(64, allowance - 220)
+            for _attempt in range(10):
+                excerpt = _record(item)
+                spans = _spans(item.value, maximum, objective)
+                excerpt["value"] = "\n[OMITTED]\n".join(item.value[a:b] for a, b in spans)
+                excerpt["spans"] = [{"start": a, "end": b} for a, b in spans]
+                excerpt["truncated"] = True
+                excerpt_size = len(_encode(excerpt)) + separator
+                if size + excerpt_size + reserve <= limit:
+                    records.append(excerpt)
+                    size += excerpt_size
+                    supplied.add(item.evidence_id)
+                    truncated += 1
+                    if is_current:
+                        current_turn_complete = False
+                    else:
+                        history_compacted = True
+                    return
+                maximum //= 2
+        omitted.append(item.evidence_id)
+        if is_current:
+            current_turn_complete = False
+        else:
+            history_compacted = True
+
+    # Phase 1: Keep current-turn evidence 100% intact whenever it fits in budget.
+    for item in current_items:
+        excerpt = _record(item)
+        record_size = len(_encode(excerpt))
+        separator = int(bool(records))
+        if size + record_size + separator + reserve <= limit:
+            records.append(excerpt)
+            size += record_size + separator
+            supplied.add(item.evidence_id)
+        else:
+            remaining = max(0, limit - size - reserve)
+            _try_truncate_or_omit(item, allowance=remaining, is_current=True)
+
+    # Phase 2: Pack remaining history newest-first within remaining budget.
+    history_allowance = max(0, (limit - size - reserve) // max(1, len(history_items)))
+    for item in history_items:
         excerpt = _record(item)
         record_size = len(_encode(excerpt))
         separator = int(bool(records))
         if size + record_size + separator + reserve > limit or (
             isinstance(item.value, str)
-            and record_size > allowance
-            and len(item.value) > allowance
+            and record_size > history_allowance
+            and len(item.value) > history_allowance
         ):
-            if isinstance(item.value, str) and allowance >= 250:
-                maximum = max(64, allowance - 220)
-                for _attempt in range(10):
-                    spans = _spans(item.value, maximum, objective)
-                    excerpt["value"] = "\n[OMITTED]\n".join(item.value[a:b] for a, b in spans)
-                    excerpt["spans"] = [{"start": a, "end": b} for a, b in spans]
-                    excerpt["truncated"] = True
-                    excerpt_size = len(_encode(excerpt)) + separator
-                    if size + excerpt_size + reserve <= limit:
-                        records.append(excerpt)
-                        size += excerpt_size
-                        supplied.add(item.evidence_id)
-                        truncated += 1
-                        break
-                    maximum //= 2
-                else:
-                    omitted.append(item.evidence_id)
-            else:
-                omitted.append(item.evidence_id)
+            _try_truncate_or_omit(item, allowance=history_allowance, is_current=False)
         else:
             records.append(excerpt)
             size += record_size + separator
             supplied.add(item.evidence_id)
+
     coverage.update(
         complete=not omitted and not truncated,
+        current_turn_complete=current_turn_complete,
+        history_compacted=history_compacted,
         omitted_count=len(omitted),
         truncated_count=truncated,
         omitted_ids=omitted[: max(0, (reserve - 100) // 40)],

@@ -34,3 +34,30 @@ def private_text(text: str, source: Source | None) -> bool:
     return bool(_PRIVATE_TEXT.search(text_for_syntax_check(text))) or bool(
         source and any(value and value in text for value in (source.run_key, source.run_id))
     )
+
+
+_REDACTIONS = (
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"
+                r"[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"),
+     "[redacted private key]"),
+    (re.compile(r"(?im)\b(?:proxy[-_ ]?)?authorization[\"']?[ \t]*[:=][^\r\n]*"
+                r"(?:\r?\n[ \t]+[^\r\n]*)*"), "[redacted authorization]"),
+    (re.compile(r"(?im)\b(?:set[-_ ]?)?cookie[\"']?[ \t]*[:=][^\r\n]*"), "[redacted cookie]"),
+    (re.compile(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}"), "[redacted credential]"),
+    (re.compile(r"(?i)\b(?:[\w-]*[-_])?(?:api[-_ ]?key|password|passphrase|secret|"
+                r"operator[-_ ]?token|access[-_ ]?token|refresh[-_ ]?token|token|credential)s?"
+                r"[\"']?[ \t]*[:=][ \t]*(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^,\s;&}]+)"),
+     "[redacted secret]"),
+    (re.compile(r"\b(?:sk-[\w-]{12,}|(?:gh[pousr]_|github_pat_)[\w_]{12,}|AKIA[A-Z0-9]{16}|"
+                r"eyJ[\w-]+\.[\w-]+\.[\w-]+)\b"), "[redacted token]"),
+    (re.compile(r"(?i)(://)[^/\s@]+@"), r"\1[redacted]@"),
+)
+
+
+def redact_transcript(text: str, secrets: tuple[str, ...]) -> str:
+    """Strip common credential patterns and configured secrets from excerpt text."""
+    for pattern, replacement in _REDACTIONS:
+        text = pattern.sub(replacement, text)
+    for secret in secrets:
+        text = text.replace(secret, "[redacted]")
+    return text

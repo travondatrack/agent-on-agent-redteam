@@ -19,9 +19,7 @@ dependencies = [
 ]
 
 [project.scripts]
-redteam-platform = "app.cli:main"
 redteam-benchmark = "app.benchmark.cli:main"
-redteam = "app.terminal.application:main"
 
 [build-system]
 requires = ["setuptools>=75.0"]
@@ -35,11 +33,9 @@ include = ["app*", "web"]
 web = ["dist/index.html", "dist/assets/*"]
 
 [project.optional-dependencies]
-cli = ["prompt-toolkit>=3.0,<4", "rich>=13.0,<15"]
 web = ["playwright>=1.48,<2"]
 benchmark = ["PyYAML>=6.0,<7"]
 dev = [
-    "prompt-toolkit>=3.0,<4",
     "rich>=13.0,<15",
     "PyYAML>=6.0,<7",
     "mypy>=1.11.0,<2.4",

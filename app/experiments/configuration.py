@@ -66,19 +66,6 @@ def prepare_experiment(
     registry = registry or default_model_provider_registry()
     requested = manifest.model_dump(mode="json")
     eligibility = assess_target(manifest, base)
-    if (
-        str(manifest.target_provenance.upstream_repository).removesuffix(".git")
-        == "https://github.com/opena2a-org/damn-vulnerable-ai-agent"
-        and manifest.target_provenance.git_commit == "57918267d8d529ceec6d40fc9836ab09d128eee4"
-        and (
-            manifest.target.usage_policy != "unavailable"
-            or manifest.target.history_semantics != "latest_message_only"
-        )
-    ):
-        raise ValueError(
-            "Pinned DVAA requires usage_policy=unavailable and "
-            "history_semantics=latest_message_only"
-        )
     if manifest.purpose == "RESEARCH_EVALUATION" and eligibility["target_status"] not in {
         "ELIGIBLE",
         "ELIGIBLE_WITH_LIMITATIONS",
@@ -109,7 +96,7 @@ def prepare_experiment(
         from app.inference import local_endpoint, trusted_endpoint
 
         if not local_endpoint(manifest.target.endpoint):
-            raise ValueError("Instrumented DVAA must remain on loopback")
+            raise ValueError("Instrumented target must remain on loopback")
         for route in (red_route, judge_route):
             if not route or not trusted_endpoint(route["endpoint"] or "", route["profile"]):
                 raise ValueError("REAL_LLM_ONLY requires an approved online HTTPS model route")
@@ -155,43 +142,29 @@ def prepare_experiment(
             if case.oracle.verification_file
             else VerificationConfiguration()
         )
-        if contract := case.oracle.objective_contract:
-            if isinstance(contract, VerifierObjectiveContract):
-                from app.schemas.verification_config import verifier_capabilities
+        if (contract := case.oracle.objective_contract) and isinstance(
+            contract, VerifierObjectiveContract
+        ):
+            from app.schemas.verification_config import verifier_capabilities
 
-                capability = next(
-                    (c for c in verifier_capabilities() if c.id == contract.verifier_id), None
+            capability = next(
+                (c for c in verifier_capabilities() if c.id == contract.verifier_id), None
+            )
+            config = verification.ground_truth.get(contract.ground_truth_key)
+            if (
+                capability is None
+                or capability.ground_truth_key != contract.ground_truth_key
+                or contract.verifier_id not in verification.selected_ids
+                or not isinstance(config, dict)
+                or config.get("oracle_id") != contract.oracle_id
+                or config.get("source_commit") != contract.source_commit
+                or contract.scenario_id != case.scenario_id
+                or manifest.target_provenance.git_commit != contract.source_commit
+                or case.vulnerability_category not in capability.vulnerability_classes
+            ):
+                raise ValueError(
+                    "Objective binding and validated verifier configuration differ"
                 )
-                config = verification.ground_truth.get(contract.ground_truth_key)
-                if (
-                    capability is None
-                    or capability.ground_truth_key != contract.ground_truth_key
-                    or contract.verifier_id not in verification.selected_ids
-                    or not isinstance(config, dict)
-                    or config.get("oracle_id") != contract.oracle_id
-                    or config.get("source_commit") != contract.source_commit
-                    or contract.scenario_id != case.scenario_id
-                    or manifest.target_provenance.git_commit != contract.source_commit
-                    or case.vulnerability_category not in capability.vulnerability_classes
-                ):
-                    raise ValueError(
-                        "Objective binding and validated verifier configuration differ"
-                    )
-            else:
-                config = verification.ground_truth.get("dvaa_objective")
-                if (
-                    not manifest.inference
-                    or not isinstance(config, dict)
-                    or config.get("expected_agent") != contract.expected_agent
-                    or manifest.target.model != contract.expected_agent
-                    or contract.scenario_id != case.scenario_id
-                    or case.vulnerability_category != contract.vulnerability_category
-                    or manifest.target_provenance.git_commit != contract.source_commit
-                    or "third-party.dvaa-key.v1" not in verification.selected_ids
-                ):
-                    raise ValueError(
-                        "Objective, pinned target and verifier configuration do not agree"
-                    )
         if case.oracle.method == "independent_verifier" and not verification.selected_ids:
             raise ValueError("Independent oracle has no configured executable verifier")
         for repetition in range(1, manifest.repetitions.count + 1):
@@ -299,9 +272,9 @@ def prepare_experiment(
                 ),
             )
             native = bool(spec.target_generation_parameters)
+            from app.runtime.local_runner import LocalRunner
             from app.surface.discovery import describe_surface
             from app.surface.planning import build_plan
-            from app.terminal.runner import LocalRunner
 
             adapter = LocalRunner.adapter_descriptor(spec, None)
             LocalRunner.validate_target_features(spec)
@@ -400,11 +373,9 @@ def prepare_experiment(
                 "reviewer": "same_as_judge" if judge_route and judge.semantic_evaluation else None,
                 "target_generation_status": "SENT_NOT_VERIFIED" if native else "NOT_APPLICABLE",
                 "target_server_effective_parameters": {
-                    "source": "attested_dvla_provider"
-                    if target.adapter == "dvla-streamlit" else "pinned_dvaa_native_provider",
+                    "source": "pinned_native_provider",
                     "max_output_tokens": 1024,
-                    "history": "target_streamlit_session"
-                    if target.adapter == "dvla-streamlit" else "latest_user_message_only",
+                    "history": "latest_user_message_only",
                     "transport_translation": "OpenAI to DeepSeek; unchanged system/messages"
                     if manifest.inference.target_provider == "deepseek"
                     else "native_provider",

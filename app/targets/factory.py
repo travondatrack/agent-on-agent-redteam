@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import urljoin
 
 import httpx
 
@@ -8,15 +9,16 @@ from app.db.models import ScopePolicy, Target
 from app.domain.enums import TargetType
 from app.scope.guard import AddressResolver, ScopeGuard, system_resolver
 from app.scope.http import ScopedHttpClient
+from app.targets.a2a import A2ATargetSession
 from app.targets.base import TargetSession
 from app.targets.browser import BrowserTargetSession
-from app.targets.dvla import dvla_session_from_config
 from app.targets.http import (
     GenericHttpApplicationTargetSession,
     LocalModelTargetSession,
     OpenAICompatibleTargetSession,
 )
 from app.targets.instrumentation import TrustedConnection
+from app.targets.mcp import McpTargetSession
 from app.targets.mock import MockTargetSession
 from app.targets.protocols import ModelProtocolTargetSession
 from app.targets.rag import SignedRagTargetSession
@@ -50,6 +52,13 @@ class TargetSessionRegistry:
             raise InvalidConfiguration(
                 f"No target adapter is registered for {target.type.value}"
             ) from exc
+        effective_allowed_urls = allowed_urls
+        if effective_allowed_urls is not None and isinstance(target.config, dict):
+            upload_ep = target.config.get("upload_endpoint")
+            if isinstance(upload_ep, str) and upload_ep and target.base_url:
+                resolved_upload = urljoin(target.base_url, upload_ep)
+                if resolved_upload not in effective_allowed_urls:
+                    effective_allowed_urls = (*effective_allowed_urls, resolved_upload)
         return builder(
             target=target,
             scope_policy=scope_policy,
@@ -58,7 +67,11 @@ class TargetSessionRegistry:
             transport=transport,
             **({"runtime_headers": runtime_headers} if runtime_headers is not None else {}),
             **({"execution_binding": execution_binding} if execution_binding is not None else {}),
-            **({"allowed_urls": allowed_urls} if allowed_urls is not None else {}),
+            **(
+                {"allowed_urls": effective_allowed_urls}
+                if effective_allowed_urls is not None
+                else {}
+            ),
         )
 
 
@@ -130,13 +143,18 @@ def _generic_builder(**kwargs: Any) -> TargetSession:
             cancelled=kwargs.get("cancelled"),
             interaction_authorized=not kwargs.get("browser_discovery", False),
         )
-    if adapter == "dvla-streamlit":
-        session = dvla_session_from_config(
-            config, timeout_seconds=kwargs["timeout_seconds"], target_model=target.model,
-            execution_binding=kwargs.get("execution_binding"),
+    if adapter in {"mcp_jsonrpc", "mcp-jsonrpc", "mcp"}:
+        return McpTargetSession(
+            base_url=target.base_url,
+            client=_scoped_client(kwargs),
+            config=config,
         )
-        session.cancelled = kwargs.get("cancelled")
-        return session
+    if adapter in {"a2a_message", "a2a-message", "a2a"}:
+        return A2ATargetSession(
+            base_url=target.base_url,
+            client=_scoped_client(kwargs),
+            config=config,
+        )
     if adapter in {"openai-chat", "ollama-chat", "ollama-generate", "anthropic-messages"}:
         if adapter != "openai-chat" and not target.model:
             raise InvalidConfiguration(
@@ -151,10 +169,13 @@ def _generic_builder(**kwargs: Any) -> TargetSession:
         )
         protocol_session.cancelled = kwargs.get("cancelled")
         return protocol_session
+    from app.targets.staging import default_indirect_payload_server
+
     return GenericHttpApplicationTargetSession(
         base_url=target.base_url,
         client=_scoped_client(kwargs),
         config=_runtime_config(kwargs),
+        staging_server=default_indirect_payload_server(),
     )
 
 

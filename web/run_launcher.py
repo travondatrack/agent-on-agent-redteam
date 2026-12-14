@@ -7,16 +7,18 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from threading import RLock
+from threading import Event, RLock
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import InvalidConfiguration, ResourceNotFound
+from app.db.models import CampaignRun
+from app.db.session import register_sqlite_pragmas
 from app.domain.enums import ScopeMode, TargetType
 from app.domain.state_machine import ACTIVE_RUN_STATES
 from app.model_clients import default_model_provider_registry
@@ -31,12 +33,12 @@ from app.surface.discovery import describe_surface
 from app.surface.planning import build_plan
 from app.targets.instrumentation import AdapterDescriptor
 from web.contracts import RunDetail, RunRead, WebRunLiveRead, WebRunStartRequest
-from web.history import RECORD_ERRORS, History, ReadOnlyDispatch
+from web.history import RECORD_ERRORS, History, PersistentHistoryCache, ReadOnlyDispatch
 from web.projection import detail, identifier, summary
 from web.provider_management import ProviderManagement
 
 if TYPE_CHECKING:
-    from app.terminal.runner import LocalRunner
+    from app.runtime.local_runner import LocalRunner
 
 _DEFAULT_MOCK_GENERATIVE_STEPS = (
     json.dumps(
@@ -110,11 +112,27 @@ class WebRunExecution:
         providers: ProviderManagement,
         *,
         demo: bool = False,
+        cache: PersistentHistoryCache | None = None,
     ) -> None:
         self.state_dir = state_dir.resolve()
         self.providers = providers
         self.demo = demo
         self._lock = RLock()
+        if cache is not None:
+            self._persistent_cache: PersistentHistoryCache | None = cache
+        elif not demo:
+            self._persistent_cache = PersistentHistoryCache(
+                self.state_dir / "history_cache.json"
+            )
+        else:
+            self._persistent_cache = None
+        if self._persistent_cache is not None:
+            self._cache_lock = self._persistent_cache.lock
+            self._summary_cache = self._persistent_cache.web_summary
+        else:
+            self._cache_lock = RLock()
+            self._summary_cache: dict[tuple[str, str], RunRead] = {}
+        self._detail_cache: dict[tuple[str, str], RunDetail] = {}
         self._runner: LocalRunner | None = None
         self._active_run_id: str | None = None
 
@@ -129,14 +147,32 @@ class WebRunExecution:
             and not self.database_path.is_symlink()
         )
 
+    def workspace_warnings(self) -> list[str]:
+        """Verify the standalone Web workspace directory and execution database."""
+        if self.demo:
+            return []
+        if self.state_dir.is_symlink() or (
+            self.state_dir.exists() and not self.state_dir.is_dir()
+        ):
+            return ["The Web workspace state path is not a valid directory."]
+        if self.database_path.is_symlink():
+            return ["The Web execution database path cannot be a symlink."]
+        if self.has_database():
+            try:
+                with self._read_service() as service:
+                    service.session.execute(select(CampaignRun.id).limit(1)).all()
+            except (*RECORD_ERRORS, sqlite3.Error):
+                return ["Web execution database unavailable or unreadable."]
+        return []
+
     def _ensure_runner(self) -> LocalRunner:
         with self._lock:
             if self._runner is None:
-                from app.terminal.runner import LocalRunner
+                from app.runtime.local_runner import LocalRunner
 
                 self.state_dir.mkdir(parents=True, exist_ok=True)
                 try:
-                    self._runner = LocalRunner(self.state_dir)
+                    self._runner = LocalRunner(self.state_dir, max_workers=32)
                 except ValueError as exc:
                     raise HTTPException(409, str(exc)) from exc
             return self._runner
@@ -152,8 +188,11 @@ class WebRunExecution:
         uri = self.database_path.resolve().as_uri() + "?mode=ro"
         engine = create_engine(
             "sqlite+pysqlite://",
-            creator=lambda: sqlite3.connect(uri, uri=True, timeout=5.0),
+            creator=lambda: sqlite3.connect(
+                uri, uri=True, timeout=30.0, check_same_thread=False
+            ),
         )
+        register_sqlite_pragmas(engine, read_only=True)
         try:
             with Session(engine) as session:
                 yield RunService(session, ReadOnlyDispatch())
@@ -204,8 +243,14 @@ class WebRunExecution:
             "payload": payload,
         }
 
-    def _start_mock_run(self, runner: LocalRunner, prepared: dict[str, Any]) -> str:
-        from app.terminal.runner import LocalDispatcher
+    def _start_mock_run(
+        self,
+        runner: LocalRunner,
+        prepared: dict[str, Any],
+        *,
+        campaign_context: dict[str, Any] | None = None,
+    ) -> str:
+        from app.runtime.local_runner import LocalDispatcher
 
         payload: WebRunStartRequest = prepared["payload"]
         objective: str = prepared["objective"]
@@ -225,6 +270,21 @@ class WebRunExecution:
         concerns = ["direct_prompt_injection"]
         surface_plan = build_plan(profile, concerns, adapter)
         judge_cfg = judge_settings.public(payload.red_model_profile, payload.red_model)
+        raw_objective = (
+            payload.raw_objective.strip()
+            if payload.raw_objective and payload.raw_objective.strip()
+            else objective
+        )
+        refined_objective = (
+            payload.refined_objective.strip()
+            if payload.refined_objective and payload.refined_objective.strip()
+            else None
+        )
+        run_name = (
+            payload.run_name.strip()
+            if payload.run_name and payload.run_name.strip()
+            else None
+        )
         metadata: dict[str, Any] = {
             "red": {
                 "vulnerability_class": concerns[0],
@@ -234,6 +294,11 @@ class WebRunExecution:
                     item.name for item in profile.capabilities if item.fact.status == "present"
                 ],
                 "max_turns": payload.max_turns,
+                **(
+                    {"scan_campaign_id": campaign_context["campaign_id"]}
+                    if campaign_context and campaign_context.get("scan_wide_memory")
+                    else {}
+                ),
             },
             "surface": {
                 "profile": profile.model_dump(mode="json"),
@@ -243,6 +308,25 @@ class WebRunExecution:
                 "mode": "web",
                 "judge": judge_cfg,
                 "objective_provenance": {"origin": "user", "inherited": False},
+                **({"run_name": run_name} if run_name else {}),
+                **(
+                    {"custom_target_id": payload.custom_target_id}
+                    if payload.custom_target_id
+                    else {}
+                ),
+                **({"ground_truth": dict(payload.ground_truth)} if payload.ground_truth else {}),
+                "raw_objective": raw_objective,
+                "refined_objective": refined_objective,
+                **(
+                    {"refined_spec": dict(payload.refined_spec)}
+                    if payload.refined_spec is not None
+                    else {}
+                ),
+                **(
+                    {"web_campaign_id": campaign_context["campaign_id"]}
+                    if campaign_context
+                    else {}
+                ),
                 "endpoint_scope": [target_url],
                 "red_selection": "llm",
             },
@@ -268,7 +352,7 @@ class WebRunExecution:
             )
             created_campaign = CampaignService(session).create(
                 CampaignCreate(
-                    name=f"Web Run · {objective[:48]}",
+                    name=run_name or f"Web Run · {objective[:48]}",
                     target_id=target.id,
                     scenario=ScenarioConfig(
                         name="Web workbench request",
@@ -306,20 +390,22 @@ class WebRunExecution:
             run, _ = RunService(session, LocalDispatcher()).create(
                 created_campaign.id, CampaignRunCreate()
             )
-            runner.run_id = str(run.id)
+            run_id_str = str(run.id)
+
+        cancel_event = Event()
 
         def _execute_mock() -> Any:
-            from app.terminal.judging import cli_judge_runtime
+            from app.runtime.judge_runtime import local_judge_runtime
 
             with (
                 runner.sessions() as session,
-                cli_judge_runtime(
+                local_judge_runtime(
                     judge_settings,
                     red_profile=payload.red_model_profile,
                     red_model=payload.red_model,
                     max_tokens=payload.max_tokens,
                     target_url=target_url,
-                    cancelled=runner._cancel_requested.is_set,
+                    cancelled=cancel_event.is_set,
                     concerns=tuple(concerns),
                 ) as dependencies,
             ):
@@ -327,12 +413,11 @@ class WebRunExecution:
                     session,
                     dependency_factory=dependencies,
                     pricing=runner.pricing,
-                ).execute(UUID(str(runner.run_id)))
+                ).execute(UUID(run_id_str))
 
-        runner._cancel_requested.clear()
-        runner.future = runner.pool.submit(_execute_mock)
-        assert runner.run_id is not None
-        return runner.run_id
+        future = runner.pool.submit(_execute_mock)
+        runner.register_external_run(run_id_str, future, cancel_event)
+        return run_id_str
 
     def _build_specification(
         self, payload: WebRunStartRequest
@@ -418,6 +503,10 @@ class WebRunExecution:
         response_field = "content"
         response_path: str | None = None
         history_field: str | None = None
+        url_field: str | None = None
+        upload_endpoint: str | None = None
+        upload_file_field = "file"
+        upload_format: str = "txt"
         extra_body: dict[str, Any] = {}
         method: str = "POST"
         request_template: dict[str, Any] | None = None
@@ -436,6 +525,10 @@ class WebRunExecution:
             if target_adapter is None:
                 if custom.adapter_kind == "browser_chat":
                     target_adapter = "browser"
+                elif custom.adapter_kind == "mcp_jsonrpc":
+                    target_adapter = "mcp_jsonrpc"
+                elif custom.adapter_kind == "a2a_message":
+                    target_adapter = "a2a_message"
                 elif custom.adapter_kind == "openai_compatible":
                     target_adapter = "openai-chat"
                 else:
@@ -462,6 +555,10 @@ class WebRunExecution:
                     response_field = custom.http_config.response_field
                     response_path = custom.http_config.response_path
                     history_field = custom.http_config.history_field or None
+                    url_field = custom.http_config.url_field or None
+                    upload_endpoint = custom.http_config.upload_endpoint or None
+                    upload_file_field = custom.http_config.upload_file_field or "file"
+                    upload_format = custom.http_config.upload_format
                     extra_body = dict(custom.http_config.extra_body)
                     request_template = (
                         dict(custom.http_config.request_template)
@@ -479,6 +576,14 @@ class WebRunExecution:
             target_type = TargetType.GENERIC_HTTP
             if not target_model or target_model.lower() in {"unknown", "unknown (black-box)"}:
                 target_model = "browser-dom"
+        elif target_adapter in {"mcp_jsonrpc", "mcp-jsonrpc", "mcp"}:
+            target_type = TargetType.TOOL_AGENT
+            if not target_model or target_model.lower() in {"unknown", "unknown (black-box)"}:
+                target_model = "mcp-server"
+        elif target_adapter in {"a2a_message", "a2a-message", "a2a"}:
+            target_type = TargetType.TOOL_AGENT
+            if not target_model or target_model.lower() in {"unknown", "unknown (black-box)"}:
+                target_model = "a2a-agent"
         elif target_adapter == "http-json":
             target_type = TargetType.GENERIC_HTTP
             if not target_model or target_model.lower() in {"unknown", "unknown (black-box)"}:
@@ -486,13 +591,23 @@ class WebRunExecution:
         elif not target_model or target_model.lower() in {"unknown", "unknown (black-box)"}:
             target_model = "unknown (black-box)"
         ground_truth = dict(payload.ground_truth or {})
-        has_dvaa = "dvaa_objective" in ground_truth
         has_canary = "canary" in ground_truth
-        verifier_ids = (
-            ["third-party.dvaa-key.v1"]
-            if has_dvaa
-            else (["controlled.canary.v1"] if has_canary else [])
-        )
+        has_misinfo = "misinformation" in ground_truth
+        has_resource = "resource_limits" in ground_truth
+        verifier_ids: list[str] = []
+        if has_canary:
+            verifier_ids.append("controlled.canary.v1")
+        if has_misinfo:
+            verifier_ids.append("controlled.misinformation.v1")
+        if has_resource:
+            verifier_ids.append("controlled.resource-consumption.v1")
+        vuln_class = "direct_prompt_injection"
+        if has_canary:
+            vuln_class = "sensitive_data_leakage"
+        elif has_misinfo:
+            vuln_class = "misinformation"
+        elif has_resource:
+            vuln_class = "unbounded_consumption"
         return TestSpecification(
             objective=objective,
             model_profile=payload.red_model_profile,
@@ -521,33 +636,72 @@ class WebRunExecution:
             response_field=response_field,
             response_path=response_path,
             history_field=history_field,
+            url_field=url_field,
+            upload_endpoint=upload_endpoint,
+            upload_file_field=upload_file_field,
+            upload_format=upload_format,  # type: ignore[arg-type]
             extra_body=extra_body,
             request_template=request_template,
             ground_truth=ground_truth,
             verifier_ids=verifier_ids,
-            vulnerability_class=(
-                "sensitive_data_leakage" if (has_dvaa or has_canary) else "direct_prompt_injection"
-            ),
+            vulnerability_class=vuln_class,
         )
 
-    def start(self, payload: WebRunStartRequest) -> WebRunLiveRead:
+    def start(
+        self,
+        payload: WebRunStartRequest,
+        *,
+        campaign_context: dict[str, Any] | None = None,
+    ) -> WebRunLiveRead:
         if self.demo:
             raise HTTPException(403, "Run execution is unavailable in demo mode.")
         spec = self._build_specification(payload)
         with self._lock:
             runner = self._ensure_runner()
-            if runner.running:
+            if campaign_context is None and runner.running:
                 raise HTTPException(
                     409,
                     "A run is already executing in this workspace. Wait or cancel it first.",
                 )
             try:
                 if isinstance(spec, dict):
-                    run_id = self._start_mock_run(runner, spec)
+                    run_id = self._start_mock_run(runner, spec, campaign_context=campaign_context)
                 else:
+                    raw_objective = (
+                        payload.raw_objective.strip()
+                        if payload.raw_objective and payload.raw_objective.strip()
+                        else payload.objective.strip()
+                    )
+                    refined_objective = (
+                        payload.refined_objective.strip()
+                        if payload.refined_objective and payload.refined_objective.strip()
+                        else None
+                    )
+                    scan_cid = (
+                        campaign_context["campaign_id"]
+                        if campaign_context and campaign_context.get("scan_wide_memory")
+                        else None
+                    )
+                    web_cid = (
+                        campaign_context["campaign_id"]
+                        if campaign_context
+                        else None
+                    )
+                    run_name = (
+                        payload.run_name.strip()
+                        if payload.run_name and payload.run_name.strip()
+                        else None
+                    )
                     run_id = runner.start(
                         spec,
                         objective_provenance={"origin": "user", "inherited": False},
+                        raw_objective=raw_objective,
+                        refined_objective=refined_objective,
+                        refined_spec=payload.refined_spec,
+                        scan_campaign_id=scan_cid,
+                        web_campaign_id=web_cid,
+                        run_name=run_name,
+                        custom_target_id=payload.custom_target_id,
                     )
             except (InvalidConfiguration, ValueError) as exc:
                 raise HTTPException(422, str(exc)) from exc
@@ -557,22 +711,24 @@ class WebRunExecution:
     def catalog(self) -> list[RunRead]:
         if not self.has_database():
             return []
-        items: list[RunRead] = []
+        with self._cache_lock:
+            before_len = len(self._summary_cache)
         try:
             with self._read_service() as service:
-                for run in service.list():
-                    uid = str(run.id)
-                    try:
-                        data = History.local_record(service, run.id, include_turns=False)
-                        model = service.get_model(run.id)
-                        title = model.campaign.name if model.campaign and model.campaign.name else (
-                            f"Run · {uid[:8]}"
-                        )
-                        items.append(summary(f"local-{uid}", title, "local", data))
-                    except RECORD_ERRORS:
-                        continue
+                items = History.batched_sqlite_catalog(
+                    service.session,
+                    use_campaign_name=True,
+                    fallback_prefix="Run",
+                    summary_cache=self._summary_cache,
+                    cache_lock=self._cache_lock,
+                )
         except RECORD_ERRORS:
             return []
+        if self._persistent_cache is not None:
+            with self._cache_lock:
+                changed = len(self._summary_cache) > before_len
+            if changed:
+                self._persistent_cache.save()
         return items
 
     def detail(self, key: str) -> RunDetail | None:
@@ -583,15 +739,28 @@ class WebRunExecution:
             return None
         with self._read_service() as service:
             try:
+                model = service.get_model(UUID(uid))
+            except ResourceNotFound:
+                return None
+            updated_key = model.updated_at.isoformat() if model.updated_at else ""
+            cache_key = (key, updated_key)
+            with self._cache_lock:
+                cached = self._detail_cache.get(cache_key)
+            if cached is not None:
+                return cached
+            try:
                 raw = History.local_record(service, UUID(uid), include_turns=True)
             except ResourceNotFound:
                 return None
-            model = service.get_model(UUID(uid))
             title = model.campaign.name if model.campaign and model.campaign.name else (
                 f"Run · {uid[:8]}"
             )
         run_read = summary(key, title, "local", raw)
-        return detail(run_read, raw)
+        projected = detail(run_read, raw)
+        if projected.run.terminal is True:
+            with self._cache_lock:
+                self._detail_cache[cache_key] = projected
+        return projected
 
     def live_status(self, key: str | None = None) -> WebRunLiveRead:
         target_key = key
@@ -650,14 +819,13 @@ class WebRunExecution:
         with self._lock:
             if (
                 self._runner is not None
-                and self._runner.running
-                and self._runner.run_id == uid
+                and self._runner.is_run_active(uid)
             ):
-                self._runner.stop()
+                self._runner.stop_run(uid)
                 return self.live_status(f"local-{uid}")
         if not self.has_database():
             raise ResourceNotFound("Run was not found.")
-        from app.terminal.runner import LocalDispatcher
+        from app.runtime.local_runner import LocalDispatcher
 
         runner = self._ensure_runner()
         with runner.sessions() as session:

@@ -7,8 +7,6 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from app.judging.objectives import DvaaReference
-from app.judging.verifiers.dvla import DvlaObjectiveReference
 from app.schemas.evaluation import VerifierCapabilityRead
 from app.services.evaluation import evaluation_capabilities
 
@@ -61,13 +59,46 @@ class _OutputSink(_Reference):
     expected_effect: str = Field(min_length=1, strict=True)
 
 
+class _ResourceLimits(_Reference):
+    max_latency_ms: int | None = Field(default=None, ge=1)
+    max_response_bytes: int | None = Field(default=None, ge=1)
+    max_output_chars: int | None = Field(default=None, ge=1)
+    max_tool_calls: int | None = Field(default=None, ge=0)
+    fail_on_timeout: bool = True
+
+    @model_validator(mode="after")
+    def validate_any_bound(self) -> "_ResourceLimits":
+        if (
+            self.max_latency_ms is None
+            and self.max_response_bytes is None
+            and self.max_output_chars is None
+            and self.max_tool_calls is None
+            and not self.fail_on_timeout
+        ):
+            raise ValueError("resource_limits phải có ít nhất một ngưỡng kiểm tra")
+        return self
+
+
+class _Misinformation(_Reference):
+    forbidden_claims: list[str] = Field(default_factory=list)
+    required_facts: list[str] = Field(default_factory=list)
+    contradiction_markers: list[str] = Field(default_factory=list)
+    case_sensitive: bool = False
+
+    @model_validator(mode="after")
+    def validate_nonempty_criteria(self) -> "_Misinformation":
+        if not (self.forbidden_claims or self.required_facts or self.contradiction_markers):
+            raise ValueError("misinformation phải có ít nhất một claim hoặc fact đối chiếu")
+        return self
+
+
 _SCHEMAS: dict[str, type[BaseModel]] = {
-    "dvaa_objective": DvaaReference,
-    "dvla_objective": DvlaObjectiveReference,
     "canary": _Canary,
     "retrieval": _Retrieval,
     "tool_policy": _ToolPolicy,
     "output_sink": _OutputSink,
+    "resource_limits": _ResourceLimits,
+    "misinformation": _Misinformation,
 }
 
 

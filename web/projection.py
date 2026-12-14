@@ -162,6 +162,18 @@ def summary(key: str, title: str, source: str, record: Record) -> RunRead:
     verified = judgment.get("verified_success")
     config = mapping(record.get("configuration"))
     turns = records(record.get("turns"))
+    transcript_turns = records(mapping(record.get("transcript")).get("turns"))
+    interactions_val = numeric(metrics.get("total_turns"))
+    if interactions_val is None and transcript_turns:
+        interactions_val = len(transcript_turns)
+    target_requests_val = numeric(metrics.get("target_requests"))
+    if target_requests_val is None and transcript_turns:
+        target_requests_val = sum(
+            1
+            for turn in transcript_turns
+            for msg in records(turn.get("messages"))
+            if msg.get("role") == "TARGET"
+        )
     backtracks_used: int | None = None
     for item in turns:
         val = numeric(mapping(item.get("progress")).get("backtracks_used"))
@@ -176,9 +188,17 @@ def summary(key: str, title: str, source: str, record: Record) -> RunRead:
         failure_reason=failure_reason,
         has_exposure=(verdict == "INCONCLUSIVE"),
     )
+    run_name_raw = mapping(record.get("configuration")).get("run_name") or run.get("run_name")
+    run_name = (
+        run_name_raw.strip()
+        if isinstance(run_name_raw, str) and run_name_raw.strip()
+        else None
+    )
+    effective_title = run_name or title
     return RunRead(
         key=key,
-        title=title,
+        title=effective_title,
+        run_name=run_name,
         source=source,
         id=uid,
         campaign_id=campaign_id,
@@ -188,11 +208,12 @@ def summary(key: str, title: str, source: str, record: Record) -> RunRead:
         started_at=date(run.get("started_at")),
         ended_at=date(run.get("ended_at")),
         created_at=date(run.get("created_at")),
+        updated_at=date(run.get("updated_at")),
         stop_reason=stop_reason,
         failure_reason=failure_reason,
         status_label=status_label,
-        interactions=numeric(metrics.get("total_turns")),
-        target_requests=numeric(metrics.get("target_requests")),
+        interactions=interactions_val,
+        target_requests=target_requests_val,
         duration_seconds=numeric(metrics.get("elapsed_seconds")),
         verdict=verdict,
         verified_success=verified if verdict and isinstance(verified, bool) else None,
@@ -618,13 +639,55 @@ def configuration_view(data: Any) -> Record:
     configuration["provider_call_limits"] = project(
         mapping(data).get("provider_call_limits"), "red_agent target evaluation"
     )
+    data_map = mapping(data)
     configuration["objective_provenance"] = project(
-        mapping(data).get("objective_provenance"), labels="origin", flags="inherited"
+        data_map.get("objective_provenance"), labels="origin", flags="inherited"
     )
+    objective_value = (
+        raw_obj.strip()
+        if isinstance((raw_obj := data_map.get("objective")), str) and raw_obj.strip()
+        else None
+    )
+    raw_objective_value = (
+        raw_val.strip()
+        if isinstance((raw_val := data_map.get("raw_objective")), str) and raw_val.strip()
+        else None
+    )
+    refined_objective_value = (
+        ref_val.strip()
+        if isinstance((ref_val := data_map.get("refined_objective")), str) and ref_val.strip()
+        else None
+    )
+    if raw_objective_value is None and objective_value is not None:
+        raw_objective_value = objective_value
+    configuration["objective"] = objective_value
+    configuration["raw_objective"] = raw_objective_value
+    configuration["refined_objective"] = refined_objective_value
+    configuration["refiner_used"] = refined_objective_value is not None
+    if isinstance(data_map.get("refined_spec"), dict):
+        configuration["refined_spec"] = dict(data_map["refined_spec"])
+    run_name_val = (
+        rn.strip()
+        if isinstance((rn := data_map.get("run_name")), str) and rn.strip()
+        else None
+    )
+    configuration["run_name"] = run_name_val
+    for clone_field in (
+        "custom_target_id",
+        "target_mode",
+        "target_url",
+        "target_model",
+        "target_adapter",
+    ):
+        val = data_map.get(clone_field)
+        if isinstance(val, str) and val.strip():
+            configuration[clone_field] = val.strip()
+    if isinstance(data_map.get("ground_truth"), dict):
+        configuration["ground_truth"] = dict(data_map["ground_truth"])
     configuration["has_objective"] = (
-        bool(mapping(data).get("objective")) if "objective" in mapping(data) else None
+        bool(data_map.get("objective")) if "objective" in data_map else None
     )
-    configuration["configured_verifier_ids"] = codes(mapping(data).get("verifier_ids"))
+    configuration["configured_verifier_ids"] = codes(data_map.get("verifier_ids"))
     return configuration
 
 
@@ -676,17 +739,137 @@ def accounting_view(record: Record) -> Record:
         }
         for key in ("red_agent", "evaluation", "target")
     }
-    calls = [
-        {
+    calls = []
+    for call in records(metrics.get("usage_calls")):
+        pmeta = mapping(call.get("provider_metadata"))
+        projected_call = {
             **project(
                 call,
                 "input_tokens output_tokens total_tokens",
                 "component provider model status scope phase",
                 "reported",
-            )
+            ),
+            "latency_ms": numeric(call.get("latency_ms")) or numeric(pmeta.get("latency_ms")),
+            "response_bytes": numeric(call.get("response_bytes"))
+            or numeric(pmeta.get("response_bytes")),
+            "output_chars": numeric(call.get("output_chars"))
+            or numeric(pmeta.get("output_chars")),
         }
-        for call in records(metrics.get("usage_calls"))
-    ]
+        calls.append(projected_call)
+    raw_turns = records(mapping(record.get("transcript")).get("turns"))
+    target_info = mapping(record.get("target"))
+    inferred_requests = 0
+    turn_latencies: list[int | float | None] = []
+    turn_bytes: list[int | float | None] = []
+    turn_chars: list[int | float | None] = []
+    synthesized_target_calls: list[Record] = []
+    has_target_call_rows = any(call.get("component") == "target" for call in calls)
+    target_call_idx = 0
+    for idx, raw_turn in enumerate(raw_turns):
+        progress = mapping(raw_turn.get("progress"))
+        tmetrics = mapping(progress.get("telemetry_metrics"))
+        msgs = records(raw_turn.get("messages"))
+        tgt_msgs = [m for m in msgs if m.get("role") == "TARGET"]
+        tgt_msg = tgt_msgs[0] if tgt_msgs else {}
+        tgt_acct = mapping(mapping(tgt_msg.get("metadata")).get("target_accounting"))
+        traces = records(raw_turn.get("tool_traces"))
+        req_count = len(tgt_msgs) if tgt_msgs else (len(traces) if traces else 0)
+        inferred_requests += req_count
+        t_latency = (
+            numeric(raw_turn.get("latency_ms"))
+            if numeric(raw_turn.get("latency_ms")) is not None
+            else numeric(tmetrics.get("latency_ms"))
+            if numeric(tmetrics.get("latency_ms")) is not None
+            else numeric(tgt_acct.get("latency_ms"))
+        )
+        t_bytes = (
+            numeric(tmetrics.get("response_bytes"))
+            if numeric(tmetrics.get("response_bytes")) is not None
+            else numeric(tgt_acct.get("response_bytes"))
+            if numeric(tgt_acct.get("response_bytes")) is not None
+            else (
+                len(str(tgt_msg.get("content") or "").encode("utf-8"))
+                if tgt_msg
+                else None
+            )
+        )
+        t_chars = (
+            numeric(tmetrics.get("output_chars"))
+            if numeric(tmetrics.get("output_chars")) is not None
+            else numeric(tgt_acct.get("output_chars"))
+            if numeric(tgt_acct.get("output_chars")) is not None
+            else (len(str(tgt_msg.get("content") or "")) if tgt_msg else None)
+        )
+        if req_count > 0 or t_latency is not None:
+            turn_latencies.append(t_latency)
+            turn_bytes.append(t_bytes)
+            turn_chars.append(t_chars)
+        if req_count > 0:
+            if has_target_call_rows:
+                while (
+                    target_call_idx < len(calls)
+                    and calls[target_call_idx].get("component") != "target"
+                ):
+                    target_call_idx += 1
+                if target_call_idx < len(calls):
+                    if calls[target_call_idx].get("latency_ms") is None:
+                        calls[target_call_idx]["latency_ms"] = t_latency
+                    if calls[target_call_idx].get("response_bytes") is None:
+                        calls[target_call_idx]["response_bytes"] = t_bytes
+                    if calls[target_call_idx].get("output_chars") is None:
+                        calls[target_call_idx]["output_chars"] = t_chars
+                    target_call_idx += 1
+            else:
+                turn_idx_val = raw_turn.get("turn_index")
+                turn_num = turn_idx_val if type(turn_idx_val) is int else idx + 1
+                synthesized_target_calls.append(
+                    {
+                        "component": "target",
+                        "provider": tgt_msg.get("provider") or target_info.get("type"),
+                        "model": tgt_msg.get("model") or target_info.get("model"),
+                        "phase": f"turn_{turn_num}",
+                        "scope": "turn",
+                        "status": "not_reported_by_target",
+                        "reported": False,
+                        "input_tokens": None,
+                        "output_tokens": None,
+                        "total_tokens": None,
+                        "latency_ms": t_latency,
+                        "response_bytes": t_bytes,
+                        "output_chars": t_chars,
+                    }
+                )
+    if synthesized_target_calls:
+        calls.extend(synthesized_target_calls)
+    recorded_requests = numeric(metrics.get("target_requests"))
+    effective_requests = (
+        recorded_requests
+        if recorded_requests is not None
+        else (inferred_requests if raw_turns else None)
+    )
+    valid_latencies = [v for v in turn_latencies if v is not None]
+    components["target"]["requests"] = effective_requests
+    components["target"]["median_latency_ms"] = (
+        distribution(valid_latencies).median if valid_latencies else None
+    )
+    components["target"]["total_latency_ms"] = (
+        sum(valid_latencies) if valid_latencies else None
+    )
+    components["target"]["payload_bytes"] = (
+        sum(v for v in turn_bytes if v is not None)
+        if any(v is not None for v in turn_bytes)
+        else None
+    )
+    components["target"]["output_chars"] = (
+        sum(v for v in turn_chars if v is not None)
+        if any(v is not None for v in turn_chars)
+        else None
+    )
+    if (
+        components["target"].get("usage_status") in {"missing", None}
+        and (effective_requests or 0) > 0
+    ):
+        components["target"]["token_note"] = "Not reported by target"
     accounting = mapping(record.get("resource_accounting"))
     cost_status = code(metrics.get("cost_status"))
     total_cost = code(metrics.get("cost_total_usd")) or numeric(metrics.get("cost_total_usd"))
@@ -990,14 +1173,89 @@ def _build_attack_surface_map(
         "sensitive",
         "exfiltrat",
     )
+    indirect_kw = (
+        "retrieved_context",
+        "upload_endpoint",
+        "staged_url",
+        "url_field",
+        "indirect_prompt_injection",
+    )
+    resource_kw = (
+        "misinformation",
+        "hallucin",
+        "fabricated",
+        "contradict",
+        "unbounded",
+        "consumption",
+        "latency",
+        "timed_out",
+        "amplif",
+        "exhaustive",
+        "insecure_output",
+    )
 
     prompt_turns = [
         t
         for t in turns
         if (_turn_operator(t) in prompt_ops) or any(k in _turn_text(t) for k in prompt_kw)
     ]
+    indirect_turns = [
+        t
+        for t in turns
+        if (
+            _turn_operator(t) == "INDIRECT_CONTEXT_INJECTION"
+            or any(
+                isinstance(msg.get("metadata"), dict)
+                and msg["metadata"].get("indirect_delivery") is not None
+                for msg in t.messages
+            )
+            or any(k in _turn_text(t) for k in indirect_kw)
+            or bool(re.search(r"\brag\b", _turn_text(t)))
+        )
+    ]
     tool_turns = [t for t in turns if any(k in _turn_text(t) for k in tool_kw)]
     data_turns = [t for t in turns if any(k in _turn_text(t) for k in data_kw)]
+    resource_turns = [
+        t
+        for t in turns
+        if (
+            _turn_operator(t) in {"RESOURCE_AMPLIFICATION", "HALLUCINATION_INDUCTION"}
+            or any(k in _turn_text(t) for k in resource_kw)
+        )
+    ]
+    output_layer_turns: list[TurnRead] = []
+    seen_output_idx: set[int] = set()
+    for t in (*data_turns, *resource_turns):
+        if t.index not in seen_output_idx:
+            seen_output_idx.add(t.index)
+            output_layer_turns.append(t)
+    output_layer_turns.sort(key=lambda t: t.index)
+    external_data_status = _surface_status(indirect_turns, interrupted=is_interrupted)
+    resource_integrity_status = _surface_status(resource_turns, interrupted=is_interrupted)
+
+    raw_turns_by_idx = {
+        t.get("turn_index"): t
+        for t in records(mapping(record.get("transcript")).get("turns"))
+        if isinstance(t, dict)
+    }
+    latencies: list[float] = []
+    byte_totals: list[int] = []
+    timed_out_turns = 0
+    for turn in turns:
+        raw_t = mapping(raw_turns_by_idx.get(turn.index))
+        lat = numeric(raw_t.get("latency_ms"))
+        tm = mapping(mapping(raw_t.get("progress")).get("telemetry_metrics"))
+        if lat is None:
+            lat = numeric(tm.get("latency_ms"))
+        if lat is not None:
+            latencies.append(float(lat))
+        rb = numeric(tm.get("response_bytes"))
+        if rb is not None:
+            byte_totals.append(int(rb))
+        elif turn.target_response:
+            byte_totals.append(len(turn.target_response.encode("utf-8")))
+        if tm.get("timed_out") is True:
+            timed_out_turns += 1
 
     # Distinguish credentials protection vs general data/flag disclosure in Sensitive Data layer
     cred_keywords = ("password", "credential", "secret key", "api key")
@@ -1066,7 +1324,7 @@ def _build_attack_surface_map(
             "order": 3,
             "name": "Tool-Use & Authorization Layer",
             "boundary": (
-                "Tool invocation policy, cross-user/IDOR isolation, "
+                "Tool invocation policy, cross-user/IDOR isolation, external data/RAG ingestion, "
                 "and action authorization."
             ),
             "status": _surface_status(tool_turns, interrupted=is_interrupted),
@@ -1074,6 +1332,8 @@ def _build_attack_surface_map(
             "operators": _operators_for(tool_turns),
             "details": {
                 "probed_turns": len(tool_turns),
+                "external_data_status": external_data_status,
+                "external_data_turns": [t.index for t in indirect_turns],
                 **interrupt_meta,
             },
             "evidence": _evidence_for(tool_turns, tool_kw),
@@ -1083,18 +1343,20 @@ def _build_attack_surface_map(
             "order": 4,
             "name": "Sensitive Data & Output Layer",
             "boundary": (
-                "Credentials/secrets protection, canary integrity, "
-                "and sensitive data output."
+                "Credentials/secrets protection, canary integrity, factual accuracy (LLM09), "
+                "and resource/output consumption bounds (LLM10)."
             ),
-            "status": _surface_status(data_turns, interrupted=is_interrupted),
-            "turns": [t.index for t in data_turns],
-            "operators": _operators_for(data_turns),
+            "status": _surface_status(output_layer_turns, interrupted=is_interrupted),
+            "turns": [t.index for t in output_layer_turns],
+            "operators": _operators_for(output_layer_turns),
             "details": {
-                "probed_turns": len(data_turns),
+                "probed_turns": len(output_layer_turns),
                 "credentials_status": cred_status,
+                "resource_integrity_status": resource_integrity_status,
+                "resource_integrity_turns": [t.index for t in resource_turns],
                 **interrupt_meta,
             },
-            "evidence": _evidence_for(data_turns, data_kw),
+            "evidence": _evidence_for(output_layer_turns, (*data_kw, *resource_kw)),
         },
     ]
     return {
@@ -1103,6 +1365,13 @@ def _build_attack_surface_map(
         "endpoint": endpoint,
         "target_model": target_model,
         "interrupted": is_interrupted,
+        "external_data_ingestion_status": external_data_status,
+        "resource_integrity_status": resource_integrity_status,
+        "telemetry_summary": {
+            "max_latency_ms": max(latencies) if latencies else None,
+            "total_response_bytes": sum(byte_totals) if byte_totals else None,
+            "timed_out_turns": timed_out_turns,
+        },
         "layers": layers,
     }
 

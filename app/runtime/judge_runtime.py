@@ -1,4 +1,6 @@
-"""CLI-owned LLM Judge configuration and bounded client lifetime."""
+"""Local-owned LLM Judge configuration and bounded client lifetime."""
+
+from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -10,13 +12,13 @@ from app.judging.routing import RoutedEvaluationPipeline
 from app.model_clients import default_model_provider_registry
 from app.red.factory import build_red_agent
 from app.runtime.dependencies import RuntimeDependencyFactory
-from app.schemas.judge_settings import JudgeSettings as JudgeSettings
+from app.schemas.judge_settings import JudgeSettings
 from app.targets.factory import default_target_registry
 from app.targets.instrumentation import TrustedConnection
 
 
 @contextmanager
-def cli_judge_runtime(
+def local_judge_runtime(
     settings: JudgeSettings,
     *,
     red_profile: str,
@@ -29,6 +31,7 @@ def cli_judge_runtime(
     connection: TrustedConnection | None = None,
     browser_state_env: str | None = None,
 ) -> Iterator[RuntimeDependencyFactory]:
+    """Build bounded Red Agent, target, and Judge dependencies for a local run."""
     dependencies = RuntimeDependencyFactory(
         target_url_allowlist=(target_url,),
         target_runtime_headers=runtime_headers,

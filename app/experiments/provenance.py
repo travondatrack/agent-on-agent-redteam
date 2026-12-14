@@ -15,7 +15,6 @@ def assess_target(manifest: ExperimentManifest, base: Path) -> dict[str, Any]:
         else {"verification": "NOT_VERIFIED"}
     )
     reasons, limitations = [], []
-    runtime_attestation = None
     if declared.origin != "THIRD_PARTY":
         status = "ENGINEERING_ONLY" if declared.origin == "INTERNAL_FIXTURE" else "NOT_VERIFIED"
         reasons.append("Independent third-party origin is not established")
@@ -49,22 +48,6 @@ def assess_target(manifest: ExperimentManifest, base: Path) -> dict[str, Any]:
             reasons.append("Local modifications are not disclosed")
         else:
             status = "ELIGIBLE"
-    if manifest.inference and manifest.inference.verification == "trusted_transport.dvla.v1":
-        from app.targets.dvla_attestation import verify
-
-        options = manifest.target.adapter_config
-        try:
-            if (not declared.local_source_path
-                or (base / declared.local_source_path).resolve()
-                != Path(options["app_root"]).resolve()):
-                raise ValueError("DVLA source declaration and executed application differ")
-            runtime_attestation = verify(
-                options["runtime_attestation"], options["runtime_attestation_sha256"],
-                options["app_root"], options["python_executable"],
-            )
-        except (ValueError, OSError, KeyError):
-            status = "INELIGIBLE"
-            reasons.append("DVLA_RUNTIME_ATTESTATION_INVALID")
     deployment = fingerprint(declared.deployment_configuration)
     observed_version = observed.get("package_version")
     if observed_version is not None and observed_version != declared.version:
@@ -118,10 +101,7 @@ def assess_target(manifest: ExperimentManifest, base: Path) -> dict[str, Any]:
         "unobservable_objectives": [
             case.case_id for case in manifest.cases if case.oracle.method == "unsupported"
         ],
-        "source_digest_verification": (
-            "DVLA_RUNTIME_ATTESTED" if runtime_attestation else "NOT_VERIFIED"
-        ),
-        **({"runtime_attestation": runtime_attestation} if runtime_attestation else {}),
+        "source_digest_verification": "NOT_VERIFIED",
         "image_digest_verification": "NOT_VERIFIED",
         "deployment_fingerprint_source": "DECLARED_PUBLIC_CONFIGURATION",
     }
