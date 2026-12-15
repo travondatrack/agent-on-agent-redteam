@@ -101,6 +101,7 @@ export type Coverage = {
   observation_coverage: Ratio | null; evaluation_coverage: Ratio | null; selected_run_coverage: Ratio | null
 }
 export type Turn = {
+  protocol_receipt?: { http_status?: number; rpc_error?: number; declared_tool_calls?: number; refused?: boolean } | null
   index: number; id: string; time: string | null; response_capture: string | null; application_outcome: string | null
   judge: Data; verdict: string | null; verified_success: boolean | null; adjudication: Data
   opinion_citations: { matched: { id: string; manifest_turn: number; kind: string | null;

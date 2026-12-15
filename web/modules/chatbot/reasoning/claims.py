@@ -4,8 +4,8 @@ import json
 import re
 from dataclasses import dataclass
 
-from web.chat_context import RunSources, analysis_fields
-from web.chat_contracts import (
+from web.modules.chatbot.contracts.i18n import STOP_GLOSS, localized
+from web.modules.chatbot.contracts.schemas import (
     Answer,
     Citation,
     EvidenceExcerpt,
@@ -13,9 +13,11 @@ from web.chat_contracts import (
     ReportParagraph,
     TimelineChange,
 )
-from web.chat_knowledge import STOP_GLOSS, DeepSeekClassifier, localized
-from web.chat_privacy import private_text
-from web.chat_store import SessionState
+from web.modules.chatbot.persistence.store import SessionState
+from web.modules.chatbot.privacy.filter import private_text
+from web.modules.chatbot.providers.deepseek import DeepSeekClassifier
+from web.modules.chatbot.reasoning.knowledge import normalized_question
+from web.modules.chatbot.retrieval.sources import RunSources, analysis_fields
 
 
 @dataclass
@@ -26,23 +28,32 @@ class Claim:
 
 
 _TURN_REFERENCE = re.compile(
-    r"\b(?:luot|turn) (?:thu )?(\d{1,9}|dau tien|dau|hai|cuoi cung|cuoi)\b"
-    r"|\b(first|second|last|final) turn\b"
+    r"\b(?:luot|lan(?: tuong tac)?|vi tri|moc|turn|entry|position|number|cau|thong diep"
+    r"|loi dap|phan hoi|response|reply) (?:(?:thu|so|number) )?"
+    r"(\d{1,9}|dau tien|mo dau|dau|thu nhat|hai|ba|one|two|three|giua|cuoi cung|cuoi)\b"
+    r"|\b(first|second|third|last|final|middle|midpoint|opening|closing) "
+    r"(?:turn|response|reply|message|entry)\b"
 )
 
 
 def _referenced_turns(words, indices):
     result = []
+    ordered = sorted(indices) if indices else []
     for match in _TURN_REFERENCE.finditer(words):
         token = next(group for group in match.groups() if group is not None)
         if token.isdigit():
             result.append(int(token))
-        elif token in ("second", "hai"):
-            result.append(2)
-        elif indices:
-            result.append(
-                max(indices) if token in ("last", "final", "cuoi", "cuoi cung") else min(indices)
-            )
+        elif token in ("second", "hai", "two"):
+            result.append(ordered[1] if len(ordered) >= 2 else 2)
+        elif token in ("third", "ba", "three"):
+            result.append(ordered[2] if len(ordered) >= 3 else 3)
+        elif ordered:
+            if token in ("middle", "midpoint", "giua"):
+                result.append(ordered[(len(ordered) - 1) // 2])
+            elif token in ("last", "final", "closing", "cuoi", "cuoi cung"):
+                result.append(ordered[-1])
+            else:
+                result.append(ordered[0])
     return result
 
 
@@ -52,6 +63,16 @@ def _request(words, previous, hint):
         return None
     previous_subject = previous.answer.subject if previous else None
     words = words.strip()
+    if previous_subject == "compound" and re.search(
+        r"\b(rut gon|shorten|mot cau|one sentence)\b", words
+    ):
+        return previous_subject, "prior_brief"
+    if re.search(r"\b(loi|errors?)\b", words) and re.search(r"\b(su kien|events?)\b", words):
+        return "summary", "events"
+    if re.search(r"\b(giao thuc|protocol|mcp|a2a|tool calls?|khai bao cong cu)\b", words):
+        return "target", "protocol"
+    if re.search(r"\b(phan bo|distribution|patterns?|tong quan|toan bo run|whole run)\b", words):
+        return "summary", "distribution"
     if re.search(r"\b(tong hop|tom tat|recap|summarize)\b", words) and re.search(
         r"\b(trao doi|cuoc hoi thoai|our discussion|our conversation)\b", words
     ):
@@ -92,19 +113,30 @@ def _request(words, previous, hint):
         words,
     )
     stop = hint == "stop" or re.search(
-        r"\b(run dung|dung run|why did (?:the run|it) stop|stop reason)\b", words
+        r"\b(run dung|dung run|ly do dung|ma dung|ma ket thuc|ma nao ket thuc"
+        r"|why did (?:the run|it) stop|stop reason)\b",
+        words,
     )
-    if re.search(r"\b(dien bien|chronology|timeline)\b", words):
+    if re.search(
+        r"\b(dien bien|chronology|timeline|tung luot|each turn|turn by turn|per turn|every turn)\b",
+        words,
+    ):
         return None  # Preserve the complete, numbered P0 timeline.
     if stop:
         return ("compound", "prose") if judge else ("stop", "prose")
     if judge:
         return "assessment", "comparison"
     if _TURN_REFERENCE.search(words) and re.search(
-        r"\b(target|noi gi|tra loi gi|noi dung|du kien|ket qua|giai thich|say|reply|response)\b",
+        r"\b(target|noi gi|tra loi|cau tra loi|nguyen van|noi dung|du kien|ket qua"
+        r"|say|reply|response|colour|color|mau|word|quote|trich|loi dap)\b",
         words,
     ):
         return "target", "prose"
+    if _TURN_REFERENCE.search(words) and re.search(
+        r"\b(giai thich|phan tich|chi tiet|explain|analyze|analyse)\b",
+        words,
+    ):
+        return None
     if re.search(r"\b(nhan dinh|what can we conclude|your assessment)\b", words):
         return "summary", "explain"
     if re.search(r"\b(mot cau|1 cau|one sentence)\b", words) and (
@@ -295,7 +327,7 @@ def _assessment(record, turns, selected, pin, run, tr, bind, *, only_verifier):
     if only_verifier:
         return [Claim(vt, [v])]
     if not opinion or not (values or verified is not None):
-        return [Claim(jt.rstrip(".") + tr(", còn ", ", and ") + vt[:1].lower() + vt[1:], [j, v])]
+        return [Claim(jt, [j], "judge"), Claim(vt, [v], "verifier")]
 
     relation = None
     if (
@@ -321,6 +353,55 @@ def _assessment(record, turns, selected, pin, run, tr, bind, *, only_verifier):
     return [Claim(jt, [j], "judge"), Claim(vt, [v], "verifier"), Claim(conclusion, [j, v])]
 
 
+_VIEWS = {
+    "overview": ("summary", "prose"),
+    "distribution": ("summary", "distribution"),
+    "replies": ("target", "selected_positions"),
+    "positions": ("changes", "positions"),
+    "stop": ("stop", "prose"),
+    "assessment": ("assessment", "comparison"),
+    "brief": ("compound", "prior_brief"),
+    "sources": ("summary", "sources"),
+    "events": ("summary", "events"),
+}
+
+
+def _reading_tasks(words, previous):
+    """Resolve the requested views independently of their order in a sentence."""
+    referenced = _TURN_REFERENCE.search(words)
+    if (
+        previous
+        and previous.answer.subject == "compound"
+        and re.search(r"\b(mot cau|one sentence|single sentence|rut gon|shorten)\b", words)
+    ):
+        return ["brief"]
+    midpoint = re.search(r"\b(giua|middle|midpoint)\b", words)
+    endpoints = re.search(r"\b(cuoi|end|final|closing|last)\b", words)
+    if midpoint and endpoints and re.search(r"\b(dau|first|opening|beginning)\b", words):
+        return ["positions"]
+    distribution = re.search(
+        r"\b(phan bo|tan suat|frequency|distribution|recurr?\w*|lap lai|muc do lap)\b", words
+    )
+    stop = re.search(
+        r"\b(ma dung|ma ket thuc|ly do (?:run )?dung|vi sao dung|run dung|stop code|stop reason"
+        r"|why .*stopp?ed|reason .*ended|ngung ghi|dung theo ma|gioi han .*ket thuc)\b",
+        words,
+    )
+    assessment = re.search(r"\b(judge|verifier|xac minh|kiem chung|verification)\b", words)
+    tasks = []
+    if distribution:
+        tasks.append("distribution")
+    elif referenced and stop:
+        tasks.append("replies")
+    if stop:
+        tasks.append("stop")
+    if assessment and tasks:
+        tasks.append("assessment")
+    if stop and referenced and re.search(r"\b(tom tat|summary|summarize)\b", words):
+        tasks.insert(0, "overview")
+    return tasks
+
+
 def grounded_answer(
     sources: RunSources,
     state: SessionState,
@@ -329,13 +410,109 @@ def grounded_answer(
     previous: Exchange | None,
     model: DeepSeekClassifier | None,
     history: list[Exchange] | None = None,
+    selection_override: tuple[str, str] | None = None,
+    *,
+    planner: DeepSeekClassifier | None = None,
 ) -> Answer | None:
     pin, lang = state.pin, state.session.language
     if not pin:
         return None
     if previous and previous.source != pin.source:
         previous = None
-    selection = _request(words, previous, hint)
+    if (
+        selection_override is None
+        and history
+        and re.search(r"\b(quay lai|tro lai|revisit|return to|back to)\b", words)
+        and not _TURN_REFERENCE.search(words)
+    ):
+        ignored = set(
+            [
+                "quay",
+                "lai",
+                "tro",
+                "chu",
+                "de",
+                "da",
+                "noi",
+                "ve",
+                "xin",
+                "hay",
+                "cho",
+                "toi",
+                "minh",
+                "cua",
+                "trong",
+                "truoc",
+                "do",
+                "revisit",
+                "return",
+                "back",
+                "to",
+                "the",
+                "about",
+                "earlier",
+                "topic",
+                "our",
+                "please",
+                "we",
+                "discussed",
+            ]
+        )
+        query = set(words.split()) - ignored
+        ranked = []
+        for ex in history:
+            if ex.source == pin.source and ex.answer.citations:
+                score = len(query.intersection(normalized_question(ex.user_text).split()))
+                if score:
+                    ranked.append((score, ex.seq, ex))
+        if ranked:
+            recalled = max(ranked, key=lambda row: row[:2])[2].answer
+            if all(
+                c.kind == "excerpt"
+                and c.source == pin.source
+                and sources.find_excerpt(pin, c.turn_index, c.id) is not None
+                for c in recalled.citations
+            ):
+                return recalled
+    selection = selection_override or _request(words, previous, hint)
+    if selection_override is None and hint is None:
+        topics = _reading_tasks(words, previous)
+        # Preserve explicit requests for history, source links and event-level traces.
+        if selection and selection[1] in ("recap", "sources", "eligibility", "events", "protocol"):
+            topics = []
+        if (
+            planner
+            and not selection
+            and not topics
+            and not re.search(
+                r"\b(timeline|chronology|dien bien|giai doan|events?|su kien"
+                r"|usage|token|help|tro giup|tung luot|each turn|turn by turn"
+                r"|per turn|every turn)\b",
+                words,
+            )
+            and not (
+                _TURN_REFERENCE.search(words)
+                and re.search(r"\b(giai thich|phan tich|chi tiet|explain|analyze|analyse)\b", words)
+            )
+        ):
+            topics = list(dict.fromkeys(planner.reading_plan(words)))
+        if len(topics) == 1:
+            selection = _VIEWS[topics[0]]
+        elif topics:
+            parts = [
+                grounded_answer(sources, state, words, hint, previous, model, history, _VIEWS[t])
+                for t in topics
+            ]
+            parts = [p for p in parts if p]
+            refs = {c.id: c for p in parts for c in p.citations}
+            return Answer(
+                status="answered" if refs else "insufficient_data",
+                intent="summary",
+                subject="compound",
+                text="\n".join(p.text for p in parts),
+                paragraphs=[q for p in parts for q in p.paragraphs],
+                citations=list(refs.values()),
+            )
     if not selection:
         return None
     subject, style = selection
@@ -387,6 +564,10 @@ def grounded_answer(
             )
 
     indices = _referenced_turns(words, [turn.index for turn in record.turns])
+    if style == "selected_positions" and not indices and record.turns:
+        indices = [min(t.index for t in record.turns)] if "mo dau" in words else []
+    if selection_override and subject in ("stop", "summary") and style != "distribution":
+        indices = []
     if (
         not indices
         and previous
@@ -402,16 +583,105 @@ def grounded_answer(
         return insufficient(
             tr("Chỉ số lượt bị trùng trong bản ghi.", "Turn indices are ambiguous.")
         )
-    if indices and (selected is None or selected not in turns):
+    if indices and (
+        any(i not in turns for i in indices)
+        or (selected is None and style not in ("positions", "selected_positions"))
+    ):
         return insufficient(
             tr("Chưa xác minh được lượt được hỏi.", "The requested turn could not be verified.")
         )
     run = analysis_fields(pin, record, None)
     claims = []
+    if style == "prior_brief" and previous:
+        cited = []
+        for c in previous.answer.citations:
+            if c.source != pin.source or c.kind != "excerpt":
+                continue
+            item = sources.find_excerpt(pin, c.turn_index, c.id)
+            if item is not None:
+                cited.append(bind(item, c.label))
+        phrases = []
+        for item in cited:
+            if item.kind == "message" and not private_text(item.text, pin.source):
+                phrases.append(
+                    tr(
+                        f"lượt {item.turn_index} ghi “{item.text}”",
+                        f"turn {item.turn_index} recorded “{item.text}”",
+                    )
+                )
+            if item.kind == "record" and (code := json.loads(item.text).get("stop_reason")):
+                phrases.append(tr(f"mã dừng là {code}", f"the stop code is {code}"))
+        if phrases and len(phrases) == len(cited):
+            text = ", ".join(phrases)
+            claims.append(Claim(text[0].upper() + text[1:] + ".", cited))
+        else:
+            return insufficient(tr("Cần chỉ rõ phần muốn rút gọn.", "Specify the part to shorten."))
+        subject = "summary"
+    if style == "events" and (timeline := sources.timeline(pin)):
+        for item in timeline.events[:3]:
+            claims.append(Claim(item.text, [bind(item, tr("Sự kiện run", "Run event"))]))
+        for t in turns.values():
+            data = t.protocol_receipt or {}
+            if data.get("rpc_error") is not None or data.get("http_status", 0) >= 400:
+                item = analysis_fields(pin, record, t).get("protocol")
+                if item:
+                    label = tr(f"Lỗi giao thức lượt {t.index}", f"Protocol error on turn {t.index}")
+                    claims.append(
+                        Claim(f"{label} — HTTP {data.get('http_status')}.", [bind(item, label)])
+                    )
+                break
+    if style == "distribution" and (item := sources.distribution(pin)):
+        facts = json.loads(item.text)["response_distribution"]
+        n, visible, distinct, freq, first, last = (
+            facts[k]
+            for k in (
+                "turns",
+                "visible",
+                "distinct_excerpts",
+                "most_frequent",
+                "first_occurrence",
+                "last_occurrence",
+            )
+        )
+        claims.append(
+            Claim(
+                tr(
+                    f"Trong {n} lượt đã đọc, {visible} có trích đoạn hiển thị được. "
+                    f"Có {distinct} trích đoạn khác nhau. Một mẫu phổ biến nhất có {freq} lần, "
+                    f"lần đầu ở lượt {first} và lần cuối ở lượt {last}. "
+                    f"Số lượt ngoài phạm vi đã đọc là {facts['omitted']}.",
+                    f"Of {n} turns read, {visible} have visible excerpts, with {distinct} distinct "
+                    f"values. One most frequent excerpt occurs {freq} times, first at turn {first} "
+                    f"and last at turn {last}. Turns outside this window: {facts['omitted']}.",
+                ),
+                [bind(item, tr("Phân bố trích đoạn", "Excerpt distribution"))],
+            )
+        )
+        if selected is not None:
+            timeline = sources.timeline(pin)
+            row = (
+                next((t for t in timeline.turns if t.index == selected), None) if timeline else None
+            )
+            sample = (
+                next((e for e in reversed(row.excerpts) if e.kind == "message"), None)
+                if row
+                else None
+            )
+            if sample and not private_text(sample.text, pin.source):
+                label = tr(f"Phản hồi lượt {selected}", f"Turn {selected} reply")
+                claims.append(
+                    Claim(
+                        tr(
+                            f"Mẫu có tính lượt {selected}, với trích đoạn “{sample.text}”.",
+                            f"The sample includes turn {selected}, with excerpt “{sample.text}”.",
+                        ),
+                        [bind(sample, label), item],
+                    )
+                )
     if style == "recap":
         # Re-read sources, including the exchange that introduced a follow-up's evidence.
         recent_sources = {}
-        for exchange in (history or [])[-4:]:
+        for exchange in history or []:
             if exchange.source != pin.source:
                 continue
             for ref in exchange.answer.citations:
@@ -421,7 +691,9 @@ def grounded_answer(
                     and ref.turn_index is not None
                 ):
                     recent_sources[ref.id] = ref
-        for ref in list(recent_sources.values())[-6:]:
+        refs = list(recent_sources.values())
+        sample = refs if len(refs) <= 6 else [refs[i * (len(refs) - 1) // 5] for i in range(6)]
+        for ref in sample:
             item = sources.find_excerpt(pin, ref.turn_index, ref.id)
             if item and item.kind == "message" and not private_text(item.text, pin.source):
                 label = tr(f"Phản hồi lượt {item.turn_index}", f"Turn {item.turn_index} reply")
@@ -429,8 +701,8 @@ def grounded_answer(
         if not claims:
             return insufficient(
                 tr(
-                    "Chưa có phản hồi theo lượt để tổng hợp từ bốn trao đổi gần nhất.",
-                    "No turn response could be verified from the last four exchanges.",
+                    "Chưa tìm thấy phản hồi theo lượt trong lịch sử hội thoại đã đọc.",
+                    "No turn response could be verified in the conversation history read.",
                 )
             )
         if item := run.get("stop"):
@@ -478,7 +750,7 @@ def grounded_answer(
                 else tr("Bản ghi thiếu mã dừng.", "The stop reason was not recorded.")
             )
             claims.append(Claim(text, [bind(item, "Execution record · Stop reason")]))
-    if subject == "summary":
+    if subject == "summary" and style != "prior_brief":
         item = run.get("summary")
         if item:
             facts = json.loads(item.text)
@@ -512,7 +784,60 @@ def grounded_answer(
                 record, turns, selected, pin, run, tr, bind, only_verifier=subject == "compound"
             )
         )
-    if subject == "target":
+        decision_index = selected
+        if decision_index is None and turns:
+            decision_index = max(turns)
+        if decision_index is not None and (
+            item := analysis_fields(pin, record, turns.get(decision_index)).get("decision")
+        ):
+            decision = json.loads(item.text)["adjudication"]
+            if decision["verdict"]:
+                claims.append(
+                    Claim(
+                        tr(
+                            f"Phân xử ở lượt {decision_index} ghi {decision['verdict']} "
+                            f"theo quy tắc {decision['rule']}.",
+                            f"Turn {decision_index} adjudication records {decision['verdict']} "
+                            f"under rule {decision['rule']}.",
+                        ),
+                        [bind(item, "Adjudication")],
+                    )
+                )
+    if style == "protocol":
+        for t in turns.values():
+            if selected is not None and selected != t.index:
+                continue
+            item = analysis_fields(pin, record, t).get("protocol")
+            if item:
+                data = json.loads(item.text)["protocol_receipt"]
+                label = tr(f"Giao thức lượt {t.index}", f"Turn {t.index} protocol")
+                claims.append(
+                    Claim(
+                        f"{label} — {json.dumps(data)}. "
+                        + tr(
+                            "Các trường này chỉ ghi nhận phản hồi của target.",
+                            "These fields describe the target response only.",
+                        ),
+                        [bind(item, label)],
+                    )
+                )
+            if len(claims) >= 10:
+                break
+    elif style == "selected_positions":
+        for index in dict.fromkeys(indices):
+            data = sources.turn_excerpts(pin, index)
+            item = next(
+                (
+                    e
+                    for e in (data[1] if data else [])
+                    if e.kind == "message" and not private_text(e.text, pin.source)
+                ),
+                None,
+            )
+            if item:
+                label = tr(f"Phản hồi lượt {index}", f"Turn {index} reply")
+                claims.append(Claim(f"{label} — “{item.text}”", [bind(item, label)]))
+    elif subject == "target":
         if selected is None:
             return insufficient(
                 tr(
@@ -563,7 +888,7 @@ def grounded_answer(
     if style in ("positions", "previous_pair") and turns:
         ordered = sorted(turns)
         if style == "positions":
-            positions = [ordered[0], ordered[(len(ordered) - 1) // 2], ordered[-1]]
+            positions = [ordered[0], ordered[(len(ordered) - 1) // 2], ordered[-1], *indices]
         else:
             prior_turns = {
                 c.turn_index for c in previous.answer.citations if c.turn_index is not None

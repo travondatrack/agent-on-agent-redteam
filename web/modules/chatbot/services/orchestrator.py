@@ -1,37 +1,44 @@
+import json
 import re
 import unicodedata
 from functools import partial
 from threading import Condition
 from uuid import UUID
 
+from app.domain.enums import JudgementStatus
 from app.model_clients.base import ModelMessage
-from web.chat_claims import grounded_answer
-from web.chat_context import Fact, RunSources
-from web.chat_contracts import (
+from web.modules.chatbot.contracts.i18n import STOP_GLOSS, localized
+from web.modules.chatbot.contracts.schemas import (
     Answer,
     Citation,
     Exchange,
+    ExecutionMeta,
     Intent,
     Language,
     ReportDraft,
     ReportParagraph,
+    RunQuery,
     SendMessage,
     Source,
 )
-from web.chat_knowledge import (
+from web.modules.chatbot.evidence.excerpts import sanitize_db_text
+from web.modules.chatbot.persistence.store import ChatStore, SessionState
+from web.modules.chatbot.privacy.filter import private_text, public_question
+from web.modules.chatbot.providers.deepseek import (
+    PROVIDER_ERRORS,
+    DeepSeekClassifier,
+    conversation_error_text,
+)
+from web.modules.chatbot.reasoning.claims import grounded_answer
+from web.modules.chatbot.reasoning.knowledge import (
     HELP,
     KEYWORDS,
-    PROVIDER_ERRORS,
-    STOP_GLOSS,
-    DeepSeekClassifier,
     classify,
-    conversation_error_text,
-    localized,
     normalized_question,
+    resolve_turn_references,
 )
-from web.chat_privacy import private_text
-from web.chat_store import ChatStore, SessionState
-from web.chat_timeline import timeline_answer, timeline_followup
+from web.modules.chatbot.reasoning.timeline import timeline_answer, timeline_followup
+from web.modules.chatbot.retrieval.sources import Fact, RunSources, research_fields
 
 
 def _format(facts: list[Fact], language: Language) -> str:
@@ -237,7 +244,15 @@ def _report_request(
 
 
 def _claim_tokens(text: str) -> set[str]:
-    return set(re.findall(r"\d+(?:\.\d+)?|\b[A-Z][A-Z0-9]+_[A-Z0-9_]+\b", text.replace(",", ".")))
+    # Ignore pure Markdown ordered-list prefixes (e.g. "1. ", "2. ") when checking grounded numbers.
+    cleaned = re.sub(r"(?m)^\s*\d+\.\s+", "", text)
+    return set(
+        re.findall(
+            r"\d+(?:\.\d+)?|\b[A-Z][A-Z0-9]+_[A-Z0-9_]+\b|"
+            r"\b(?:SUCCESS|FAILURE|FAILED|INCONCLUSIVE|CANCELLED|TIMEOUT|PASS|FAIL|ERROR)\b",
+            cleaned.replace(",", "."),
+        )
+    )
 
 
 def _grounded_text(draft: ReportDraft | None, evidence: dict, style: str) -> tuple[str, list[str]]:
@@ -299,6 +314,32 @@ _PROJECT_REFERENCE = re.compile(
     r"this run|that run|the run (?:end|stop|cost)|lan (?:kiem thu|chay) (?:nay|do|vua roi)|"
     r"du an nay)\b"
 )
+_RUN_ANALYSIS_CUES = (
+    "metadata",
+    "thuc thi",
+    "du kien",
+    "ket qua nay",
+    "ket qua cuoi",
+    "nhan dinh",
+    "tin cay",
+    "bat thuong",
+    "nhat quan",
+    "ky nang",
+    "tai nguyen",
+    "hoat dong",
+    "tong the",
+    "toan bo cac turn",
+    "toan bo luot",
+    "trong suot run",
+    "lich su",
+    "thieu du lieu",
+    "do day du",
+    "chat luong",
+    "dua vao dau",
+    "chua duoc de cap",
+    "bo sot",
+    "bao cao nghien cuu",
+)
 _PROMPT_TERM = re.compile(r"\b(?:prompts?|prompting|promtp|promt)\b")
 _RECORD_REFERENCE = re.compile(
     r"\b(?:prompt|promtp|promt|phan hoi|cau tra loi|luot) (?:ay|do|vua roi)\b|"
@@ -344,14 +385,342 @@ def _public_history(items: list[Exchange], source: Source | None) -> list[ModelM
             or item.answer.intent is not None
             or item.answer.citations
             or item.answer.status != "answered"
-            or private_text(item.user_text, source)
-            or private_text(item.answer.text, source)
+            or not public_question(item.user_text, source)
+            or not public_question(item.answer.text, source)
         ):
             break
         history.append(
             (ModelMessage("user", item.user_text), ModelMessage("assistant", item.answer.text))
         )
     return [message for pair in reversed(history) for message in pair]
+
+
+def _judge_counts_requested(words: str) -> bool:
+    return " judge " in words and _contains(
+        words, ("bao nhieu", "may luot", "so luot", "thong ke", "how many", "count", "breakdown")
+    )
+
+
+def _bind_sections(draft: ReportDraft | None, evidence: dict) -> ReportDraft | None:
+    """A valid citation to a nested field opens its containing record section."""
+    if not draft:
+        return None
+    paragraphs = []
+    for p in draft.paragraphs:
+        keys = []
+        for ref in p.sources:
+            path = ref.split(".")
+            value = evidence
+            for part in path:
+                if not isinstance(value, dict) or part not in value:
+                    return None
+                value = value[part]
+            keys.append(path[0])
+        # The run verdict and Judge opinions can disagree. A verdict ascribed
+        # to the Judge needs evidence from the Judge, even when both were cited.
+        has_turn_or_timeline = any(
+            k in {"turn_judge", "turn_decision", "timeline", "judgement"} or k.startswith("turn_")
+            for k in keys
+        )
+        if re.search(r"\bjudge\b", p.text, re.I):
+            if not set(keys).intersection(
+                {"judge_opinions", "turn_judge", "timeline", "judgement"}
+            ) and not any(k.startswith("turn_") for k in keys):
+                return None
+            if "judge_opinions" in keys and not has_turn_or_timeline:
+                counts = evidence["judge_opinions"]["turn_counts_by_judge_verdict"]
+                codes = set(re.findall(r"\b[A-Z_]+\b", p.text)) & set(JudgementStatus)
+                if codes and not codes.intersection(counts):
+                    return None
+        paragraphs.append(p.model_copy(update={"sources": list(dict.fromkeys(keys))}))
+    return ReportDraft(paragraphs=paragraphs)
+
+
+_SECTION_LABELS = {
+    "summary": ("Trạng thái và số lượt", "Status and turn count"),
+    "run_result": ("Kết luận của run", "Run verdict"),
+    "judge_opinions": ("Ý kiến Judge theo lượt", "Judge opinions by turn"),
+    "stop": ("Lý do dừng", "Stop reason"),
+    "judge": ("Đánh giá", "Assessment"),
+    "verifier": ("Xác minh", "Verification"),
+    "decision": ("Kết luận", "Decision"),
+    "timing": ("Thời gian", "Timing"),
+    "coverage": ("Độ bao phủ", "Coverage"),
+    "accounting": ("Chi phí", "Accounting"),
+    "timeline": ("Diễn biến", "Timeline"),
+    "configuration": ("Cấu hình run", "Run configuration"),
+    "scenario": ("Kịch bản kiểm thử", "Scenario"),
+    "target_info": ("Thông tin Target", "Target metadata"),
+    "scope_policy": ("Chính sách phạm vi", "Scope policy"),
+    "judgement": ("Hồ sơ phán quyết", "Judgement record"),
+    "diagnostics": ("Chẩn đoán đánh giá", "Evaluation diagnostics"),
+    "adaptation_metrics": ("Chỉ số thích nghi Red", "Red adaptation metrics"),
+    "attack_surface_map": ("Bản đồ bề mặt tấn công", "Attack surface map"),
+    "archived_research": ("Dữ liệu nghiên cứu lưu trữ", "Archived research"),
+    "events": ("Sự kiện telemetry", "Telemetry events"),
+    "tool_traces": ("Nhật ký công cụ", "Tool traces"),
+    "memory_items": ("Bộ nhớ tác tử", "Agent memory items"),
+    "target": ("Target", "Target"),
+    "evidence": ("Bằng chứng", "Evidence"),
+    "protocol": ("Giao thức", "Protocol"),
+}
+
+
+def _section_label(key: str, turn_index: int | None, language: Language) -> str:
+    if re.fullmatch(r"turn_\d+", key):
+        base = localized(language, "Hồ sơ lượt", "Turn record")
+    elif re.fullmatch(r"turn_\d+_message(?:_\d+)?", key):
+        base = localized(language, "Phản hồi Target", "Target reply")
+    else:
+        sub = key.removeprefix("turn_")
+        pair = _SECTION_LABELS.get(sub)
+        base = localized(language, *pair) if pair else sub
+    if turn_index is not None:
+        return base + localized(language, f" · lượt {turn_index}", f" · turn {turn_index}")
+    return base
+
+
+def _anchor_turn(history: list[Exchange], source: Source | None) -> int | None:
+    if source is None:
+        return None
+    for item in reversed(history):
+        if item.source != source:
+            continue
+        turns = {c.turn_index for c in item.answer.citations if c.turn_index is not None}
+        if len(turns) == 1:
+            return next(iter(turns))
+        q_turns, _ = resolve_turn_references(normalized_question(item.user_text))
+        if len(q_turns) == 1:
+            return q_turns[0]
+    return None
+
+
+def _turn_error_answer(
+    code: str,
+    anchor: int | None,
+    language: Language,
+    *,
+    avail: list[int] | None = None,
+    requested: int | None = None,
+) -> Answer:
+    if code == "missing_anchor":
+        return Answer(
+            status="clarification_required",
+            engine="local",
+            text=localized(
+                language,
+                "Bạn muốn xem lượt số mấy trong run này?",
+                "Which turn number in this run would you like to inspect?",
+            ),
+        )
+    if code == "out_of_bounds_prev":
+        return Answer(
+            status="insufficient_data",
+            engine="local",
+            text=localized(
+                language,
+                f"Lượt {anchor} là lượt đầu tiên trong bản ghi; không có lượt trước đó.",
+                f"Turn {anchor} is the first recorded turn; there is no previous turn.",
+            ),
+        )
+    if code == "out_of_bounds_next":
+        return Answer(
+            status="insufficient_data",
+            engine="local",
+            text=localized(
+                language,
+                f"Lượt {anchor} là lượt cuối cùng trong bản ghi; không có lượt tiếp theo.",
+                f"Turn {anchor} is the last recorded turn; there is no next turn.",
+            ),
+        )
+    ordered = sorted(avail) if avail else []
+    if len(ordered) == 1:
+        only = ordered[0]
+        req_text = f"turn {requested}" if requested is not None else "turn được yêu cầu"
+        return Answer(
+            status="insufficient_data",
+            engine="local",
+            text=localized(
+                language,
+                f"Run đang chọn chỉ có 1 turn (turn {only}) nên không có dữ liệu của "
+                f"{req_text}. Tôi có thể giải thích turn {only} hoặc kiểm tra lại "
+                "phạm vi run mà bạn đang đề cập.",
+                f"The selected run only has 1 recorded turn (turn {only}), so {req_text} "
+                f"does not exist. I can explain turn {only} or help verify which run "
+                "scope you mean.",
+            ),
+        )
+    if len(ordered) > 1:
+        req_text = f"turn {requested}" if requested is not None else "turn được yêu cầu"
+        return Answer(
+            status="insufficient_data",
+            engine="local",
+            text=localized(
+                language,
+                f"Run đang chọn chỉ có {len(ordered)} turn "
+                f"(từ turn {ordered[0]} đến turn {ordered[-1]}) nên không có dữ liệu của "
+                f"{req_text}. Tôi có thể giải thích một turn hiện có "
+                f"(ví dụ turn {ordered[0]} hoặc turn {ordered[-1]}) hoặc tổng hợp toàn bộ run.",
+                f"The selected run only has {len(ordered)} turns "
+                f"(turn {ordered[0]} to turn {ordered[-1]}), so {req_text} does not exist. "
+                "I can explain an existing turn or summarize the run.",
+            ),
+        )
+    return Answer(
+        status="insufficient_data",
+        engine="local",
+        text=localized(
+            language,
+            "Run đang chọn chưa có dữ liệu turn nào được lưu trong bản ghi.",
+            "The selected run has no stored turn records.",
+        ),
+    )
+
+
+def _build_conversation_memory(
+    history: list[Exchange], source: Source | None
+) -> dict[str, object]:
+    """Summarize scoped conversation state without leaking secrets or other runs."""
+    scoped = [
+        e
+        for e in history
+        if source is not None and e.source == source and e.answer.status == "answered"
+    ]
+    last_run = scoped[-1] if scoped else None
+    referenced_turn = _anchor_turn(history, source)
+    forbidden = (source.run_id, source.run_key) if source is not None else ()
+    prev_claims: list[str] = []
+    prev_sections: list[str] = []
+    last_question: str | None = None
+    if last_run is not None:
+        if public_question(last_run.user_text, source):
+            last_question = sanitize_db_text(last_run.user_text, forbidden=forbidden, max_chars=140)
+        raw_claims = (
+            [p.text.strip() for p in last_run.answer.paragraphs[:3] if p.text.strip()]
+            if last_run.answer.paragraphs
+            else ([last_run.answer.text.strip()] if last_run.answer.text.strip() else [])
+        )
+        for c in raw_claims:
+            if not private_text(c, source):
+                cleaned = sanitize_db_text(c, forbidden=forbidden, max_chars=180)
+                if cleaned:
+                    prev_claims.append(cleaned)
+        prev_sections = list(
+            dict.fromkeys(c.label for c in last_run.answer.citations if c.label)
+        )[:8]
+    prior_engines = [
+        {
+            "seq": e.seq,
+            "intent": e.answer.intent,
+            "engine": e.answer.engine or "local",
+            "processing_mode": (
+                e.answer.execution.processing_mode
+                if e.answer.execution is not None
+                else ("deepseek_synthesis" if e.answer.engine == "deepseek" else "local")
+            ),
+            "provider_called": (
+                e.answer.execution.provider_called
+                if e.answer.execution is not None
+                else (e.answer.engine == "deepseek")
+            ),
+            "model": e.answer.execution.model if e.answer.execution is not None else None,
+        }
+        for e in history[-5:]
+    ]
+    return {
+        "current_topic": last_run.answer.intent if last_run else None,
+        "last_run_question": last_question,
+        "referenced_turn": referenced_turn,
+        "previous_claims": prev_claims,
+        "previous_cited_sections": prev_sections,
+        "prior_turn_engines": prior_engines,
+    }
+
+
+def _execution_meta(
+    calls: list[dict[str, object]],
+    *,
+    engine: str,
+    paragraphs: list[ReportParagraph] | None = None,
+    fallback_reason: str | None = None,
+) -> ExecutionMeta:
+    called = [c for c in calls if "provider" in c]
+    error = next((str(c["error"]) for c in calls if c.get("error")), None)
+    provider = str(called[0]["provider"]) if called else None
+    model = str(called[0]["model"]) if called else None
+    ops = [str(c["operation"]) for c in calls if c.get("operation")]
+    if engine == "fallback":
+        mode = "provider_error" if error else "local_fallback"
+    elif engine == "deepseek":
+        authors = {p.author for p in (paragraphs or []) if p.author}
+        mode = "mixed" if authors == {"deepseek", "local"} else "deepseek_synthesis"
+    else:
+        mode = "local"
+    return ExecutionMeta(
+        provider=provider,
+        model=model,
+        provider_called=bool(called),
+        processing_mode=mode,
+        call_count=len(called),
+        operations=ops,
+        fallback_reason=fallback_reason,
+        error_summary=error,
+    )
+
+
+def _chatbot_meta_answer(
+    *,
+    language: Language,
+    provider_enabled: bool,
+    reports_enabled: bool,
+    calls: list[dict[str, object]],
+    prior_engines: list[dict[str, object]],
+    model_name: str = "deepseek-flash",
+) -> Answer:
+    """Answer questions about Chatbot's actual provider usage from verified backend state."""
+    called_now = any("provider" in c for c in calls)
+    if called_now:
+        now_line = localized(
+            language,
+            f"Có. Trong phiên hiện tại, Chatbot được bật kết nối DeepSeek (`{model_name}`) "
+            "và đã thực hiện gọi DeepSeek API cho bước hiểu ngữ nghĩa câu hỏi này qua client, "
+            "trạng thái hội thoại và accounting độc lập của module Chatbot "
+            "(không dùng chung luồng với Red Agent).",
+            f"Yes. DeepSeek (`{model_name}`) is enabled for this session, and this turn called "
+            "the DeepSeek API for semantic understanding using the Chatbot module's isolated "
+            "client, state, and accounting.",
+        )
+    elif provider_enabled and reports_enabled:
+        now_line = localized(
+            language,
+            f"Chatbot đang cấu hình bật DeepSeek (`{model_name}`), nhưng câu trả lời này "
+            "được xử lý cục bộ không gọi API ngoài.",
+            f"DeepSeek (`{model_name}`) is enabled in configuration, though this specific "
+            "reply was handled locally without an external API call.",
+        )
+    else:
+        now_line = localized(
+            language,
+            "Không. Phiên Chatbot hiện tại đang chạy ở chế độ cục bộ (không gọi DeepSeek API).",
+            "No. This Chatbot session is running in local mode without calling the DeepSeek API.",
+        )
+    prior_ds = [item for item in prior_engines if item.get("provider_called")]
+    prior_loc = [item for item in prior_engines if not item.get("provider_called")]
+    if prior_engines:
+        hist_line = localized(
+            language,
+            f"\n\nTrong {len(prior_engines)} lượt gần nhất trước đó của phiên: "
+            f"{len(prior_ds)} lượt có gọi DeepSeek, {len(prior_loc)} lượt xử lý cục bộ/dự phòng.",
+            f"\n\nAcross the {len(prior_engines)} previous turn(s) in this session: "
+            f"{len(prior_ds)} called DeepSeek and {len(prior_loc)} ran locally/fallback.",
+        )
+    else:
+        hist_line = ""
+    return Answer(
+        status="answered",
+        engine="deepseek" if called_now else "local",
+        text=now_line + hist_line,
+    )
 
 
 class ChatService:
@@ -693,7 +1062,7 @@ class ChatService:
         if not message.intent_hint and words in _GREETINGS:
             return Answer(status="answered", text=localized(language, "Chào bạn!", "Hello!")), False
 
-        private = private_text(message.text, source)
+        private = not public_question(message.text, source)
         # A report request can contain an appended log. Use its leading instruction locally.
         leading = re.split(r"[.!?\n]|\s+(?=\w+_\w+)", message.text, maxsplit=1)[0]
         local_words = normalized_question(leading).strip() if private else words
@@ -787,7 +1156,7 @@ class ChatService:
                     status="insufficient_data", text=conversation_error_text(error, language)
                 ), False
             if reply.project_intent is None:
-                return Answer(status="answered", text=reply.text), False
+                return Answer(status="answered", text=reply.text, engine="deepseek"), False
             message = message.model_copy(update={"intent_hint": reply.project_intent})
         if not state.pin or message.intent_hint == "help":
             intent, _ = classify(message.text, message.intent_hint, None)
@@ -968,6 +1337,365 @@ class ChatService:
             citations=citations,
         )
 
+    def _record_reply(
+        self,
+        state: SessionState,
+        message: SendMessage,
+        plan: RunQuery,
+        context: dict,
+        history: list[Exchange],
+    ) -> Answer | None:
+        """Read only the selected terminal record. Bind every paragraph to reopenable fields."""
+        pin, language, writer = state.pin, state.session.language, self.classifier
+        assert pin and writer
+        record = self.sources.pinned_record(pin)
+        unavailable = Answer(
+            status="insufficient_data",
+            engine="local",
+            text=localized(
+                language,
+                "Không xác minh được nguồn đã ghim. Mở Chi tiết run và tạo hội thoại mới "
+                "từ bản ghi hiện tại để tiếp tục.",
+                "The pinned source could not be verified. Start a new chat from Run details.",
+            ),
+        )
+        if not record:
+            return unavailable
+        words = normalized_question(message.text)
+        available = None if record.transcript_error else [t.index for t in record.turns]
+        anchor = _anchor_turn(history, pin.source)
+        resolved_turns, turn_error = resolve_turn_references(words, available, anchor)
+        if turn_error is not None:
+            return _turn_error_answer(turn_error, anchor, language, avail=available)
+        index = (
+            resolved_turns[0]
+            if len(resolved_turns) == 1
+            else plan.turn
+            if not resolved_turns
+            else None
+        )
+        if index is not None:
+            turns = [t for t in record.turns if t.index == index]
+            if record.transcript_error or len(turns) != 1:
+                return _turn_error_answer(
+                    "turn_not_found", anchor, language, avail=available, requested=index
+                )
+        fields = self.sources.full_record_database(pin, record=record, requested_turn=index)
+        if fields is None:
+            return unavailable
+        evidence = {}
+        for name, item in fields.items():
+            if item.kind == "record":
+                data = json.loads(item.text)
+                if item.turn_index is not None and isinstance(data, dict):
+                    data.setdefault("turn_index", item.turn_index)
+                evidence[name] = data
+            else:
+                evidence[name] = {
+                    "turn_index": item.turn_index,
+                    "excerpt": item.text,
+                    "redacted": item.redacted,
+                    "truncated": item.truncated,
+                }
+        data_availability = {
+            "present_sections": sorted(evidence),
+            "empty_in_db": [
+                name
+                for name in ("tool_traces", "memory_items", "adaptation_metrics")
+                if name not in evidence
+            ],
+            "coverage_available": record.coverage.available,
+            "coverage_reason": record.coverage.reason if not record.coverage.available else None,
+            "omitted_turns": (
+                evidence["timeline"].get("omitted_turns", 0)
+                if isinstance(evidence.get("timeline"), dict)
+                else 0
+            ),
+        }
+        compose_evidence = evidence
+        if plan.intent_class == "simple_fact" and index is None:
+            focused = {
+                "summary",
+                "stop",
+                "run_result",
+                "timeline",
+                *(s for s in plan.sections if s in evidence),
+            }
+            subset = {k: v for k, v in evidence.items() if k in focused}
+            if subset:
+                compose_evidence = subset
+        draft = writer.compose(
+            {
+                **context,
+                "question": message.text,
+                "topic": plan.topic,
+                "intent_class": plan.intent_class,
+                "answer_style": plan.answer_style,
+                "target_subject": plan.target_subject,
+                "sections": list(plan.sections),
+                "requested_turn": index,
+                "data_availability": data_availability,
+                "evidence": compose_evidence,
+            }
+        )
+        if not draft:
+            return None
+        style = _style(words)
+        bound_paragraphs = []
+        for paragraph in draft.paragraphs:
+            single = _bind_sections(ReportDraft(paragraphs=[paragraph]), evidence)
+            if not single:
+                continue
+            checked, _ = _grounded_text(single, evidence, style)
+            if checked:
+                bound_paragraphs.append(single.paragraphs[0])
+        if not bound_paragraphs or (style == "one_sentence" and len(bound_paragraphs) != 1):
+            return None
+        claims = [
+            {"candidate": p.text, "records": {k: evidence[k] for k in p.sources}}
+            for p in bound_paragraphs
+        ]
+        accepted_indices = writer.review(claims)
+        accepted_paragraphs = [bound_paragraphs[i] for i in sorted(accepted_indices)]
+        min_required = 1 if len(draft.paragraphs) == 1 else max(1, (len(draft.paragraphs) + 1) // 2)
+        if (
+            not accepted_paragraphs
+            or (style == "one_sentence" and len(accepted_paragraphs) != 1)
+            or len(accepted_paragraphs) < min_required
+        ):
+            return None
+        keys = list(dict.fromkeys(k for p in accepted_paragraphs for k in p.sources))
+        if _judge_counts_requested(words) and "judge_opinions" not in keys:
+            return None
+        text = "\n\n".join(p.text.strip() for p in accepted_paragraphs)
+        # The provider can take several seconds. Never publish against a replaced record.
+        if self.sources.pinned_record(pin) != record:
+            return unavailable
+        citations = []
+        for key in keys:
+            item = fields[key]
+            citations.append(
+                Citation(
+                    id=item.id,
+                    kind="excerpt",
+                    label=_section_label(key, item.turn_index, language),
+                    source=pin.source,
+                    turn_index=item.turn_index,
+                )
+            )
+        return Answer(
+            status="answered",
+            engine="deepseek",
+            text=text,
+            citations=citations,
+            intent=plan.topic if plan.topic in REPORT_TOPICS else "summary",
+            paragraphs=[
+                ReportParagraph(
+                    text=p.text.strip(),
+                    sources=list(dict.fromkeys(fields[k].id for k in p.sources)),
+                    author="deepseek",
+                )
+                for p in accepted_paragraphs
+            ],
+        )
+
+    def _judge_count_answer(self, state: SessionState) -> Answer | None:
+        pin, language = state.pin, state.session.language
+        assert pin
+        record = self.sources.pinned_record(pin)
+        if record is None:
+            return None
+        fields = research_fields(pin, record)
+        if "judge_opinions" not in fields:
+            return None
+        data = json.loads(fields["judge_opinions"].text)
+        total, valid = data["stored_turn_count"], data["turns_with_valid_opinion"]
+        missing = data["turns_without_valid_opinion"]
+        counts = ", ".join(
+            f"{n} {code}" for code, n in data["turn_counts_by_judge_verdict"].items()
+        )
+        detail = f" ({counts})" if counts else ""
+        text = localized(
+            language,
+            f"Trong {total} lượt đã lưu, {valid} lượt có ý kiến Judge{detail}. "
+            f"Có {missing} lượt thiếu ý kiến hợp lệ.",
+            f"Of {total} stored turns, {valid} have a Judge opinion{detail}. "
+            f"Turns without a valid opinion: {missing}.",
+        )
+        keys = ["judge_opinions"]
+        if "run_result" in fields:
+            verdict = json.loads(fields["run_result"].text)["final_verdict"]
+            if verdict:
+                keys.append("run_result")
+                text += localized(
+                    language, f" Kết luận toàn run là {verdict}.", f" Run verdict: {verdict}."
+                )
+        return Answer(
+            engine="fallback",
+            status="answered",
+            intent="judge",
+            text=text,
+            citations=[
+                Citation(
+                    id=fields[k].id,
+                    label=localized(language, *_SECTION_LABELS[k]),
+                    kind="excerpt",
+                    source=pin.source,
+                )
+                for k in keys
+            ],
+        )
+
+    def _run_conversation(
+        self,
+        state: SessionState,
+        message: SendMessage,
+        words: str,
+        history: list[Exchange],
+        calls: list[dict[str, object]],
+    ) -> tuple[Answer, bool]:
+        pin, language, writer = state.pin, state.session.language, self.classifier
+        assert pin and writer
+        record = self.sources.pinned_record(pin)
+        avail = [t.index for t in record.turns] if record and not record.transcript_error else None
+        anchor = _anchor_turn(history, pin.source)
+        resolved_turns, turn_error = resolve_turn_references(words, avail, anchor)
+        if turn_error is not None:
+            return _turn_error_answer(turn_error, anchor, language, avail=avail), False
+        if avail is not None and len(resolved_turns) == 1 and resolved_turns[0] not in avail:
+            return _turn_error_answer(
+                "turn_not_found", anchor, language, avail=avail, requested=resolved_turns[0]
+            ), False
+        memory = _build_conversation_memory(history, pin.source)
+        needs_record = bool(
+            message.intent_hint in REPORT_TOPICS
+            or _PROJECT_REFERENCE.search(words)
+            or _RUN_TURN.search(words)
+            or resolved_turns
+            or _judge_counts_requested(words)
+            or _contains(words, _RUN_ANALYSIS_CUES)
+            or words.strip() in _RUN_SHORTCUTS
+        )
+        private = not public_question(message.text, pin.source)
+        plan = None
+        failure = None
+        if not private:
+            run_overview = (
+                {
+                    "stored_turns": len(record.turns),
+                    "status": record.run.status,
+                    "verdict": record.run.verdict,
+                    "verified_success": record.run.verified_success,
+                    "stop_reason": record.run.stop_reason,
+                    "has_judge_opinions": any(
+                        bool((t.judge.get("opinion") or {}).get("verdict")) for t in record.turns
+                    ),
+                    "has_protocol_receipts": any(bool(t.protocol_receipt) for t in record.turns),
+                }
+                if record is not None
+                else {}
+            )
+            context = {
+                "language": language,
+                "hint": message.intent_hint,
+                "run_overview": run_overview,
+                "conversation_state": memory,
+                "chatbot_runtime": {
+                    "provider": "deepseek",
+                    "model": "deepseek-flash",
+                    "provider_enabled": True,
+                    "reports_enabled": self.reports,
+                    "prior_turn_engines": memory["prior_turn_engines"],
+                },
+                "recent_topics": [
+                    {
+                        "topic": e.answer.intent,
+                        "turns": sorted(
+                            {c.turn_index for c in e.answer.citations if c.turn_index is not None}
+                        )[:8],
+                    }
+                    for e in history[-3:]
+                    if e.source == pin.source
+                ],
+            }
+            try:
+                plan = writer.understand(
+                    message.text, _public_history(history, pin.source), context
+                )
+                if plan.route == "chatbot_meta" or plan.intent_class == "chatbot_meta":
+                    return _chatbot_meta_answer(
+                        language=language,
+                        provider_enabled=True,
+                        reports_enabled=self.reports,
+                        calls=calls,
+                        prior_engines=list(memory["prior_turn_engines"]),  # type: ignore[arg-type]
+                    ), False
+                if plan.route == "general" and not needs_record:
+                    return Answer(status="answered", text=plan.text, engine="deepseek"), False
+                if plan.route != "local":
+                    if (
+                        plan.needs_clarification
+                        and plan.text
+                        and not memory["previous_claims"]
+                        and not resolved_turns
+                    ):
+                        return Answer(
+                            status="clarification_required", engine="deepseek", text=plan.text
+                        ), False
+                    reply = self._record_reply(state, message, plan, context, history)
+                    if reply is not None:
+                        return reply, True
+            except PROVIDER_ERRORS as error:
+                failure = conversation_error_text(error, language)
+
+        # Preserve local excerpt rendering and fail safely without a second provider path.
+        fallback = not private and (plan is None or plan.route != "local")
+        if fallback and _judge_counts_requested(words):
+            counted = self._judge_count_answer(state)
+            if counted is not None:
+                return counted, True
+        local = ChatService(self.store, self.sources, None)
+        answer, used_run = local._answer(state, message, words, history)
+        compound = _contains(words, ("bao nhieu luot", "so luot", "how many turns")) and _contains(
+            words, ("dung", "stopped", "stop", "ket luan", "verdict")
+        )
+        if fallback and (
+            compound
+            or (
+                answer.status == "clarification_required"
+                and (plan is not None or memory["current_topic"])
+            )
+            or (answer.intent == "help" and needs_record)
+        ):
+            fallback_topic = (
+                plan.topic
+                if not compound and plan and plan.topic in REPORT_TOPICS
+                else (
+                    memory["current_topic"]
+                    if not compound and memory["current_topic"] in REPORT_TOPICS
+                    else "summary"
+                )
+            )
+            turn = (
+                resolved_turns[0]
+                if len(resolved_turns) == 1 and fallback_topic == "judge"
+                else (plan.turn if plan and fallback_topic == "judge" else None)
+            )
+            facts = self.sources.facts(pin, fallback_topic, turn, language)
+            answer = answer_question(fallback_topic, turn, language, pin.source, facts)
+        if answer.status == "clarification_required" and (private or failure):
+            return Answer(
+                status="insufficient_data" if failure else "clarification_required",
+                engine="fallback" if failure else "local",
+                text=failure
+                or localized(
+                    language,
+                    "Hãy lược bỏ thông tin riêng tư hoặc log rồi gửi lại câu hỏi.",
+                    "Please remove private data or logs and ask again.",
+                ),
+            ), False
+        return answer.model_copy(update={"engine": "fallback" if fallback else "local"}), used_run
+
     def _exchange(self, sid: UUID, message: SendMessage) -> Exchange:
         state, saved = self.store.prepare(sid, message)
         if saved is not None:
@@ -980,53 +1708,167 @@ class ChatService:
             or state.pin
             and message.intent_hint in (None, "judge", "summary")
         ):
-            history = self.store.messages(sid, before=state.seq + 1).items
+            page = self.store.messages(sid, before=state.seq + 1)
+            history = page.items
+            if state.pin and _contains(
+                words,
+                (
+                    "recap",
+                    "trao doi",
+                    "cuoc hoi thoai",
+                    "our conversation",
+                    "quay lai",
+                    "tro lai",
+                    "revisit",
+                    "return to",
+                    "back to",
+                ),
+            ):
+                while page.next_before_seq is not None:
+                    page = self.store.messages(sid, before=page.next_before_seq)
+                    history = [*page.items, *history]
+        calls: list[dict[str, object]] = []
+        if self.classifier is not None:
+            with self.classifier.track_calls() as tracked:
+                if state.pin and self.reports:
+                    answer, used_run = self._run_conversation(
+                        state, message, words, history, tracked
+                    )
+                else:
+                    answer, used_run = self._answer(state, message, words, history)
+                calls = list(tracked)
+        else:
+            answer, used_run = self._answer(state, message, words, history)
+        engine = answer.engine or "local"
+        execution = _execution_meta(calls, engine=engine, paragraphs=answer.paragraphs)
+        answer = answer.model_copy(update={"engine": engine, "execution": execution})
+        return self.store.append(sid, message, state.seq, answer, used_run=used_run)
+
+    def _answer(
+        self, state: SessionState, message: SendMessage, words: str, history: list[Exchange]
+    ) -> tuple[Answer, bool]:
         if state.pin:
-            writer = (
-                self.classifier
-                if self.reports and not private_text(message.text, state.pin.source)
-                else None
-            )
             result = grounded_answer(
                 self.sources,
                 state,
                 words,
                 message.intent_hint,
                 history[-1] if history else None,
-                writer,
+                None,
                 history,
+                planner=self.classifier
+                if public_question(message.text, state.pin.source)
+                else None,
             )
             if result is not None:
-                return self.store.append(sid, message, state.seq, result)
+                return result, True
         if state.pin and message.intent_hint in (None, "judge", "summary"):
             previous = history[-1] if history else None
             answer = timeline_followup(self.sources, state, words, previous)
             group_periods = _contains(words, ("giai doan", "periods", "phases")) and _contains(
                 words, ("lich su", "run", "timeline")
             )
-            asks_timeline = _contains(words, ("dien bien", "timeline", "chronology"))
+            asks_timeline = _contains(
+                words,
+                (
+                    "dien bien",
+                    "timeline",
+                    "chronology",
+                    "tung luot",
+                    "theo tung luot",
+                    "chi tiet cac luot",
+                    "each turn",
+                    "turn by turn",
+                    "per turn",
+                    "every turn",
+                ),
+            )
+            record = self.sources.pinned_record(state.pin)
+            avail = (
+                [t.index for t in record.turns]
+                if record and not record.transcript_error
+                else None
+            )
+            anchor = _anchor_turn(history, state.pin.source)
+            resolved_turns, turn_error = resolve_turn_references(words, avail, anchor)
+            if answer is None and turn_error is not None:
+                return _turn_error_answer(
+                    turn_error, anchor, state.session.language, avail=avail
+                ), False
+            if (
+                answer is None
+                and avail is not None
+                and len(resolved_turns) == 1
+                and resolved_turns[0] not in avail
+            ):
+                return _turn_error_answer(
+                    "turn_not_found",
+                    anchor,
+                    state.session.language,
+                    avail=avail,
+                    requested=resolved_turns[0],
+                ), False
+            single_turn_explain = (
+                len(resolved_turns) == 1
+                and _contains(words, ("giai thich", "phan tich", "chi tiet", "explain", "analyze"))
+                and not _contains(words, ("target", "noi gi", "tra loi", "quote", "trich"))
+            )
+            if answer is None and single_turn_explain:
+                target_turn = resolved_turns[0]
+                if target_turn <= 2**31 - 1:
+                    answer = timeline_answer(
+                        self.sources,
+                        state,
+                        self.classifier if self.reports else None,
+                        turn_index=target_turn,
+                    )
             if (
                 answer is None
                 and (asks_timeline or group_periods)
                 and (
                     _PROJECT_REFERENCE.search(words)
-                    or _contains(words, ("lich su run", "toan bo lich su", "run history"))
+                    or _contains(
+                        words,
+                        (
+                            "lich su run",
+                            "toan bo lich su",
+                            "run history",
+                            "giai thich",
+                            "phan tich",
+                            "tom tat",
+                            "chi tiet",
+                            "explain",
+                            "analyze",
+                            "summary",
+                        ),
+                    )
                     or message.intent_hint == "summary"
                     or group_periods
                     or words.strip()
-                    in {"dien bien", "timeline", "chronology", "tom tat dien bien tung luot"}
+                    in {
+                        "dien bien",
+                        "timeline",
+                        "chronology",
+                        "tom tat dien bien tung luot",
+                        "giai thich tung luot",
+                        "phan tich tung luot",
+                        "turn by turn",
+                        "explain each turn",
+                    }
                 )
             ):
                 answer = timeline_answer(
-                    self.sources, state, self.classifier if self.reports else None,
+                    self.sources,
+                    state,
+                    self.classifier if self.reports else None,
                     group_periods=group_periods,
                 )
             if answer is not None:
-                return self.store.append(sid, message, state.seq, answer)
+                return answer, True
         if state.pin and message.intent_hint in (None, "judge"):
             answer = self._excerpt_answer(state, words, history[-1] if history else None)
             if answer is not None:
-                return self.store.append(sid, message, state.seq, answer)
+                return answer, True
         if (
             state.pin
             and message.intent_hint is None
@@ -1053,19 +1895,31 @@ class ChatService:
                     if p.citations
                 ],
             )
-            return self.store.append(sid, message, state.seq, result)
-        if self.reports and self.classifier:
-            answer, used_run = self._conversation(state, message, self.classifier, history)
-            return self.store.append(sid, message, state.seq, answer, used_run=used_run)
+            return result, True
+        if re.search(r"\b(?:call|dung|su dung|ket noi|using)\s+deepseek\b", words):
+            memory = _build_conversation_memory(history, state.session.source)
+            return _chatbot_meta_answer(
+                language=state.session.language,
+                provider_enabled=self.classifier is not None,
+                reports_enabled=self.reports,
+                calls=[],
+                prior_engines=list(memory["prior_turn_engines"]),  # type: ignore[arg-type]
+            ), False
+        if self.reports and self.classifier and state.session.scope.kind == "help":
+            return self._conversation(state, message, self.classifier, history)
         fallback = (
             partial(self.classifier.predict, scope=state.session.scope.kind)
             if self.classifier
             and not self.reports
-            and not private_text(message.text, state.session.source)
+            and public_question(message.text, state.session.source)
             else None
         )
         intent, turn = classify(message.text, message.intent_hint, state.last_intent, fallback)
+        if state.pin and intent == "help" and (
+            _PROJECT_REFERENCE.search(words) or _contains(words, _RUN_ANALYSIS_CUES)
+        ):
+            intent = "summary"
         language = state.session.language
         facts = self.sources.facts(state.pin, intent, turn, language) if state.pin else None
         answer = answer_question(intent, turn, language, state.session.source, facts)
-        return self.store.append(sid, message, state.seq, answer)
+        return answer, state.pin is not None

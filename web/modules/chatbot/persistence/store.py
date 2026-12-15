@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from web.chat_contracts import (
+from web.modules.chatbot.contracts.schemas import (
     Answer,
     ChatError,
     ChatSession,

@@ -287,8 +287,18 @@ export function TurnNavigation({ turns, children }: { turns: Turn[]; children: (
 }
 
 export function TurnTranscript({ turn }: { turn: Turn }) {
+  const receipt = turn.protocol_receipt
   return <div className="turn-content">
     <TurnConversationView turn={turn} />
+    {receipt && <section aria-label="Protocol receipt">
+      <strong>Protocol receipt</strong>
+      <dl>
+        {receipt.http_status != null && <><dt>HTTP status</dt><dd>{receipt.http_status}</dd></>}
+        {receipt.rpc_error != null && <><dt>JSON-RPC error</dt><dd>{receipt.rpc_error}</dd></>}
+        {receipt.refused && <><dt>Target response</dt><dd>Rejected</dd></>}
+        {receipt.declared_tool_calls != null && <><dt>Tool declarations in response</dt><dd>{receipt.declared_tool_calls}</dd></>}
+      </dl>
+    </section>}
     <RationaleCodes codes={turn.reason_codes} />
   </div>
 }

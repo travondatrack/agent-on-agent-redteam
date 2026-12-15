@@ -151,6 +151,7 @@ class OpinionCitationsRead(BaseModel):
 
 
 class TurnRead(BaseModel):
+    protocol_receipt: Metadata | None = None
     index: int
     id: str
     time: str | None

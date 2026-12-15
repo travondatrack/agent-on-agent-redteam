@@ -26,7 +26,7 @@ const primaryNavigation = [
     ['/runs', 'Runs & Execution', Archive],
     ['/campaigns', 'Campaigns', Layers],
     ['/api-providers', 'Models & Providers', Shield],
-    ['/chat', 'Hội thoại', MessageSquare],
+    ['/chat', 'Chat', MessageSquare],
     ['/settings', 'Settings', Settings],
   ] },
 ] as const
