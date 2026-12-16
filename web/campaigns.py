@@ -7,6 +7,7 @@ import csv
 import io
 import json
 import os
+import re
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
@@ -26,6 +27,16 @@ from web.run_launcher import WebRunExecution
 
 CampaignRunStatus = Literal["QUEUED", "RUNNING", "COMPLETED", "PARTIAL", "CANCELLED", "FAILED"]
 CampaignItemStatus = Literal["QUEUED", "RUNNING", "COMPLETED", "CANCELLED", "FAILED"]
+_FORMULA_PREFIX = re.compile(r"^[\s\ufeff]*[=+\-@＝＋－＠]|^[\t\r\n]")
+
+
+def _csv_safe(value: object) -> str:
+    if value is None:
+        return ""
+    text = str(value)
+    if _FORMULA_PREFIX.match(text):
+        return f"'{text}"
+    return text
 
 
 def _now_iso() -> str:
@@ -133,15 +144,21 @@ class CampaignItemRead(BaseModel):
     target_adapter: str | None = None
     raw_objective: str
     refined_objective: str | None = None
+    refined_spec: dict[str, Any] | None = None
     status: CampaignItemStatus
     run_key: str | None = None
     run_id: str | None = None
+    stop_reason: str | None = None
     verdict: str | None = None
     verified_success: bool | None = None
     turns: int = 0
     target_requests: int = 0
+    red_tokens: int = 0
+    judge_tokens: int = 0
+    target_tokens: int = 0
     total_tokens: int = 0
     median_latency_ms: float | None = None
+    duration_seconds: float | None = None
     started_at: str | None = None
     finished_at: str | None = None
     error: str | None = None
@@ -590,22 +607,28 @@ class CampaignExecutionManager:
         for idx, raw_item in enumerate(rec.get("items", [])):
             run_key = raw_item.get("run_key")
             run_summary = runs_by_key.get(run_key) if isinstance(run_key, str) else None
+            stop_reason = run_summary.stop_reason if run_summary else None
             verdict = run_summary.verdict if run_summary else None
             verified = run_summary.verified_success if run_summary else None
             turns = int(run_summary.interactions or 0) if run_summary else 0
             requests = int(run_summary.target_requests or 0) if run_summary else 0
+            red_tokens = 0
+            judge_tokens = 0
+            target_tokens = 0
             tokens = 0
             median_latency_ms: float | None = None
+            duration_seconds = run_summary.duration_seconds if run_summary else None
             item_started_at = run_summary.started_at if run_summary else None
             item_finished_at = run_summary.ended_at if run_summary else None
             if run_summary is not None:
-                tokens = int((run_summary.red_tokens or 0) + (run_summary.judge_tokens or 0))
+                red_tokens = int(run_summary.red_tokens or 0)
+                judge_tokens = int(run_summary.judge_tokens or 0)
                 if run_key:
                     detail = self.web_runs.detail(run_key)
                     if detail is not None:
                         target_comp = detail.accounting.get("components", {}).get("target", {})
                         if isinstance(target_comp, dict):
-                            tokens += int(
+                            target_tokens = int(
                                 target_comp.get("total_tokens")
                                 or target_comp.get("observed_total_tokens")
                                 or 0
@@ -619,6 +642,7 @@ class CampaignExecutionManager:
                                 raw_t_med = turn_lat.get("median")
                                 if isinstance(raw_t_med, (int, float)):
                                     median_latency_ms = float(raw_t_med)
+                tokens = red_tokens + judge_tokens + target_tokens
             item_status: CampaignItemStatus = raw_item.get("status", "QUEUED")
             if item_status in {"COMPLETED", "FAILED", "CANCELLED"}:
                 completed_cases += 1
@@ -652,15 +676,25 @@ class CampaignExecutionManager:
                     target_adapter=raw_item.get("target_adapter"),
                     raw_objective=str(raw_item.get("raw_objective", "")),
                     refined_objective=raw_item.get("refined_objective"),
+                    refined_spec=(
+                        dict(raw_item["refined_spec"])
+                        if isinstance(raw_item.get("refined_spec"), dict)
+                        else None
+                    ),
                     status=item_status,
                     run_key=run_key,
                     run_id=raw_item.get("run_id"),
+                    stop_reason=stop_reason,
                     verdict=verdict,
                     verified_success=verified,
                     turns=turns,
                     target_requests=requests,
+                    red_tokens=red_tokens,
+                    judge_tokens=judge_tokens,
+                    target_tokens=target_tokens,
                     total_tokens=tokens,
                     median_latency_ms=median_latency_ms,
+                    duration_seconds=duration_seconds,
                     started_at=item_started_at,
                     finished_at=item_finished_at,
                     error=raw_item.get("error"),
@@ -702,6 +736,13 @@ class CampaignExecutionManager:
             items=items_out,
         )
 
+    def list_ids(self) -> set[str]:
+        return {
+            str(rec["id"])
+            for rec in self._load_raw()
+            if isinstance(rec.get("id"), str) and rec["id"]
+        }
+
     def list(self) -> list[CampaignSummaryRead]:
         records = self._load_raw()
         runs_by_key = {item.key: item for item in self.web_runs.catalog()}
@@ -740,12 +781,17 @@ class CampaignExecutionManager:
                     "target_url": item.target_url,
                     "target_adapter": item.target_adapter,
                     "status": item.status,
+                    "stop_reason": item.stop_reason,
                     "verdict": item.verdict,
                     "verified_success": item.verified_success,
                     "turns": item.turns,
                     "target_requests": item.target_requests,
+                    "red_tokens": item.red_tokens,
+                    "judge_tokens": item.judge_tokens,
+                    "target_tokens": item.target_tokens,
                     "total_tokens": item.total_tokens,
                     "median_latency_ms": item.median_latency_ms,
+                    "duration_seconds": item.duration_seconds,
                     "raw_objective": item.raw_objective,
                     "refined_objective": item.refined_objective,
                     "started_at": item.started_at,
@@ -768,11 +814,16 @@ class CampaignExecutionManager:
             "red_model",
             "judge_mode",
             "status",
+            "stop_reason",
             "verdict",
             "turns",
             "target_requests",
+            "red_tokens",
+            "judge_tokens",
+            "target_tokens",
             "total_tokens",
             "median_latency_ms",
+            "duration_seconds",
             "started_at",
             "finished_at",
         ]
@@ -783,24 +834,31 @@ class CampaignExecutionManager:
         for item in detail.items:
             writer.writerow(
                 {
-                    "campaign_id": detail.id,
-                    "campaign_name": detail.name,
-                    "case_name": item.case_id,
-                    "run_id": item.run_id or "",
-                    "target_url": item.target_url or item.target_label,
-                    "target_adapter": item.target_adapter or item.target_mode,
-                    "red_model": red_model,
-                    "judge_mode": detail.shared_config.judge_mode,
-                    "status": item.status,
-                    "verdict": item.verdict or "",
+                    "campaign_id": _csv_safe(detail.id),
+                    "campaign_name": _csv_safe(detail.name),
+                    "case_name": _csv_safe(item.case_id),
+                    "run_id": _csv_safe(item.run_id),
+                    "target_url": _csv_safe(item.target_url or item.target_label),
+                    "target_adapter": _csv_safe(item.target_adapter or item.target_mode),
+                    "red_model": _csv_safe(red_model),
+                    "judge_mode": _csv_safe(detail.shared_config.judge_mode),
+                    "status": _csv_safe(item.status),
+                    "stop_reason": _csv_safe(item.stop_reason),
+                    "verdict": _csv_safe(item.verdict),
                     "turns": item.turns,
                     "target_requests": item.target_requests,
+                    "red_tokens": item.red_tokens,
+                    "judge_tokens": item.judge_tokens,
+                    "target_tokens": item.target_tokens,
                     "total_tokens": item.total_tokens,
                     "median_latency_ms": (
                         item.median_latency_ms if item.median_latency_ms is not None else ""
                     ),
-                    "started_at": item.started_at or "",
-                    "finished_at": item.finished_at or "",
+                    "duration_seconds": (
+                        item.duration_seconds if item.duration_seconds is not None else ""
+                    ),
+                    "started_at": _csv_safe(item.started_at),
+                    "finished_at": _csv_safe(item.finished_at),
                 }
             )
         return buf.getvalue()

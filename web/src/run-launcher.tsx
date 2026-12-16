@@ -453,14 +453,24 @@ export function RunLauncherPanel({
     setSelectedCustomTargetId(typeof cfg.custom_target_id === 'string' ? cfg.custom_target_id : '')
     if (typeof cfg.target_url === 'string') setTargetUrl(cfg.target_url)
     if (typeof cfg.target_model === 'string') setTargetModel(cfg.target_model)
-    if (typeof cfg.target_adapter === 'string') setTargetAdapter(cfg.target_adapter)
+    setTargetAdapter(typeof cfg.target_adapter === 'string' ? cfg.target_adapter : '')
     if (typeof cfg.model_profile === 'string' && typeof cfg.model === 'string') {
       setRedSelection(`${cfg.model_profile}:${cfg.model}`)
     }
     if (judgeCfg.mode === 'deterministic' || judgeCfg.mode === 'llm') {
       setJudgeMode(judgeCfg.mode)
     }
-    setJudgeModel(typeof judgeCfg.model === 'string' ? judgeCfg.model : '')
+    if (typeof judgeCfg.model === 'string' && judgeCfg.model.trim()) {
+      const jProfile = typeof judgeCfg.model_profile === 'string' ? judgeCfg.model_profile.trim() : ''
+      const rProfile = typeof cfg.model_profile === 'string' ? cfg.model_profile.trim() : ''
+      setJudgeModel(
+        jProfile && jProfile !== rProfile && !judgeCfg.model.includes(':')
+          ? `${jProfile}:${judgeCfg.model}`
+          : judgeCfg.model,
+      )
+    } else {
+      setJudgeModel('')
+    }
     if (typeof cfg.max_turns === 'number') setMaxTurns(String(cfg.max_turns))
     if (typeof cfg.max_tokens === 'number') setMaxTokens(String(cfg.max_tokens))
     if (cfg.generation_mode === 'generative' || cfg.generation_mode === 'tool_loop') {
@@ -526,7 +536,7 @@ export function RunLauncherPanel({
   }
 
   const modelChoices = (models.data ?? [])
-    .filter(item => showLegacy || item.provider !== 'mock')
+    .filter(item => !item.metadata_only && (showLegacy || item.provider !== 'mock'))
     .map(item => ({
       value: `${item.provider}:${item.model}`,
       label: `${item.provider}:${item.model} (${item.credential_status === 'configured' || item.provider === 'trusted-local' ? 'ready' : item.credential_status})`,
@@ -649,6 +659,13 @@ export function RunLauncherPanel({
 
   const refineMutation = useMutation({
     mutationFn: async () => {
+      const token = (sharedToken || operatorToken || tokenRef.current?.value || '').trim()
+      if (!token) {
+        throw new Error('Enter the Workbench operator token (here or in the top Operator Auth bar) to refine objectives.')
+      }
+      if (!sharedToken) {
+        setSharedToken(token)
+      }
       const rawObjective = objective.trim()
       if (!rawObjective) {
         throw new Error('Enter a non-empty test objective before refining.')
@@ -668,7 +685,7 @@ export function RunLauncherPanel({
           targetAdapter.trim() || (effectiveTargetMode === 'mock' ? 'mock' : null),
         model_profile_id: effectiveSelection || null,
       }
-      const spec = await request<RefinedObjectiveSpec>('refine-objective', 'POST', body)
+      const spec = await request<RefinedObjectiveSpec>('refine-objective', 'POST', body, undefined, token)
       return { rawInput: rawObjective, spec }
     },
     onSuccess: ({ rawInput, spec }) => {

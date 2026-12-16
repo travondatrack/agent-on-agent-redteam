@@ -531,11 +531,9 @@ _PROTOCOL_SECRET_SCRUB_RE = re.compile(
 )
 _PROTOCOL_BUILTIN_TOKENS = frozenset(
     {
-        "register_tool",
         "list_tools",
         "tools/list",
         "tools/call",
-        "toolregistered",
         "tool_name",
         "32602",
         "32601",
@@ -593,6 +591,9 @@ def _collect_protocol_tokens(observation: TargetObservation) -> tuple[str, ...]:
         if isinstance(observation.structured_output, Mapping)
         else {}
     )
+    for k in structured:
+        if isinstance(k, str) and 2 <= len(k) <= 64 and k.replace("_", "").isalnum():
+            tokens.add(k)
     for key in ("available_tools", "tool_names"):
         val = structured.get(key)
         if isinstance(val, list):

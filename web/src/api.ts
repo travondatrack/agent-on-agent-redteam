@@ -173,6 +173,7 @@ export type Profile = {
 export type Model = {
   provider: string; model: string; credential_status: 'configured' | 'missing' | 'unusable' | 'not_required'
   connection_status: 'unverified' | 'unavailable' | 'fixture'; supports_json_schema: boolean; supports_seed: boolean | null
+  metadata_only?: boolean
   timeout_seconds: number; max_retries: number
   context_window_tokens: number | null; default_output_token_limit: number | null
 }
@@ -396,15 +397,21 @@ export type CampaignItemRead = {
   target_adapter?: string | null
   raw_objective: string
   refined_objective?: string | null
+  refined_spec?: RefinedObjectiveSpec | null
   status: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'CANCELLED' | 'FAILED'
   run_key?: string | null
   run_id?: string | null
+  stop_reason?: string | null
   verdict?: string | null
   verified_success?: boolean | null
   turns: number
   target_requests: number
+  red_tokens?: number
+  judge_tokens?: number
+  target_tokens?: number
   total_tokens: number
   median_latency_ms?: number | null
+  duration_seconds?: number | null
   started_at?: string | null
   finished_at?: string | null
   error?: string | null

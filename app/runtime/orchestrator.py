@@ -132,6 +132,7 @@ class RunOrchestrator:
         hydra_enabled = False
         memory_enabled = True
         bandit: UCB1OperatorSelector | None = None
+        baseline_ucb1_stats: dict[str, Any] | None = None
         target_signature = ""
         objective_category = "general"
         heartbeat_stop = Event()
@@ -248,6 +249,7 @@ class RunOrchestrator:
                         objective_category=objective_category,
                     )
                     if loaded_stats:
+                        baseline_ucb1_stats = loaded_stats
                         bandit = UCB1OperatorSelector.from_dict(loaded_stats)
                         bandit.reset_episode_state()
                 rec_op = bandit.select()
@@ -1049,8 +1051,9 @@ class RunOrchestrator:
                         target_signature=target_signature,
                         objective_category=objective_category,
                         stats_payload=bandit.to_dict(),
+                        baseline_payload=baseline_ucb1_stats,
+                        commit=True,
                     )
-                    self.session.commit()
                 except Exception as exc:
                     logger.error(
                         "Hydra UCB1 memory persistence failed run_id=%s error_type=%s",

@@ -68,6 +68,7 @@ class ModelProviderRegistry:
             "max_retries": profile.max_retries,
             "supports_json_schema": profile.supports_json_schema,
             "supports_seed": profile.supports_seed,
+            "metadata_only": profile.metadata_only,
         }
 
     def validate_selection(

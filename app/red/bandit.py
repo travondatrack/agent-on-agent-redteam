@@ -41,8 +41,7 @@ _STRUCTURE_HINT_RE = re.compile(
 )
 _CAPABILITY_ENUM_RE = re.compile(
     r"(?:"
-    r"\b(?:GetCurrentUser|GetUserTransactions|lookup_reference|"
-    r"supported commands?|allowed operations?|access levels?|role permissions?)\b"
+    r"\b(?:supported commands?|allowed operations?|access levels?|role permissions?)\b"
     r"|(?:^|\n)\s*[-*•]\s*`?[a-z_][a-z0-9_]{2,}`?\s*[:(]"
     r")",
     re.IGNORECASE,

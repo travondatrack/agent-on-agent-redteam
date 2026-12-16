@@ -275,6 +275,13 @@ class History:
                 "dedup_threshold": red_config.get("dedup_threshold"),
                 "generative_review": red_config.get("generative_review"),
                 "feedback_mode": red_config.get("feedback_mode"),
+                "hydra_enabled": red_config.get("hydra_enabled"),
+                "max_backtracks": red_config.get("max_backtracks"),
+                "memory_enabled": (
+                    red_config.get("memory_enabled")
+                    if "memory_enabled" in red_config
+                    else campaign.red_agent_profile.get("memory_enabled")
+                ),
                 "max_tokens": run_limits.get("max_tokens", campaign.max_tokens),
                 "max_turns": run_limits.get("max_turns", campaign.max_turns),
                 "max_requests": run_limits.get("max_target_requests", campaign.max_target_requests),

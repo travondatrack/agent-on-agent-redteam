@@ -22,6 +22,7 @@ import { DataList, Empty, Notice, PageTitle, Panel, Pill, QueryState } from './u
 type DraftCase = {
   id: string
   caseId: string
+  targetMode: 'mock' | 'openai_compatible'
   customTargetId: string
   targetUrl: string
   targetModel: string
@@ -36,6 +37,7 @@ function makeDraftCase(index: number): DraftCase {
   return {
     id: `${Date.now()}-${index}-${Math.random().toString(36).slice(2, 7)}`,
     caseId: `case-${index + 1}`,
+    targetMode: 'openai_compatible',
     customTargetId: '',
     targetUrl: 'http://127.0.0.1:11434/v1/chat/completions',
     targetModel: '',
@@ -69,9 +71,13 @@ export function CampaignsPage() {
   const [judgeModel, setJudgeModel] = useState('')
   const [maxTurns, setMaxTurns] = useState('5')
   const [maxTokens, setMaxTokens] = useState('30000')
+  const [generationMode, setGenerationMode] = useState<'generative' | 'tool_loop'>('generative')
+  const [dedupThreshold, setDedupThreshold] = useState('')
+  const [generativeReview, setGenerativeReview] = useState(false)
   const [hydraEnabled, setHydraEnabled] = useState(true)
   const [maxBacktracks, setMaxBacktracks] = useState('3')
   const [maxConcurrency, setMaxConcurrency] = useState('1')
+  const [memoryEnabled, setMemoryEnabled] = useState(true)
   const [scanWideMemory, setScanWideMemory] = useState(true)
   const [feedbackMode, setFeedbackMode] = useState<'full' | 'history_only' | 'none'>('full')
   const [cases, setCases] = useState<DraftCase[]>(() => [makeDraftCase(0)])
@@ -100,29 +106,41 @@ export function CampaignsPage() {
     setJudgeModel(sc.judge_model || '')
     setMaxTurns(String(sc.max_turns))
     setMaxTokens(String(sc.max_tokens))
+    setGenerationMode(sc.generation_mode)
+    setDedupThreshold(sc.dedup_threshold != null ? String(sc.dedup_threshold) : '')
+    setGenerativeReview(sc.generative_review)
     setHydraEnabled(sc.hydra_enabled)
     setMaxBacktracks(String(sc.max_backtracks))
     setMaxConcurrency(String(sc.max_concurrency ?? 1))
+    setMemoryEnabled(sc.memory_enabled)
     setScanWideMemory(sc.scan_wide_memory)
     setFeedbackMode(sc.feedback_mode)
     if (src.items.length > 0) {
+      const availableTargets = customTargets.data ?? []
       setCases(
-        src.items.map((item, idx) => ({
-          id: `${Date.now()}-clone-${idx}-${Math.random().toString(36).slice(2, 6)}`,
-          caseId: item.case_id,
-          customTargetId: item.custom_target_id || '',
-          targetUrl: item.target_url || 'http://127.0.0.1:11434/v1/chat/completions',
-          targetModel: item.target_model || '',
-          targetAdapter: item.target_adapter || '',
-          rawObjective: item.raw_objective,
-          refinedObjective: item.refined_objective || null,
-          refinedSpec: null,
-          refining: false,
-        })),
+        src.items.map((item, idx) => {
+          const hasCustomTarget = Boolean(
+            item.custom_target_id &&
+              (customTargets.isPending || availableTargets.some(t => t.id === item.custom_target_id)),
+          )
+          return {
+            id: `${Date.now()}-clone-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+            caseId: item.case_id,
+            targetMode: item.target_mode,
+            customTargetId: hasCustomTarget ? (item.custom_target_id || '') : '',
+            targetUrl: item.target_url || 'http://127.0.0.1:11434/v1/chat/completions',
+            targetModel: item.target_model || '',
+            targetAdapter: item.target_adapter || '',
+            rawObjective: item.raw_objective,
+            refinedObjective: item.refined_objective || null,
+            refinedSpec: item.refined_spec ?? null,
+            refining: false,
+          }
+        }),
       )
     }
     setClonedFromId(cloneParam)
-  }, [cloneParam, cloneQuery.data, clonedFromId])
+  }, [cloneParam, cloneQuery.data, clonedFromId, customTargets.data, customTargets.isPending])
   const clearClone = () => {
     setClonedFromId(null)
     if (searchParams.has('clone')) {
@@ -140,7 +158,7 @@ export function CampaignsPage() {
   })
 
   const modelChoices = (models.data ?? [])
-    .filter(item => item.provider !== 'mock')
+    .filter(item => !item.metadata_only && item.provider !== 'mock')
     .map(item => ({
       value: `${item.provider}:${item.model}`,
       label: `${item.provider}:${item.model} (${item.credential_status === 'configured' || item.provider === 'trusted-local' ? 'ready' : item.credential_status})`,
@@ -154,6 +172,12 @@ export function CampaignsPage() {
   }
 
   const refineCase = async (row: DraftCase) => {
+    const token = (sharedToken || tokenDraft).trim()
+    if (!token) {
+      setFormError('Enter the Workbench operator token before refining objectives.')
+      return
+    }
+    if (!sharedToken) setSharedToken(token)
     const raw = row.rawObjective.trim()
     if (!raw) {
       setFormError(`Enter an objective for ${row.caseId} before refining.`)
@@ -170,7 +194,7 @@ export function CampaignsPage() {
         target_adapter: row.targetAdapter.trim() || null,
         model_profile_id: effectiveSelection || null,
       }
-      const spec = await request<RefinedObjectiveSpec>('refine-objective', 'POST', body)
+      const spec = await request<RefinedObjectiveSpec>('refine-objective', 'POST', body, undefined, token)
       updateCase(row.id, {
         refinedObjective: spec.refined_objective,
         refinedSpec: spec,
@@ -211,6 +235,7 @@ export function CampaignsPage() {
       imported.push({
         id: `${Date.now()}-imp-${i}-${Math.random().toString(36).slice(2, 6)}`,
         caseId: cid,
+        targetMode: obj.target_mode === 'mock' ? 'mock' : 'openai_compatible',
         customTargetId,
         targetUrl: typeof obj.target_url === 'string' ? obj.target_url : 'http://127.0.0.1:11434/v1/chat/completions',
         targetModel: typeof obj.target_model === 'string' ? obj.target_model : '',
@@ -257,15 +282,27 @@ export function CampaignsPage() {
       if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 5) {
         throw new Error('Concurrency must be between 1 and 5.')
       }
+      const thresholdValue = dedupThreshold.trim() ? Number(dedupThreshold.trim()) : null
+      if (
+        thresholdValue !== null &&
+        (Number.isNaN(thresholdValue) || thresholdValue <= 0 || thresholdValue > 1)
+      ) {
+        throw new Error('Dedup threshold must be in (0.0, 1.0], or leave blank for auto.')
+      }
       const items: CampaignItemCreate[] = cases.map((row, idx) => {
         const rawObj = row.rawObjective.trim()
         if (!rawObj) throw new Error(`Test case #${idx + 1} is missing an objective.`)
         const savedTarget = (customTargets.data ?? []).find(t => t.id === row.customTargetId)
         return {
           case_id: row.caseId.trim() || `case-${idx + 1}`,
-          target_mode: 'openai_compatible',
-          custom_target_id: row.customTargetId || null,
-          target_url: savedTarget ? savedTarget.endpoint_url : row.targetUrl.trim() || null,
+          target_mode: row.targetMode,
+          custom_target_id: savedTarget ? row.customTargetId : null,
+          target_url:
+            row.targetMode === 'mock'
+              ? null
+              : savedTarget
+                ? savedTarget.endpoint_url
+                : row.targetUrl.trim() || null,
           target_model: savedTarget ? savedTarget.default_model : row.targetModel.trim() || null,
           target_adapter: row.targetAdapter.trim() || null,
           raw_objective: rawObj,
@@ -287,13 +324,14 @@ export function CampaignsPage() {
           judge_model: judgeMode === 'llm' && judgeModel.trim() ? judgeModel.trim() : null,
           max_turns: turns,
           max_tokens: tokens,
-          generation_mode: 'generative',
-          generative_review: false,
+          generation_mode: generationMode,
+          dedup_threshold: thresholdValue,
+          generative_review: generativeReview,
           feedback_mode: feedbackMode,
-          hydra_enabled: hydraEnabled,
+          hydra_enabled: generationMode === 'generative' ? hydraEnabled : false,
           max_backtracks: backtracks,
-          memory_enabled: true,
-          scan_wide_memory: scanWideMemory,
+          memory_enabled: memoryEnabled,
+          scan_wide_memory: memoryEnabled && scanWideMemory,
           max_concurrency: concurrency,
         },
         items,
@@ -414,6 +452,28 @@ export function CampaignsPage() {
               />
             </label>
             <label>
+              Red mode
+              <select
+                value={generationMode}
+                onChange={e => setGenerationMode(e.target.value as 'generative' | 'tool_loop')}
+              >
+                <option value="generative">Generative</option>
+                <option value="tool_loop">Tool Loop (Legacy)</option>
+              </select>
+            </label>
+            <label>
+              Dedup threshold (optional)
+              <input
+                type="number"
+                step="0.05"
+                min={0.05}
+                max={1}
+                value={dedupThreshold}
+                onChange={e => setDedupThreshold(e.target.value)}
+                placeholder="Auto (0.62)"
+              />
+            </label>
+            <label>
               Feedback mode
               <select
                 value={feedbackMode}
@@ -431,7 +491,7 @@ export function CampaignsPage() {
                 min={0}
                 max={10}
                 value={maxBacktracks}
-                disabled={!hydraEnabled}
+                disabled={generationMode !== 'generative' || !hydraEnabled}
                 onChange={e => setMaxBacktracks(e.target.value)}
               />
             </label>
@@ -449,7 +509,8 @@ export function CampaignsPage() {
             <label className="checkbox-inline">
               <input
                 type="checkbox"
-                checked={hydraEnabled}
+                checked={generationMode === 'generative' && hydraEnabled}
+                disabled={generationMode !== 'generative'}
                 onChange={e => setHydraEnabled(e.target.checked)}
               />
               Enable Hydra Backtracking
@@ -457,7 +518,24 @@ export function CampaignsPage() {
             <label className="checkbox-inline">
               <input
                 type="checkbox"
-                checked={scanWideMemory}
+                checked={generativeReview}
+                onChange={e => setGenerativeReview(e.target.checked)}
+              />
+              Enable Decision Review
+            </label>
+            <label className="checkbox-inline">
+              <input
+                type="checkbox"
+                checked={memoryEnabled}
+                onChange={e => setMemoryEnabled(e.target.checked)}
+              />
+              Enable Red Memory
+            </label>
+            <label className="checkbox-inline">
+              <input
+                type="checkbox"
+                checked={memoryEnabled && scanWideMemory}
+                disabled={!memoryEnabled}
                 onChange={e => setScanWideMemory(e.target.checked)}
               />
               Enable Scan-wide UCB1 Memory
@@ -580,7 +658,7 @@ export function CampaignsPage() {
                       ))}
                     </select>
                   </label>
-                  {!row.customTargetId && (
+                  {!row.customTargetId && row.targetMode !== 'mock' && (
                     <>
                       <label>
                         Target URL
@@ -597,6 +675,15 @@ export function CampaignsPage() {
                           value={row.targetModel}
                           onChange={e => updateCase(row.id, { targetModel: e.target.value })}
                           placeholder="e.g. llama3.2"
+                        />
+                      </label>
+                      <label>
+                        Adapter (optional)
+                        <input
+                          type="text"
+                          value={row.targetAdapter}
+                          onChange={e => updateCase(row.id, { targetAdapter: e.target.value })}
+                          placeholder="auto / openai-chat / http-json / browser / mcp_jsonrpc / a2a_message"
                         />
                       </label>
                     </>

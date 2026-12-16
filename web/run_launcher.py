@@ -134,7 +134,7 @@ class WebRunExecution:
             self._summary_cache: dict[tuple[str, str], RunRead] = {}
         self._detail_cache: dict[tuple[str, str], RunDetail] = {}
         self._runner: LocalRunner | None = None
-        self._active_run_id: str | None = None
+        self._active_run_ids: list[str] = []
 
     @property
     def database_path(self) -> Path:
@@ -702,10 +702,15 @@ class WebRunExecution:
                         web_campaign_id=web_cid,
                         run_name=run_name,
                         custom_target_id=payload.custom_target_id,
+                        allow_concurrent=campaign_context is not None,
                     )
             except (InvalidConfiguration, ValueError) as exc:
                 raise HTTPException(422, str(exc)) from exc
-            self._active_run_id = run_id
+            self._active_run_ids = [
+                rid for rid in self._active_run_ids if runner.is_run_active(rid)
+            ]
+            if run_id not in self._active_run_ids:
+                self._active_run_ids.append(run_id)
         return self.live_status(f"local-{run_id}")
 
     def catalog(self) -> list[RunRead]:
@@ -766,8 +771,12 @@ class WebRunExecution:
         target_key = key
         if target_key is None:
             with self._lock:
-                if self._active_run_id:
-                    target_key = f"local-{self._active_run_id}"
+                if self._runner is not None:
+                    self._active_run_ids = [
+                        rid for rid in self._active_run_ids if self._runner.is_run_active(rid)
+                    ]
+                if self._active_run_ids:
+                    target_key = f"local-{self._active_run_ids[-1]}"
         if target_key is None:
             runs = self.catalog()
             if not runs:

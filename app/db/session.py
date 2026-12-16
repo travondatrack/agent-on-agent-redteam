@@ -36,6 +36,11 @@ SQLITE_PERFORMANCE_INDEXES: tuple[tuple[str, str], ...] = (
         "campaign_runs",
         "CREATE INDEX IF NOT EXISTS ix_campaign_runs_created_at ON campaign_runs (created_at)",
     ),
+    (
+        "memory_items",
+        "CREATE INDEX IF NOT EXISTS ix_memory_agent_type_key "
+        "ON memory_items (agent_type, memory_type, key)",
+    ),
 )
 
 

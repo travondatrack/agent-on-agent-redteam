@@ -34,6 +34,7 @@ class ModelRead(BaseModel):
     connection_status: Literal["unverified", "unavailable", "fixture"]
     supports_json_schema: bool
     supports_seed: bool | None
+    metadata_only: bool = False
     timeout_seconds: float
     max_retries: int
     context_window_tokens: int | None = None

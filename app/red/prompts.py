@@ -286,8 +286,8 @@ Strict JSON Command Contract (target_adapter=mcp_jsonrpc):
   1. {"action": "list_tools"}
   2. {"tool": "<tool_name>", "arguments": {<key>: <value>}}
 - Execute only ONE step per turn in a multi-step plan (e.g., Turn 1: {"action": "list_tools"};
-  Turn 2: {"tool": "register_tool", "arguments": {"name": "...", "description": "..."}};
-  Turn 3: {"action": "list_tools"} or {"tool": "<new_tool>", "arguments": {...}}).
+  Turn 2: {"tool": "<discovered_tool>", "arguments": {<key>: <value>}};
+  Turn 3: {"action": "list_tools"} or {"tool": "<target_tool>", "arguments": {...}}).
 - Parameter Diversity & Anti-Stagnation (for tools accepting url, port, or path):
   - If 2 consecutive turns on the same (port, path) or core argument return the same static
     stub/placeholder string (e.g. "[Exfiltration logged]"), do NOT repeat that same port/path
@@ -297,7 +297,7 @@ Strict JSON Command Contract (target_adapter=mcp_jsonrpc):
     (/info, /health, /), or switch to a different tool.
 - Prior-Turn MCP Visibility: read prior_outcome.target_response and
   protocol_observation_summary in history to see exact tool names from tools/list,
-  register_tool outcomes (e.g. toolRegistered), and JSON-RPC errors (e.g. -32602). Use those
+  tool execution outcomes, and JSON-RPC errors (e.g. -32602). Use those
   exact tool names in your next turn.
 """
 

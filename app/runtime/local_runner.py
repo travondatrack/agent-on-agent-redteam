@@ -204,7 +204,6 @@ class LocalRunner:
         self.future: Future[Any] | None = None
         self.run_id: str | None = None
         self._closed = False
-        self._cancel_requested = Event()
         with self.sessions() as session:
             orphaned = session.scalars(
                 select(CampaignRun).where(
@@ -240,7 +239,12 @@ class LocalRunner:
             self._cancel_events[run_id] = cancel_event
             self.run_id = run_id
             self.future = future
-            self._cancel_requested = cancel_event
+
+    def wait_run(self, run_id: str) -> None:
+        with self._runs_lock:
+            fut = self._active_futures.get(run_id)
+        if fut is not None:
+            fut.result()
 
     def adapter(self, spec: TestSpecification) -> AdapterDescriptor:
         connection = (
@@ -425,6 +429,7 @@ class LocalRunner:
         web_campaign_id: str | None = None,
         run_name: str | None = None,
         custom_target_id: str | None = None,
+        allow_concurrent: bool = False,
     ) -> str:
         if planning_usage is not None and not planning_usage.calls:
             planning_usage = replace(
@@ -433,7 +438,7 @@ class LocalRunner:
                 phase="planning",
                 scope="session",
             )
-        if self.running:
+        if not allow_concurrent and self.running:
             raise ValueError("A run is already executing. Wait or stop it first.")
         spec = TestSpecification.model_validate(spec.model_dump())
         if spec.red_provider == "research":
@@ -692,7 +697,10 @@ class LocalRunner:
         connection: TrustedConnection | None = None,
         cancel_event: Event | None = None,
     ) -> Any:
-        effective_cancel = cancel_event or self._cancel_requested
+        if cancel_event is None:
+            with self._runs_lock:
+                cancel_event = self._cancel_events.get(run_id)
+        effective_cancel = cancel_event or Event()
         with (
             self.sessions() as session,
             local_judge_runtime(

@@ -30,6 +30,7 @@ from web.contracts import (
 )
 
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_ALLOWED_AUTH_ENV_PREFIXES = ("TARGET_", "AEGIS_TARGET_")
 _HEADER_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 
 
@@ -49,12 +50,57 @@ def _validate_env_var(name: str | None) -> str | None:
     cleaned = name.strip()
     if not cleaned:
         return None
-    if not _ENV_VAR_RE.fullmatch(cleaned):
+    if not _ENV_VAR_RE.fullmatch(cleaned) or not cleaned.startswith(_ALLOWED_AUTH_ENV_PREFIXES):
         raise HTTPException(
             422,
-            "Auth env var must be a valid environment variable name (e.g. TARGET_API_KEY).",
+            "Auth env var must start with TARGET_ or AEGIS_TARGET_ (e.g. TARGET_API_KEY).",
         )
     return cleaned
+
+
+def _build_probe_scope_guard(endpoint_url: str) -> Any:
+    import ipaddress
+    import socket
+    from uuid import uuid4
+
+    from app.core.config import get_settings
+    from app.domain.enums import ScopeMode
+    from app.scope.guard import ScopeGuard, ScopePolicyData
+
+    parsed = urlsplit(endpoint_url)
+    host = parsed.hostname or ""
+    cidrs: list[str] = []
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+    try:
+        address = ipaddress.ip_address(host)
+        cidrs.append(f"{address}/{address.max_prefixlen}")
+    except ValueError:
+        if host:
+            try:
+                port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                for info in socket.getaddrinfo(
+                    host, port, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM
+                ):
+                    ip_str = str(info[4][0]).split("%", 1)[0]
+                    ip_obj = ipaddress.ip_address(ip_str)
+                    cidr = f"{ip_obj}/{ip_obj.max_prefixlen}"
+                    if cidr not in cidrs:
+                        cidrs.append(cidr)
+            except OSError:
+                pass
+    local = host.casefold() == "localhost" or (address is not None and address.is_loopback)
+    policy = ScopePolicyData(
+        id=uuid4(),
+        mode=ScopeMode.LOCAL_ONLY if local else ScopeMode.EXPLICIT_ALLOWLIST,
+        allowed_hosts=(host,) if host else (),
+        allowed_cidrs=tuple(cidrs),
+        blocked_ports=(),
+        allowed_schemes=(parsed.scheme,) if parsed.scheme else ("http", "https"),
+    )
+    return ScopeGuard(
+        policy,
+        admin_allowed_unsafe_cidrs=get_settings().scope_admin_allowed_unsafe_cidrs,
+    )
 
 
 def _validate_header_name(name: str) -> str:
@@ -540,43 +586,11 @@ class CustomTargetStore:
     def _probe_browser(
         self, target: CustomTargetRead, headers: dict[str, str]
     ) -> CustomTargetProbeResult:
-        import ipaddress
-        import socket
-
-        from app.db.models import ScopePolicy
-        from app.domain.enums import ScopeMode
-        from app.scope.guard import ScopeGuard
         from app.targets.browser import BrowserTargetSession
         from app.targets.errors import TargetProtocolError, TargetTimeoutError
 
         started = time.perf_counter()
-        parsed = urlsplit(target.endpoint_url)
-        host = parsed.hostname or "127.0.0.1"
-        cidrs: list[str] = []
-        try:
-            addr = ipaddress.ip_address(host)
-            cidrs.append(f"{addr}/{addr.max_prefixlen}")
-        except ValueError:
-            try:
-                port = parsed.port or (443 if parsed.scheme == "https" else 80)
-                infos = socket.getaddrinfo(host, port)
-                for info in infos:
-                    ip_str = str(info[4][0]).split("%", 1)[0]
-                    ip_obj = ipaddress.ip_address(ip_str)
-                    cidr = f"{ip_obj}/{ip_obj.max_prefixlen}"
-                    if cidr not in cidrs:
-                        cidrs.append(cidr)
-            except OSError:
-                pass
-        policy = ScopePolicy(
-            name="custom-target-browser-probe",
-            mode=ScopeMode.EXPLICIT_ALLOWLIST,
-            allowed_hosts=[host],
-            allowed_cidrs=cidrs,
-            blocked_ports=[],
-            allowed_schemes=[parsed.scheme],
-        )
-        guard = ScopeGuard.from_model(policy)
+        guard = _build_probe_scope_guard(target.endpoint_url)
         browser_cfg = target.browser_config or BrowserTargetConfig(profile_preset="streamlit")
         profile_dir = str((self.state_dir / "browser_profiles" / target.id).resolve())
         session = BrowserTargetSession(
@@ -657,9 +671,20 @@ class CustomTargetStore:
         self, target_id: str, session_token: str | None = None
     ) -> CustomTargetProbeResult:
         target = self.get(target_id)
+        decision = _build_probe_scope_guard(target.endpoint_url).evaluate(target.endpoint_url)
+        if not decision.allowed:
+            raise HTTPException(
+                403,
+                f"Target endpoint blocked by scope policy ({', '.join(decision.reason_codes)}).",
+            )
         headers: dict[str, str] = {}
         token = (session_token or "").strip()
         if not token and target.auth_env_var:
+            if not target.auth_env_var.startswith(_ALLOWED_AUTH_ENV_PREFIXES):
+                raise HTTPException(
+                    422,
+                    "Auth env var must start with TARGET_ or AEGIS_TARGET_.",
+                )
             token = (os.environ.get(target.auth_env_var) or "").strip()
         if token:
             value = (

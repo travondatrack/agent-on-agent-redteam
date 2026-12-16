@@ -340,12 +340,12 @@ export function CustomTargetsPanel({
                 value={form.endpoint_url}
                 placeholder={
                   form.adapter_kind === 'browser_chat'
-                    ? 'http://host.docker.internal:8501'
+                    ? 'http://127.0.0.1:8501/'
                     : form.adapter_kind === 'mcp_jsonrpc'
-                      ? 'http://host.docker.internal:7010/'
+                      ? 'http://127.0.0.1:8000/mcp'
                       : form.adapter_kind === 'a2a_message'
-                        ? 'http://host.docker.internal:7020/'
-                        : 'http://host.docker.internal:11434/v1/chat/completions'
+                        ? 'http://127.0.0.1:8000/a2a'
+                        : 'http://127.0.0.1:11434/v1/chat/completions'
                 }
                 onChange={e => setForm({ ...form, endpoint_url: e.target.value })}
               />

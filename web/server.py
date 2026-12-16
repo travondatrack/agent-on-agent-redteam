@@ -175,7 +175,7 @@ def create_workbench(
                 history.overview(
                     extra_runs=extra,
                     detail_resolver=lambda key: web_runs.detail(key) or history.run(key),
-                    extra_experiment_ids={item.id for item in campaigns.list()},
+                    extra_experiment_ids=campaigns.list_ids(),
                 )
             except Exception:
                 logging.getLogger("uvicorn.error").debug(
@@ -316,7 +316,7 @@ def create_workbench(
         return history.overview(
             extra_runs=web_runs.catalog(),
             detail_resolver=lambda key: web_runs.detail(key) or history.run(key),
-            extra_experiment_ids={item.id for item in campaigns.list()},
+            extra_experiment_ids=campaigns.list_ids(),
         )
 
     @app.post("/api/campaigns", response_model=CampaignDetailRead, status_code=201)
@@ -427,7 +427,8 @@ def create_workbench(
         )
 
     @app.post("/api/workbench/refine-objective", response_model=RefinedObjectiveSpec)
-    def refine_objective(payload: ObjectiveRefineRequest):
+    def refine_objective(request: Request, payload: ObjectiveRefineRequest):
+        providers.authorize(request)
         effective_settings = configured.model_copy(
             update={
                 "deepseek_api_key": (
@@ -591,6 +592,7 @@ def create_workbench(
                         ),
                         supports_json_schema=metadata["supports_json_schema"],
                         supports_seed=metadata["supports_seed"],
+                        metadata_only=bool(metadata.get("metadata_only", False)),
                         timeout_seconds=metadata["timeout_seconds"],
                         max_retries=metadata["max_retries"],
                         default_output_token_limit=metadata["generation_parameters"].get(
