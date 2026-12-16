@@ -487,7 +487,14 @@ def turn_view(
             in {"input_guardrail_block", "context_guardrail_block"}
         )
     )
+    receipt = mapping(progress.get("protocol_receipt")
+                      or mapping(target.get("metadata")).get("protocol_receipt"))
+    public_receipt = {k: receipt[k] for k in ("http_status", "declared_tool_calls", "rpc_error")
+                      if type(receipt.get(k)) is int}
+    if type(receipt.get("refused")) is bool:
+        public_receipt["refused"] = receipt["refused"]
     return TurnRead(
+        protocol_receipt=public_receipt or None,
         index=turn["turn_index"],
         id=turn["id"],
         time=date(turn.get("created_at")),

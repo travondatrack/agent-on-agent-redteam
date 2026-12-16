@@ -101,6 +101,7 @@ export type Coverage = {
   observation_coverage: Ratio | null; evaluation_coverage: Ratio | null; selected_run_coverage: Ratio | null
 }
 export type Turn = {
+  protocol_receipt?: { http_status?: number; rpc_error?: number; declared_tool_calls?: number; refused?: boolean } | null
   index: number; id: string; time: string | null; response_capture: string | null; application_outcome: string | null
   judge: Data; verdict: string | null; verified_success: boolean | null; adjudication: Data
   opinion_citations: { matched: { id: string; manifest_turn: number; kind: string | null;
@@ -145,6 +146,7 @@ export type AttackSurfaceMap = {
   layers: AttackSurfaceLayer[]
 }
 export type RunDetail = {
+  chat_pin?: string | null
   run: Run; configuration: Data; judgement: Data; diagnostics: Data; turns: Turn[]
   coverage: Coverage; accounting: Data; adaptation_metrics?: Data | null
   attack_surface_map?: AttackSurfaceMap | null
@@ -282,6 +284,11 @@ export function getOperatorToken(): string {
 
 export function setOperatorToken(token: string) {
   try {
+    if (getOperatorToken() !== token) {
+      for (const key of Object.keys(sessionStorage)) {
+        if (key.startsWith('aegis-chat-view:') || key.startsWith('aegis-chat-selection:')) sessionStorage.removeItem(key)
+      }
+    }
     if (token) sessionStorage.setItem(OPERATOR_TOKEN_STORAGE, token)
     else sessionStorage.removeItem(OPERATOR_TOKEN_STORAGE)
   } catch {
@@ -335,6 +342,12 @@ const api = '/api/workbench/'
 export const exportUrl = (key: string) => api + 'reports/' + encodeURIComponent(key) + '/export'
 export const opinionAcceptanceDefinition =
   'The rate uses turns with an explicit Accepted, Rejected, Abstained, or Discarded disposition. Only Accepted contributes to the numerator. This measures recorded disposition, not Judge accuracy.'
+
+export class WorkbenchError extends Error {
+  constructor(message: string, readonly status: number, readonly code?: string, readonly detail?: unknown) {
+    super(message)
+  }
+}
 
 export type CampaignSharedConfig = {
   red_provider: 'research' | 'mock'
@@ -446,7 +459,7 @@ export async function request<T>(path: string, method = 'GET', body?: unknown, s
       ? details.map((item: { field: string; message: string }) =>
           item.field ? label(item.field) + ' — ' + item.message : item.message).join(' ')
       : details || payload?.error?.message
-    throw new Error(typeof message === 'string' ? message : 'The workbench request failed (' + response.status + ').')
+    throw new WorkbenchError(typeof message === 'string' ? message : 'The workbench request failed (' + response.status + ').', response.status, payload?.code, details)
   }
   if (responseFormat === 'blob') return await response.blob() as T
   return response.status === 204 ? undefined as T : response.json()

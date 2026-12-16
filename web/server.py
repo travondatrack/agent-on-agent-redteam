@@ -34,6 +34,10 @@ from web.campaigns import (
     CampaignExecutionManager,
     CampaignSummaryRead,
 )
+from web.chat_api import ChatMountContext, mount_chat
+from web.chat_context import RunSources
+from web.chat_contracts import ChatError
+from web.chat_settings import chat_enabled, create_chat_deepseek_client
 from web.contracts import (
     ArchiveArtifact,
     ConversationCreate,
@@ -79,6 +83,7 @@ DEFAULT_STATE_ROOT = (
     else Path.home() / ".aegis" / "web"
 )
 PAGES = {
+    "chat",
     "",
     "conversations",
     "configuration",
@@ -213,6 +218,22 @@ def create_workbench(
     app.include_router(judge_evaluation.router)
     app.include_router(synthetic_research_routes(state_dir))
     app.include_router(staging_server.router)
+
+    chat_context = ChatMountContext(
+        app=app,
+        state_dir=state_dir,
+        local_non_demo=allow_provider_check,
+        authorize=providers.authorize,
+        read_web_run=web_runs.detail,
+        read_history_run=history.run,
+        cli_database=history.database,
+        cli_snapshot_version=history.snapshot_version,
+        archive_root=root,
+        archive_artifacts=history.artifacts,
+        create_deepseek_client=lambda: create_chat_deepseek_client(configured, registry),
+    )
+    mount_chat(chat_context)
+    chat_sources = RunSources(chat_context) if allow_provider_check and chat_enabled() else None
 
     @app.middleware("http")
     async def protect(request: Request, call_next):
@@ -468,6 +489,12 @@ def create_workbench(
 
     @app.get("/api/workbench/runs/{key}", response_model=RunDetail)
     def run(key: str):
+        if chat_sources:
+            try:
+                pin, record = chat_sources.resolve(key)
+                return record.model_copy(update={"chat_pin": pin.fingerprint()})
+            except ChatError:
+                pass  # The detail page remains readable when its source cannot be pinned.
         try:
             if (live_detail := web_runs.detail(key)) is not None:
                 return live_detail

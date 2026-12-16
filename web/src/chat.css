@@ -1,0 +1,6 @@
+/* Shell-bridge rules retained outside the Chatbot CSS Module so global styles.css stays untouched. */
+.operator-auth-panel {
+  position: fixed; z-index: 18; top: calc(var(--topbar-height) + 8px); right: 16px;
+  width: min(640px, calc(100% - 32px)); padding: 14px 16px; box-shadow: 0 8px 24px #132d3826;
+}
+#execution-stop-reason:focus { outline: 2px solid var(--accent); outline-offset: 3px }

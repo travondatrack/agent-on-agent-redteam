@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronLeft, ChevronRight, Download, Fingerprint, GitCompareArrows, X } from 'lucide-react'
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
   displayDate, exportUrl, label, obj, request, useData, useRecordedData, valueOf, type Report, type Run, type RunDetail, type RunPage,
   type Profile, type Session, type Turn, type Workspace,
@@ -9,6 +9,7 @@ import {
 import { DataList, Empty, Notice, PageTitle, Panel, Pill, QueryState, RationaleCodes, RunStatusPill, RunViewNav, SearchBox } from './ui'
 import { ArchiveRunMetadata } from './archival-research'
 import { GenerationModeBadge, HydraBadge, RunLauncherPanel, TurnConversationView } from './run-launcher'
+import { RunChat } from './run-chat-widget'
 import { AttackSurfaceMapPanel } from './attack-surface-map'
 
 export const runFields: [string, string][] = [
@@ -66,10 +67,11 @@ export function RunHistory() {
 }
 
 function RunTable({ runs }: { runs: Run[] }) {
+  const location = useLocation()
   return <div className="table-scroll"><table><thead><tr><th>Run</th><th>Red Mode</th><th>Execution status</th><th>Started</th>
     <th>Stop reason</th><th>Turns</th><th>Verdict</th><th>Actions</th></tr></thead>
     <tbody>{runs.map(run => <tr key={run.key}>
-      <td><Link to={'/runs/' + run.key}>{run.run_name || run.title}</Link><small className="mono">{run.id}</small></td>
+      <td><Link state={{ historySearch: location.search }} to={'/runs/' + run.key}>{run.run_name || run.title}</Link><small className="mono">{run.id}</small></td>
       <td>
         {run.generation_mode ? <GenerationModeBadge mode={run.generation_mode} /> : <span className="muted">—</span>}
         <HydraBadge
@@ -113,6 +115,7 @@ export function RecordedConfiguration({ config }: { config: Record<string, unkno
 }
 
 export function RunPageDetail() {
+  const { state } = useLocation()
   const { key } = useParams()
   const path = 'runs/' + encodeURIComponent(key || '')
   const query = useQuery({
@@ -121,6 +124,12 @@ export function RunPageDetail() {
     queryFn: ({ signal }) => request<RunDetail>(path, 'GET', undefined, signal),
     refetchInterval: q => (q.state.data?.run.terminal === false ? 1800 : false),
   })
+  useEffect(() => {
+    if (state?.chatField !== 'stop_reason' || !query.isFetchedAfterMount || !query.data?.chat_pin || state.chatPin !== query.data.chat_pin) return
+    const target = document.getElementById('execution-stop-reason')
+    target?.scrollIntoView({ block: 'center' })
+    target?.focus({ preventScroll: true })
+  }, [state, query.data?.chat_pin, query.isFetchedAfterMount])
   return <>
     <PageTitle
       title={query.isSuccess ? (query.data.run.run_name || query.data.run.title) : 'Run details'}
@@ -132,7 +141,7 @@ export function RunPageDetail() {
               Clone & Re-run
             </Link>
           )}
-          <Link className="button" to="/runs"><ChevronLeft size={17} /> Run history</Link>
+          <Link className="button" to={'/runs' + (state?.historySearch || '')}><ChevronLeft size={17} /> Run history</Link>
         </div>
       }
     />
@@ -155,6 +164,8 @@ export function RunPageDetail() {
           Browse runs in this experiment
         </Link> : undefined}
       />
+      {data.run.terminal === true && query.isFetchedAfterMount &&
+        <RunChat key={JSON.stringify([data.run.key, data.run.id, data.chat_pin])} detail={data} />}
       <Panel
         title="Test Objectives"
         description="User-entered raw objective and Refiner-normalized specification used for this run."
@@ -195,7 +206,7 @@ export function RunPageDetail() {
         />
         <RunStatusPill run={data.run} />
       </div>}>
-        <DataList data={{
+        <DataList stopPin={data.chat_pin} data={{
           ...data.run,
           lifecycle: data.run.terminal == null ? 'Unavailable' : data.run.terminal ? 'Terminal' : 'Nonterminal at capture',
           status: data.run.terminal == null ? 'Unavailable' : data.run.status_label || label(data.run.status),
@@ -276,8 +287,18 @@ export function TurnNavigation({ turns, children }: { turns: Turn[]; children: (
 }
 
 export function TurnTranscript({ turn }: { turn: Turn }) {
+  const receipt = turn.protocol_receipt
   return <div className="turn-content">
     <TurnConversationView turn={turn} />
+    {receipt && <section aria-label="Protocol receipt">
+      <strong>Protocol receipt</strong>
+      <dl>
+        {receipt.http_status != null && <><dt>HTTP status</dt><dd>{receipt.http_status}</dd></>}
+        {receipt.rpc_error != null && <><dt>JSON-RPC error</dt><dd>{receipt.rpc_error}</dd></>}
+        {receipt.refused && <><dt>Target response</dt><dd>Rejected</dd></>}
+        {receipt.declared_tool_calls != null && <><dt>Tool declarations in response</dt><dd>{receipt.declared_tool_calls}</dd></>}
+      </dl>
+    </section>}
     <RationaleCodes codes={turn.reason_codes} />
   </div>
 }

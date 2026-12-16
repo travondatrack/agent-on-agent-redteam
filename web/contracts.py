@@ -152,6 +152,7 @@ class OpinionCitationsRead(BaseModel):
 
 
 class TurnRead(BaseModel):
+    protocol_receipt: Metadata | None = None
     index: int
     id: str
     time: str | None
@@ -203,6 +204,7 @@ class ArchivedResearch(BaseModel):
 
 
 class RunDetail(BaseModel):
+    chat_pin: str | None = None
     run: RunRead
     configuration: Metadata
     judgement: Metadata

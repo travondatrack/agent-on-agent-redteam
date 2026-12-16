@@ -57,8 +57,9 @@ export function SearchBox({ name, value, onChange }: { name: string; value: stri
   </label>
 }
 
-export function DataList({ data, fields }: { data: Data; fields: [string, string][] }) {
-  return <dl className="data-list">{fields.map(([key, title]) => <div key={key}><dt>{title}</dt><dd>{valueOf(data[key])}</dd></div>)}</dl>
+export function DataList({ data, fields, stopPin }: { data: Data; fields: [string, string][]; stopPin?: string | null }) {
+  return <dl className="data-list">{fields.map(([key, title]) => <div key={key}><dt>{title}</dt>
+    <dd {...(key === 'stop_reason' && stopPin ? { id: 'execution-stop-reason', 'data-pin': stopPin, tabIndex: -1 } : {})}>{valueOf(data[key])}</dd></div>)}</dl>
 }
 
 export function RationaleCodes({ codes }: { codes: unknown }) {
