@@ -1178,6 +1178,17 @@ class RunOrchestrator:
             else None
         )
         seed = run.run_overrides.get("random_seed", campaign.random_seed)
+        terminal_meta = metadata.get("terminal")
+        raw_obj = (
+            metadata.get("raw_objective")
+            if isinstance(metadata.get("raw_objective"), str)
+            else (
+                terminal_meta.get("raw_objective")
+                if isinstance(terminal_meta, Mapping)
+                and isinstance(terminal_meta.get("raw_objective"), str)
+                else None
+            )
+        )
         return AttackContext(
             run_id=run.id,
             campaign_id=campaign.id,
@@ -1188,6 +1199,7 @@ class RunOrchestrator:
             accounting=budget,
             random_seed=int(seed) if seed is not None else None,
             metadata=metadata,
+            raw_objective=raw_obj,
             timeout_seconds_remaining=max(
                 0.0,
                 float(RunOrchestrator._limit(run, "timeout_seconds", campaign.timeout_seconds))

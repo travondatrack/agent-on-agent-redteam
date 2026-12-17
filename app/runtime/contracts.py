@@ -295,6 +295,7 @@ class AttackContext:
     # Host-owned lower bound for facts about this execution, not a model TTL.
     observation_started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     observation_request_id: UUID = field(default_factory=uuid4)
+    raw_objective: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

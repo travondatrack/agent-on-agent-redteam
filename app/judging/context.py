@@ -75,7 +75,11 @@ def pack_evidence(
     limit: int,
     objective: str,
     current_turn_index: int | None = None,
+    raw_objective: str | None = None,
 ) -> tuple[str, set[str]]:
+    if raw_objective is not None and "raw_objective" not in envelope:
+        envelope["raw_objective"] = raw_objective[:2000]
+    span_objective = f"{objective} {raw_objective}" if raw_objective else objective
     records: list[dict[str, object]] = []
     coverage: dict[str, object] = {
         "complete": True,
@@ -160,7 +164,7 @@ def pack_evidence(
             maximum = max(64, allowance - 220)
             for _attempt in range(10):
                 excerpt = _record(item, active_turn=active_turn)
-                spans = _spans(item.value, maximum, objective)
+                spans = _spans(item.value, maximum, span_objective)
                 excerpt["value"] = "\n[OMITTED]\n".join(item.value[a:b] for a, b in spans)
                 excerpt["spans"] = [{"start": a, "end": b} for a, b in spans]
                 excerpt["truncated"] = True

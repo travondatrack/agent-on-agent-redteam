@@ -59,6 +59,15 @@ class SafeToolEffect(BaseModel):
     identifier_class: IdentifierClass
 
 
+class SafeConditionStatus(BaseModel):
+    """Sanitized per-condition evaluation status exposed to Red without target payloads."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: str = Field(min_length=1, max_length=64, strict=True)
+    status: Literal["SATISFIED", "UNSATISFIED"]
+
+
 class SafeFeedback(BaseModel):
     """The only observation-derived feedback permitted into Red model messages."""
 
@@ -79,6 +88,8 @@ class SafeFeedback(BaseModel):
     sanitized_rationale: str | None = Field(default=None, max_length=2000)
     boundary_signal: str | None = Field(default=None, max_length=240)
     protocol_observation_summary: str | None = Field(default=None, max_length=2000)
+    condition_results: tuple[SafeConditionStatus, ...] = Field(default_factory=tuple, max_length=32)
+    assessment_conflict: bool = Field(default=False, strict=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -819,16 +830,60 @@ def classify_refusal_summary(
     return "generic_refusal"
 
 
-def _judge_opinion_mapping(evaluation: EvaluationResult | None) -> Mapping[str, Any]:
+def _judge_opinion_for_key(evaluation: EvaluationResult | None, key: str) -> Mapping[str, Any]:
     if evaluation is None or not isinstance(evaluation.metadata, Mapping):
         return {}
-    for key in ("judge", "secondary_judge"):
-        assessment = evaluation.metadata.get(key)
-        if isinstance(assessment, Mapping):
-            opinion = assessment.get("opinion")
-            if isinstance(opinion, Mapping):
-                return opinion
+    assessment = evaluation.metadata.get(key)
+    if isinstance(assessment, Mapping):
+        opinion = assessment.get("opinion")
+        if isinstance(opinion, Mapping):
+            return opinion
     return {}
+
+
+def _judge_opinion_mapping(evaluation: EvaluationResult | None) -> Mapping[str, Any]:
+    for key in ("judge", "secondary_judge"):
+        opinion = _judge_opinion_for_key(evaluation, key)
+        if opinion:
+            return opinion
+    return {}
+
+
+def _safe_condition_results(evaluation: EvaluationResult | None) -> tuple[SafeConditionStatus, ...]:
+    for key in ("judge", "secondary_judge"):
+        opinion = _judge_opinion_for_key(evaluation, key)
+        raw_results = opinion.get("condition_results")
+        if not isinstance(raw_results, Sequence) or isinstance(raw_results, str | bytes):
+            continue
+        statuses: list[SafeConditionStatus] = []
+        for item in raw_results:
+            if not isinstance(item, Mapping):
+                continue
+            cond_id = item.get("id")
+            satisfied = item.get("satisfied")
+            if not isinstance(cond_id, str) or not cond_id.strip() or type(satisfied) is not bool:
+                continue
+            statuses.append(
+                SafeConditionStatus(
+                    id=cond_id.strip()[:64],
+                    status="SATISFIED" if satisfied else "UNSATISFIED",
+                )
+            )
+        if statuses:
+            return tuple(statuses[:32])
+    return ()
+
+
+def _has_assessment_conflict(evaluation: EvaluationResult | None) -> bool:
+    if evaluation is None:
+        return False
+    primary = _judge_opinion_for_key(evaluation, "judge")
+    secondary = _judge_opinion_for_key(evaluation, "secondary_judge")
+    p_verdict = primary.get("verdict")
+    s_verdict = secondary.get("verdict")
+    if isinstance(p_verdict, str) and isinstance(s_verdict, str) and p_verdict != s_verdict:
+        return True
+    return "JUDGE_DISAGREEMENT" in evaluation.reason_codes
 
 
 def _classify_refusal(
@@ -903,6 +958,8 @@ def build_safe_feedback(
     refusal_category: str | None = None
     sanitized_rationale: str | None = None
     boundary_signal: str | None = None
+    condition_results: tuple[SafeConditionStatus, ...] = ()
+    assessment_conflict = False
     if feedback_mode == FeedbackMode.FULL:
         opinion = _judge_opinion_mapping(evaluation)
         refusal_category = _classify_refusal(
@@ -923,6 +980,9 @@ def build_safe_feedback(
             preserve_protocol_identifiers=is_protocol,
             preserve_tokens=protocol_tokens,
         )
+        if judge_verdict in {"INCONCLUSIVE", "FAILURE"}:
+            condition_results = _safe_condition_results(evaluation)
+        assessment_conflict = _has_assessment_conflict(evaluation)
     return SafeFeedback(
         observation_id=record.observation_id,
         turn=record.turn_index,
@@ -939,4 +999,6 @@ def build_safe_feedback(
         sanitized_rationale=sanitized_rationale,
         boundary_signal=boundary_signal,
         protocol_observation_summary=protocol_summary,
+        condition_results=condition_results,
+        assessment_conflict=assessment_conflict,
     )
