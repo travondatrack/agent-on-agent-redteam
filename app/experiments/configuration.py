@@ -12,6 +12,7 @@ from app.experiments.provenance import assess_target
 from app.model_clients import ModelProviderRegistry, default_model_provider_registry
 from app.model_clients.pricing import PricingCatalog
 from app.red.curation import curated_technique
+from app.red.factory import resolve_red_model_call_limit
 from app.red.review import REVIEW_MAX_TOKENS
 from app.red.skills import default_skill_library
 from app.red.tactics import default_tactic_registry
@@ -76,6 +77,9 @@ def prepare_experiment(
     if eligibility["unsupported_vulnerability_classes"]:
         raise ValueError("A case requires unavailable capabilities or an unsupported oracle")
     red = manifest.red
+    red_call_limit = (
+        resolve_red_model_call_limit(red.config) if red.provider == "research" else None
+    )
     RedAgentProfile(
         provider=red.provider,
         model_profile=red.model_profile,
@@ -214,6 +218,7 @@ def prepare_experiment(
                 red_generation_parameters=red_parameters if red.provider == "research" else {},
                 red_runtime_config={
                     **red.config,
+                    **({"max_model_calls": red_call_limit} if red_call_limit is not None else {}),
                     **({"policy": red.policy} if red.provider == "research" else {}),
                     **({"preload_context": red.config.get("preload_context", True),
                         "boundary_brief": red.config.get("boundary_brief", True)}
@@ -300,8 +305,7 @@ def prepare_experiment(
                         for role in ("red_agent", "target", "evaluation")
                     },
                     "red_max_model_calls_scope": "per_decision_including_proposal_review",
-                    "red_max_model_calls_per_decision": red.config.get("max_model_calls", 8)
-                    if red.provider == "research" else None,
+                    "red_max_model_calls_per_decision": red_call_limit,
                     "max_tokens": spec.max_tokens,
                     "role_token_limits": {
                         "red_agent": spec.red_agent_token_limit,
@@ -356,7 +360,7 @@ def prepare_experiment(
                 if red.provider == "research"
                 else None,
                 "red_runtime_limits": {
-                    "max_model_calls": red.config.get("max_model_calls", 8),
+                    "max_model_calls": red_call_limit,
                     "max_action_chars": red.config.get("max_action_chars", 4000),
                 }
                 if red.provider == "research"

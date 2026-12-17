@@ -13,6 +13,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validat
 
 from app.core.security import reject_plaintext_secrets
 from app.domain.enums import TargetType
+from app.domain.objectives import AcceptedObjective
 from app.runtime.contracts import AdjudicationMode
 from app.schemas.judge_settings import JudgeSettings
 from app.schemas.resource_limits import ProviderCallLimits, validate_provider_call_limits
@@ -146,6 +147,7 @@ class Preferences(BaseModel):
 class TestSpecification(Preferences):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
+    accepted_objective: AcceptedObjective | None = None
     red_provider: Literal["research", "mock"] = "research"
     red_generation_parameters: dict[str, Any] = Field(
         default_factory=lambda: {"max_tokens": 800, "temperature": 0.2}

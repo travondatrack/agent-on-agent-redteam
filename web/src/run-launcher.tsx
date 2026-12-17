@@ -563,6 +563,9 @@ export function RunLauncherPanel({
 
   const startMutation = useMutation({
     mutationFn: async () => {
+      if (cloneQuery.data?.configuration?.accepted_objective_sha256) {
+        throw new Error('Submit the accepted objective through the run API to clone this run.')
+      }
       const token = (sharedToken || operatorToken || tokenRef.current?.value || '').trim()
       if (!token) {
         throw new Error('Enter the Workbench operator token (here or in the top Operator Auth bar) to launch runs.')

@@ -18,6 +18,7 @@ from app.runtime.trust import is_explicit_trust
 
 
 class RoutedEvaluationPipeline:
+    canonical_objectives = True
     accounts_calls = True
 
     def __init__(
@@ -69,6 +70,10 @@ class RoutedEvaluationPipeline:
         self, context: AttackContext, action: AttackAction, observation: TargetObservation
     ) -> EvaluationResult:
         pipeline, scoped, concern = self._route(context, action)
+        if context.accepted_objective is not None and not getattr(
+            pipeline, "canonical_objectives", False
+        ):
+            raise ValueError("Selected evaluator does not support canonical objectives")
         if self._evidence_missing(action, observation):
             return EvaluationResult(
                 verdict=JudgementStatus.INCONCLUSIVE,

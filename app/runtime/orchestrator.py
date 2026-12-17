@@ -17,6 +17,7 @@ from app.core.config import get_settings
 from app.core.errors import InvalidConfiguration, InvalidStateTransition, ScopeViolation
 from app.db.models import CampaignRun
 from app.domain.enums import JudgementStatus, RunStatus, StopReason, TelemetryEventType
+from app.domain.objectives import OBJECTIVE_KEY, load_accepted_objective
 from app.model_clients.errors import ModelClientError
 from app.model_clients.pricing import PricingCatalog
 from app.red.bandit import (
@@ -28,6 +29,7 @@ from app.red.errors import ActionRejected
 from app.red.feedback import classify_refusal_summary
 from app.red.mutations import MutationOperator
 from app.repositories import MemoryRepository, RunRepository
+from app.runtime.admission import admit_action
 from app.runtime.budget import BudgetExhaustion, BudgetGuard, BudgetLimits
 from app.runtime.contracts import (
     AttackContext,
@@ -45,6 +47,9 @@ from app.runtime.outcomes import outcome_kind
 from app.schemas.runs import RunOverrides
 from app.scope.http import ScopedHttpClient
 from app.targets.errors import TargetCancelledError, TargetSessionError, TargetTimeoutError
+from app.targets.http import GenericHttpApplicationTargetSession, OpenAICompatibleTargetSession
+from app.targets.mock import MockTargetSession
+from app.targets.protocols import ModelProtocolTargetSession
 from app.targets.subprocess_transport import SubprocessCancelledError
 from app.telemetry import TelemetryRecorder
 
@@ -163,6 +168,19 @@ class RunOrchestrator:
             )
             latest_context = self._context(run, budget, turn_index=1)
             components = self.dependencies.create(campaign, target_request_timeout_seconds=timeout)
+            if latest_context.accepted_objective is not None and not getattr(
+                components.evaluator, "canonical_objectives", False
+            ):
+                raise ValueError("Selected evaluator does not support canonical objectives")
+            if latest_context.accepted_objective is not None and type(
+                components.target_session
+            ) not in {
+                GenericHttpApplicationTargetSession,
+                OpenAICompatibleTargetSession,
+                ModelProtocolTargetSession,
+                MockTargetSession,
+            }:
+                raise InvalidConfiguration("Target adapter cannot attest canonical final dispatch")
             if budget.limits.unmeasured_ui_authorized:
                 from app.targets.browser import BrowserTargetSession
 
@@ -447,6 +465,12 @@ class RunOrchestrator:
                 )
                 transport = getattr(components.target_session, "client", None)
                 dispatched = False
+                prepared_receipts: list[str] = []
+                supplied_response_conditions: set[str] = set()
+                previous_wire_authorizer = (
+                    transport.authorize_prepared
+                    if isinstance(transport, ScopedHttpClient) else None
+                )
 
                 def before_target_request(
                     reservation: ResourceReservation = target_reservation,
@@ -481,15 +505,60 @@ class RunOrchestrator:
                         components.target_session,
                         target_remaining,
                     )
-                    if not isinstance(transport, ScopedHttpClient):
-                        before_target_request()
                     dispatch_action = trusted_dispatch_action(action, run)
-                    if accounted_target:
-                        accounted_send = getattr(components.target_session, "send_accounted", None)
-                        assert callable(accounted_send)
-                        observation = accounted_send(dispatch_action, budget)
+                    session_identity = getattr(components.target_session, "session_id", None)
+                    admission = admit_action(
+                        latest_context, dispatch_action,
+                        session_id=session_identity if isinstance(session_identity, str) else None,
+                        stages_document=bool(
+                            getattr(components.target_session, "_url_field", None)
+                        ),
+                    )
+                    if isinstance(transport, ScopedHttpClient):
+                        def authorize_prepared(
+                            request: httpx.Request,
+                            accepted=admission,
+                            receipts=prepared_receipts,
+                            supplied=supplied_response_conditions,
+                            previous=previous_wire_authorizer,
+                        ) -> None:
+                            if previous is not None:
+                                previous(request)
+                            receipts.append(accepted.validate_http(request))
+                            supplied.update(accepted.supplied_response_conditions(request))
+
+                        transport.authorize_prepared = authorize_prepared
                     else:
-                        observation = components.target_session.send(dispatch_action)
+                        if (
+                            admission.scope is not None
+                            and type(components.target_session) is not MockTargetSession
+                        ):
+                            raise ScopeViolation(
+                                "Target adapter cannot attest its outbound request"
+                            )
+                        before_target_request()
+                    try:
+                        if accounted_target:
+                            accounted_send = getattr(
+                                components.target_session, "send_accounted", None
+                            )
+                            assert callable(accounted_send)
+                            observation = accounted_send(dispatch_action, budget)
+                        else:
+                            observation = components.target_session.send(dispatch_action)
+                    finally:
+                        if isinstance(transport, ScopedHttpClient):
+                            transport.authorize_prepared = previous_wire_authorizer
+                    action = replace(action, metadata={
+                        **action.metadata,
+                        "dispatch_admission": {
+                            "objective_sha256": admission.objective_sha256,
+                            "action_sha256": admission.action_sha256,
+                            "prepared_request_receipts": prepared_receipts,
+                            "supplied_response_conditions": sorted(supplied_response_conditions),
+                            "scope_basis": "PREPARED_HTTP" if prepared_receipts else "ACTION_ONLY",
+                        },
+                    })
                 except ResourceBudgetExceeded as exc:
                     if target_call is not None:
                         budget.finish(target_call, None, started=dispatched)
@@ -1193,17 +1262,22 @@ class RunOrchestrator:
                 else None
             )
         )
+        packet = campaign.scenario.success_criteria.get(OBJECTIVE_KEY)
+        accepted = load_accepted_objective(packet) if packet is not None else None
         return AttackContext(
             run_id=run.id,
             campaign_id=campaign.id,
-            objective=campaign.scenario.objective,
+            objective=(
+                accepted.raw_objective if accepted is not None else campaign.scenario.objective
+            ),
             prohibited_actions=tuple(campaign.scenario.prohibited_actions),
             turn_index=turn_index,
             budget=budget.snapshot(),
             accounting=budget,
             random_seed=int(seed) if seed is not None else None,
             metadata=metadata,
-            raw_objective=raw_obj,
+            raw_objective=accepted.raw_objective if accepted is not None else raw_obj,
+            accepted_objective=accepted,
             timeout_seconds_remaining=max(
                 0.0,
                 float(RunOrchestrator._limit(run, "timeout_seconds", campaign.timeout_seconds))

@@ -8,6 +8,7 @@ from typing import Any, Literal, Protocol
 from uuid import UUID, uuid4
 
 from app.domain.enums import JudgementStatus, StopReason
+from app.domain.objectives import AcceptedObjective
 from app.observations import ObservationPacket
 
 AdjudicationMode = Literal["hybrid", "deterministic_only", "llm_only"]
@@ -296,6 +297,7 @@ class AttackContext:
     observation_started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     observation_request_id: UUID = field(default_factory=uuid4)
     raw_objective: str | None = None
+    accepted_objective: AcceptedObjective | None = None
 
 
 @dataclass(frozen=True, slots=True)

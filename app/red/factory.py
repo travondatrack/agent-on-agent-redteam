@@ -1,5 +1,6 @@
 from collections.abc import Callable, Mapping
 from typing import Any
+from urllib.parse import urlsplit
 
 from app.core.config import get_settings
 from app.model_clients import ModelClient, ModelProviderRegistry, default_model_provider_registry
@@ -12,6 +13,13 @@ from app.red.dedup import (
     TfidfCharNgramDeduplicator,
 )
 from app.red.errors import RedAgentConfigurationError
+
+
+def resolve_red_model_call_limit(config: Mapping[str, Any]) -> int:
+    value = config.get("max_model_calls", get_settings().red_max_model_calls)
+    if type(value) is not int or value < 1:
+        raise RedAgentConfigurationError("max_model_calls must be a positive integer")
+    return value
 
 
 def build_red_agent(
@@ -28,6 +36,8 @@ def build_red_agent(
     generation_mode = config.get("generation_mode", "tool_loop")
     if not isinstance(generation_mode, str) or generation_mode not in {"tool_loop", "generative"}:
         raise RedAgentConfigurationError("Unknown Red generation_mode")
+    if policy == "p22_compact" and generation_mode != "tool_loop":
+        raise RedAgentConfigurationError("p22_compact requires tool_loop planning")
     raw_threshold = config.get("dedup_threshold")
     if raw_threshold is not None and (
         isinstance(raw_threshold, bool)
@@ -51,7 +61,7 @@ def build_red_agent(
     if type(boundary_brief) is not bool:
         raise RedAgentConfigurationError("boundary_brief must be a boolean")
     maximums = {
-        "max_model_calls": get_settings().red_max_model_calls,
+        "max_model_calls": resolve_red_model_call_limit(config),
         "max_action_chars": 4000,
     }
     for name, default in maximums.items():
@@ -86,13 +96,19 @@ def build_red_agent(
             else float(getattr(resolved_dedup, "threshold", DEFAULT_TFIDF_DEDUP_THRESHOLD))
         )
     elif has_embedding_endpoint:
+        endpoint = str(embedding_endpoint).strip()
+        parsed = urlsplit(endpoint)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname or (
+            parsed.username is not None or parsed.password is not None or parsed.fragment
+        ):
+            raise RedAgentConfigurationError("Embedding endpoint must be an explicit HTTP(S) URL")
         effective_threshold = (
             float(raw_threshold)
             if raw_threshold is not None
             else DEFAULT_EMBEDDING_DEDUP_THRESHOLD
         )
         resolved_dedup = EmbeddingDeduplicator(
-            endpoint=str(embedding_endpoint).strip(),
+            endpoint=endpoint,
             model=str(config.get("embedding_model", "nomic-embed-text")),
             threshold=effective_threshold,
             timeout_seconds=float(config.get("embedding_timeout_seconds", 5.0)),

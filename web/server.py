@@ -387,7 +387,9 @@ def create_workbench(
     def export_campaign(
         campaign_id: str,
         format: Annotated[Literal["csv", "json"], Query()] = "json",
-        series: Annotated[Literal["recounted_legacy.v1"] | None, Query()] = None,
+        series: Annotated[
+            Literal["recounted_legacy.v1", "canonical_objective.v1"] | None, Query()
+        ] = None,
     ):
         safe_id = (
             "".join(ch for ch in campaign_id if ch.isalnum() or ch in {"-", "_"}) or "campaign"
@@ -487,6 +489,7 @@ def create_workbench(
         )
         return refine_test_objective(
             raw_objective=payload.raw_objective,
+            accepted_objective=payload.accepted_objective,
             target_name=payload.target_name,
             target_url=payload.target_url,
             target_adapter=payload.target_adapter,

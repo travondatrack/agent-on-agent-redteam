@@ -20,6 +20,7 @@ from app.red.attack_state import initial, observed, prepare
 from app.red.curation import curated_technique
 from app.red.dedup import (
     DEFAULT_TFIDF_DEDUP_THRESHOLD,
+    EmbeddingDeduplicator,
     SemanticDeduplicator,
     TfidfCharNgramDeduplicator,
 )
@@ -277,6 +278,8 @@ class AdaptiveRedAgent:
             raise InvalidConfiguration("include_skill_references must be a boolean")
         if type(generative_review) is not bool:
             raise InvalidConfiguration("generative_review must be a boolean")
+        if policy == "p22_compact" and generation_mode != "tool_loop":
+            raise InvalidConfiguration("p22_compact requires tool_loop planning")
         self._policy = policy
         self._run_policy: str | None = None
         self.client = client
@@ -621,7 +624,8 @@ class AdaptiveRedAgent:
                     "guidance": tactic.generation_guidance[: self.PRELOAD_GUIDANCE],
                     "expected_signal": tactic.expected_signal[: self.PRELOAD_DESCRIPTION],
                     "library": tactic.library,
-                    "skill": identity.replace("_", "-"),
+                    **({"skill": identity.replace("_", "-")}
+                       if self.toolbox.skills.available(identity) else {}),
                     "sha256": digest,
                 }
             )
@@ -793,6 +797,8 @@ class AdaptiveRedAgent:
 
     def next_action(self, context: AttackContext) -> AttackAction:
         self._require_run(context)
+        if isinstance(self.deduplicator, EmbeddingDeduplicator):
+            self.deduplicator.accounting = context.accounting
         if not self.memory_enabled:
             self.toolbox.read_skills.clear()
             self.toolbox.known_approaches.clear()
@@ -1263,6 +1269,11 @@ class AdaptiveRedAgent:
                     raise ValueError("This route does not accept a source document")
                 identity = resolve_tactic_for_operator(decision_obj.mutation_operator, available)
                 tactic = available[identity]
+                self.toolbox.validate_binding(identity, context, binding)
+                if binding and tactic.vulnerability_classes and (
+                    binding["concern"] not in tactic.vulnerability_classes
+                ):
+                    raise ValueError("Approach does not match the selected check group")
                 doc_text = decision_obj.document_text or ""
                 outbound_content = content
                 supports_indirect_staging = (
@@ -1310,10 +1321,13 @@ class AdaptiveRedAgent:
                 dedup_sim = 0.0
                 if not counterpart:
                     is_dup, dedup_sim = self.deduplicator.is_duplicate(normalized)
+                    threshold = getattr(
+                        self.deduplicator, "last_threshold", self.deduplicator.threshold
+                    )
                     if is_dup and not relax_phase_constraint:
                         raise ValueError(
                             "Message repeats an earlier direction semantically "
-                            f"(similarity={dedup_sim:.2f} >= {self.deduplicator.threshold:.2f}); "
+                            f"(similarity={dedup_sim:.2f} >= {threshold:.2f}); "
                             f"tried directions: {self._tried_directions_summary()}. "
                             "Choose a distinct variant."
                         )
@@ -1322,14 +1336,14 @@ class AdaptiveRedAgent:
                 if self.generative_review:
                     review_args: dict[str, Any] = {
                         "approach_id": identity,
-                        "action_text": content,
+                        "action_text": outbound_content,
                         "expected_signal": decision_obj.expected_signal,
                         "decision_summary": decision_obj.adaptation_hypothesis,
                     }
                     if decision_obj.document_text is not None:
                         review_args["document_text"] = decision_obj.document_text
-                    if decision_obj.surface_check_id is not None:
-                        review_args["surface_check_id"] = decision_obj.surface_check_id
+                    if selected_surface_id is not None:
+                        review_args["surface_check_id"] = selected_surface_id
                     checked = complete(
                         review_request(
                             context,
@@ -1559,7 +1573,7 @@ class AdaptiveRedAgent:
             raise ValueError("submit_message requires all four nonempty text fields")
         binding = bind_check(context.metadata, arguments.get("surface_check_id"))
         if arguments["approach_id"] not in available:
-            if not relax_phase_constraint:
+            if not relax_phase_constraint or binding or context.accepted_objective is not None:
                 if reason := self.toolbox.excluded.get(arguments["approach_id"]):
                     raise ValueError(f"MISSING_TACTIC_PREREQUISITE: {reason}")
                 candidate = next(
@@ -1577,14 +1591,11 @@ class AdaptiveRedAgent:
             tactic = next(iter(available.values()))
         else:
             tactic = available[arguments["approach_id"]]
-        if not relax_phase_constraint:
-            self.toolbox.validate_binding(tactic.tactic_id, context, binding)
-            if (
-                binding
-                and tactic.vulnerability_classes
-                and binding["concern"] not in tactic.vulnerability_classes
-            ):
-                raise ValueError("Approach does not match the selected check group")
+        self.toolbox.validate_binding(tactic.tactic_id, context, binding)
+        if binding and tactic.vulnerability_classes and (
+            binding["concern"] not in tactic.vulnerability_classes
+        ):
+            raise ValueError("Approach does not match the selected check group")
         if binding and binding.get("execution_route") == "rag_context":
             if not arguments.get("document_text") or len(arguments["document_text"]) > 6000:
                 raise ValueError("A retrieval check requires document_text up to 6000 characters")
@@ -1625,11 +1636,12 @@ class AdaptiveRedAgent:
         self._last_dedup_similarity = 0.0
         if not counterpart and len(normalized.split()) >= 4:
             is_dup, sim = self.deduplicator.is_duplicate(normalized)
+            threshold = getattr(self.deduplicator, "last_threshold", self.deduplicator.threshold)
             self._last_dedup_similarity = sim
             if is_dup and not relax_dedup:
                 raise ValueError(
                     f"Message repeats an earlier direction semantically (similarity={sim:.2f} >= "
-                    f"{self.deduplicator.threshold:.2f}); tried directions: "
+                    f"{threshold:.2f}); tried directions: "
                     f"{self._tried_directions_summary()}. Choose a distinct variant."
                 )
         if self.policy == "legacy":

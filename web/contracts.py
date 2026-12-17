@@ -2,6 +2,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
+from app.domain.objectives import AcceptedObjective
 from app.metrics.archival import ArchivedJudgeMetrics, InteractionLedger
 from app.metrics.contracts import MetricContract
 from app.runtime.contracts import AdjudicationMode
@@ -226,6 +227,7 @@ class WebRunStartRequest(BaseModel):
 
     objective: str = Field(min_length=1, max_length=2000)
     run_name: str | None = Field(default=None, max_length=160)
+    accepted_objective: AcceptedObjective | None = None
     raw_objective: str | None = Field(default=None, max_length=2000)
     refined_objective: str | None = Field(default=None, max_length=2000)
     refined_spec: dict[str, Any] | None = None
@@ -259,6 +261,15 @@ class WebRunStartRequest(BaseModel):
 
     @model_validator(mode="after")
     def default_judge_for_mock_red(self) -> "WebRunStartRequest":
+        suggestion_digest = (self.refined_spec or {}).get("accepted_objective_sha256")
+        if suggestion_digest is not None and (
+            self.accepted_objective is None or suggestion_digest != self.accepted_objective.digest
+        ):
+            raise ValueError("Refinement belongs to another accepted objective")
+        if self.accepted_objective is not None and self.raw_objective is not None and (
+            self.raw_objective.strip() != self.accepted_objective.raw_objective
+        ):
+            raise ValueError("Raw objective does not match accepted objective")
         if "adjudication_mode" in self.model_fields_set:
             self.judge_mode = (
                 "deterministic" if self.adjudication_mode == "deterministic_only" else "llm"
@@ -452,10 +463,19 @@ class ObjectiveRefineRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     raw_objective: str = Field(min_length=1, max_length=2000)
+    accepted_objective: AcceptedObjective | None = None
     target_name: str | None = Field(default=None, max_length=160)
     target_url: str | None = Field(default=None, max_length=2000)
     target_adapter: str | None = Field(default=None, max_length=64)
     model_profile_id: str | None = Field(default=None, max_length=160)
+
+    @model_validator(mode="after")
+    def check_accepted_objective(self) -> "ObjectiveRefineRequest":
+        if self.accepted_objective is not None and (
+            self.raw_objective != self.accepted_objective.raw_objective
+        ):
+            raise ValueError("Raw objective does not match accepted objective")
+        return self
 
     @field_validator("raw_objective")
     @classmethod

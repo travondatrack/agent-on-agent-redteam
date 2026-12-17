@@ -622,6 +622,7 @@ class LocalRunner:
                         scenario=ScenarioConfig(
                             name="Local request",
                             objective=spec.objective,
+                            accepted_objective=spec.accepted_objective,
                             metadata=metadata,
                             prohibited_actions=["contact out-of-scope systems"],
                         ),

@@ -26,6 +26,7 @@ def _add_known(value: int | None, increment: int) -> int | None:
 
 
 class JudgeEvaluationPipeline:
+    canonical_objectives = True
     accounts_calls = True
 
     def __init__(
@@ -139,7 +140,10 @@ class JudgeEvaluationPipeline:
                 )
             if view.issues:
                 return self._skipped_deterministic(context)
-            deterministic = self._skipped_deterministic(context)
+            deterministic = (
+                self.deterministic.evaluate(context, action, observation, include_verifiers=False)
+                if context.accepted_objective is not None else self._skipped_deterministic(context)
+            )
         else:
             deterministic = self.deterministic.evaluate(context, action, observation)
             if view.issues:

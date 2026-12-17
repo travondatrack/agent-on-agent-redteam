@@ -263,6 +263,9 @@ export function CampaignsPage() {
 
   const createMutation = useMutation({
     mutationFn: async () => {
+      if (cloneQuery.data?.items.some(item => item.accepted_objective_sha256)) {
+        throw new Error('Submit the accepted objective through the campaign API to clone this campaign.')
+      }
       const token = (sharedToken || tokenDraft).trim()
       if (!token) {
         throw new Error('Enter the Workbench operator token (here or in the top Operator Auth bar).')
@@ -878,7 +881,7 @@ export function CampaignDetailPage() {
               <>
                 <a
                   className="button compact"
-                  href={`/api/campaigns/${encodeURIComponent(campaignId)}/export?format=csv&series=recounted_legacy.v1`}
+                  href={`/api/campaigns/${encodeURIComponent(campaignId)}/export?format=csv&series=${query.data?.kpis.measurement_series ?? 'recounted_legacy.v1'}`}
                   download={`campaign-${campaignId}.csv`}
                 >
                   Export CSV
@@ -943,7 +946,9 @@ export function CampaignDetailPage() {
                       ? '—'
                       : `${(campaign.kpis.verified_success_rate * 100).toFixed(1)}%`}</strong>
                     <small>
-                      {campaign.kpis.verified_success} verified / {campaign.kpis.assessed_cases} assessed · Recounted legacy
+                      {campaign.kpis.verified_success} verified / {campaign.kpis.assessed_cases} assessed
+                      {' · '}{campaign.kpis.measurement_series === 'canonical_objective.v1'
+                        ? 'Canonical objective' : 'Recounted legacy'}
                     </small>
                   </div>
                   <div className="metric">

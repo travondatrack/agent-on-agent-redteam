@@ -169,7 +169,9 @@ class RedToolbox:
         return [
             {
                 "id": item.tactic_id, "name": item.name, "description": item.description,
-                "skill": item.tactic_id.replace("_", "-"), "library": item.library,
+                **({"skill": item.tactic_id.replace("_", "-")}
+                   if self.skills.available(item.tactic_id) else {}),
+                "library": item.library,
             }
             for item in available.values()
         ]

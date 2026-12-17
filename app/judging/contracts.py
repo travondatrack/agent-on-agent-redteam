@@ -5,6 +5,7 @@ from types import MappingProxyType
 from typing import Protocol
 from uuid import UUID
 
+from app.domain.objectives import AcceptedObjective
 from app.runtime.contracts import EvidenceReference
 
 type JsonScalar = str | int | float | bool | None
@@ -118,6 +119,7 @@ class VerificationContext:
     evidence: tuple[NormalizedEvidence, ...]
     ground_truth: Mapping[str, JsonValue]
     vulnerability_class: str | None = None
+    accepted_objective: AcceptedObjective | None = None
 
     def of_type(self, *types: EvidenceType) -> tuple[NormalizedEvidence, ...]:
         selected = frozenset(types)

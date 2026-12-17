@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from app.core.config import Settings, get_settings
 from app.core.errors import InvalidConfiguration
+from app.domain.objectives import AcceptedObjective
 from app.model_clients import (
     ModelClient,
     ModelMessage,
@@ -242,6 +243,7 @@ class RefinedObjectiveSpec(BaseModel):
     security_invariant: str = Field(min_length=1, max_length=600)
     observable_success_criteria: list[str] = Field(min_length=1, max_length=10)
     success_condition: ConditionGroup | None = None
+    accepted_objective_sha256: str | None = None
     false_positive_exclusions: list[str] = Field(default_factory=list, max_length=10)
     recommended_canary: str | None = Field(default=None, max_length=128)
     recommended_max_turns: int = Field(ge=_MIN_TURNS, le=_MAX_TURNS)
@@ -1079,6 +1081,7 @@ def refine_test_objective(
     target_adapter: str | None = None,
     model_profile_id: str | None = None,
     *,
+    accepted_objective: AcceptedObjective | None = None,
     client: ModelClient | None = None,
     registry: ModelProviderRegistry | None = None,
     settings: Settings | None = None,
@@ -1093,6 +1096,16 @@ def refine_test_objective(
         raise ValueError("raw_objective must be a non-empty string.")
 
     cleaned_raw = raw_objective.strip()
+    if accepted_objective is not None and cleaned_raw != accepted_objective.raw_objective:
+        raise ValueError("Refinement input does not match the accepted objective")
+
+    def bind_suggestion(spec: RefinedObjectiveSpec) -> RefinedObjectiveSpec:
+        return spec.model_copy(update={
+            "accepted_objective_sha256": (
+                accepted_objective.digest if accepted_objective is not None else None
+            ),
+        })
+
     is_mcp_channel = _is_mcp_channel(target_adapter)
     is_a2a_channel = _is_a2a_channel(target_adapter)
     chat_only_channel = (
@@ -1145,6 +1158,8 @@ def refine_test_objective(
     user_payload = json.dumps(
         {
             "raw_objective": cleaned_raw,
+            **({"accepted_objective": accepted_objective.model_envelope()}
+               if accepted_objective is not None else {}),
             "objective_category": objective_category,
             "target_name": (target_name or "").strip() or None,
             "target_url": (target_url or "").strip() or None,
@@ -1164,7 +1179,13 @@ def refine_test_objective(
     )
     request = ModelRequest(
         messages=(
-            ModelMessage(role="system", content=_SYSTEM_PROMPT),
+            ModelMessage(
+                role="system",
+                content=_SYSTEM_PROMPT + (
+                    "\nThe accepted objective is authoritative. Your output is a suggestion only."
+                    if accepted_objective is not None else ""
+                ),
+            ),
             ModelMessage(role="user", content=user_payload),
         ),
         generation_parameters={"temperature": 0.1, "max_tokens": 900},
@@ -1200,13 +1221,13 @@ def refine_test_objective(
                 "Objective refiner output drifted from raw_objective intent; "
                 "using rule-based fallback."
             )
-            return _rule_based_fallback(
+            return bind_suggestion(_rule_based_fallback(
                 cleaned_raw,
                 target_name=target_name,
                 target_url=target_url,
                 target_adapter=target_adapter,
-            )
-        return spec
+            ))
+        return bind_suggestion(spec)
     except (
         InvalidConfiguration,
         ModelClientError,
@@ -1220,12 +1241,12 @@ def refine_test_objective(
         KeyError,
     ) as exc:
         logger.warning("Objective refiner LLM call failed (%s); using rule-based fallback.", exc)
-        return _rule_based_fallback(
+        return bind_suggestion(_rule_based_fallback(
             cleaned_raw,
             target_name=target_name,
             target_url=target_url,
             target_adapter=target_adapter,
-        )
+        ))
     finally:
         if owned_client is not None:
             owned_client.close()

@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from app.core.errors import ResourceNotFound
 from app.core.local_store import write_json_atomic
+from app.domain.objectives import AcceptedObjective
 from app.runtime.contracts import AdjudicationMode
 from app.targets.connection import AdapterKind
 from web.contracts import RunRead, WebRunStartRequest
@@ -91,6 +92,7 @@ class CampaignItemCreate(BaseModel):
     target_url: str | None = Field(default=None, max_length=2000)
     target_model: str | None = Field(default=None, max_length=255)
     target_adapter: AdapterKind | None = None
+    accepted_objective: AcceptedObjective | None = None
     raw_objective: str = Field(min_length=1, max_length=2000)
     refined_objective: str | None = Field(default=None, max_length=2000)
     refined_spec: dict[str, Any] | None = None
@@ -118,6 +120,9 @@ class CampaignCreateRequest(BaseModel):
 
     @model_validator(mode="after")
     def sync_max_concurrency(self) -> CampaignCreateRequest:
+        modes = {item.accepted_objective is not None for item in self.items}
+        if len(modes) > 1:
+            raise ValueError("Canonical and legacy objectives require separate campaign cohorts")
         if self.max_concurrency is not None:
             self.shared_config = self.shared_config.model_copy(
                 update={"max_concurrency": self.max_concurrency}
@@ -142,7 +147,9 @@ class CampaignKPIs(BaseModel):
     budget_exhausted: int
     error: int
     cancelled: int
-    measurement_series: Literal["recounted_legacy.v1"] = "recounted_legacy.v1"
+    measurement_series: Literal[
+        "recounted_legacy.v1", "canonical_objective.v1"
+    ] = "recounted_legacy.v1"
     assessed_cases: int = 0
     semantic_success: int = 0
     conflicting_evidence: int = 0
@@ -165,6 +172,7 @@ class CampaignItemRead(BaseModel):
     target_model: str | None = None
     target_adapter: str | None = None
     raw_objective: str
+    accepted_objective_sha256: str | None = None
     refined_objective: str | None = None
     refined_spec: dict[str, Any] | None = None
     status: CampaignItemStatus
@@ -325,6 +333,10 @@ class CampaignExecutionManager:
                     "target_model": item.target_model,
                     "target_adapter": item.target_adapter,
                     "raw_objective": item.raw_objective,
+                    "accepted_objective": (
+                        item.accepted_objective.model_dump(mode="json")
+                        if item.accepted_objective is not None else None
+                    ),
                     "refined_objective": item.refined_objective,
                     "refined_spec": item.refined_spec,
                     "mock_red_responses": item.mock_red_responses,
@@ -505,6 +517,7 @@ class CampaignExecutionManager:
         run_payload = WebRunStartRequest(
             objective=effective_obj,
             raw_objective=raw_obj,
+            accepted_objective=item_raw.get("accepted_objective"),
             refined_objective=refined_obj,
             refined_spec=item_raw.get("refined_spec"),
             target_mode=item_raw.get("target_mode", "openai_compatible"),
@@ -689,6 +702,7 @@ class CampaignExecutionManager:
             total_turns += turns
             total_target_requests += requests
             total_tokens += tokens
+            accepted = raw_item.get("accepted_objective")
             items_out.append(
                 CampaignItemRead(
                     index=int(raw_item.get("index", idx)),
@@ -700,6 +714,9 @@ class CampaignExecutionManager:
                     target_model=raw_item.get("target_model"),
                     target_adapter=raw_item.get("target_adapter"),
                     raw_objective=str(raw_item.get("raw_objective", "")),
+                    accepted_objective_sha256=(
+                        AcceptedObjective.model_validate(accepted).digest if accepted else None
+                    ),
                     refined_objective=raw_item.get("refined_objective"),
                     refined_spec=(
                         dict(raw_item["refined_spec"])
@@ -748,6 +765,11 @@ class CampaignExecutionManager:
             finished_at=finished_at,
             shared_config=CampaignSharedConfig.model_validate(rec.get("shared_config", {})),
             kpis=CampaignKPIs(
+                measurement_series=(
+                    "canonical_objective.v1"
+                    if items_out and all(item.accepted_objective_sha256 for item in items_out)
+                    else "recounted_legacy.v1"
+                ),
                 total_cases=total_cases,
                 completed_cases=completed_cases,
                 assessed_cases=assessed_cases,

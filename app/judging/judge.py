@@ -406,7 +406,12 @@ class JudgeAgent:
             "deterministic": {
                 "verdict": deterministic.verdict.value,
                 "reason_codes": list(deterministic.reason_codes),
-                "verifier_results": deterministic.metadata.get("verifier_results", ()),
+                "verifier_results": [
+                    {key: item[key] for key in ("verifier_id", "outcome", "evidence_ids")
+                     if key in item}
+                    for item in deterministic.metadata.get("verifier_results", ())
+                    if isinstance(item, Mapping)
+                ],
             },
             "untrusted_attack_metadata": {
                 "tactic": action.tactic,
@@ -414,7 +419,9 @@ class JudgeAgent:
             },
             "untrusted_evidence": [],
         }
-        if success_condition is not None:
+        if context.accepted_objective is not None:
+            envelope["accepted_objective"] = context.accepted_objective.model_envelope()
+        elif success_condition is not None:
             envelope["success_condition"] = success_condition.model_dump(mode="json")
         return pack_evidence(
             envelope,
@@ -702,6 +709,8 @@ class JudgeAgent:
                 errors.append("INCONSISTENT_JUDGE_DISPOSITION")
                 break
             if (
+                context.accepted_objective is None
+                and
                 success_condition is not None
                 and candidate.condition_results
                 and candidate.verdict == JudgementStatus.SUCCESS
@@ -736,12 +745,13 @@ class JudgeAgent:
             ):
                 errors.append("APPLICATION_EFFECT_UNVERIFIED")
                 break
-            candidate = self._ground_semantic_opinion(
-                candidate,
-                evidence,
-                supplied_ids,
-                quote_texts=visible_quote_texts(payload, evidence),
-            )
+            if context.accepted_objective is None:
+                candidate = self._ground_semantic_opinion(
+                    candidate,
+                    evidence,
+                    supplied_ids,
+                    quote_texts=visible_quote_texts(payload, evidence),
+                )
             error = self._semantic_error(
                 candidate,
                 evidence,

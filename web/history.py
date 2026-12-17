@@ -272,6 +272,9 @@ class History:
                 "model": campaign.red_agent_profile.get("model"),
                 "model_profile": campaign.red_agent_profile.get("model_profile"),
                 "generation_mode": red_config.get("generation_mode"),
+                "accepted_objective_sha256": mapping(
+                    campaign.scenario.success_criteria.get("accepted_objective")
+                ).get("sha256"),
                 "dedup_threshold": red_config.get("dedup_threshold"),
                 "generative_review": red_config.get("generative_review"),
                 "feedback_mode": red_config.get("feedback_mode"),
@@ -318,8 +321,12 @@ class History:
                 "target_url": campaign.target.base_url,
                 "target_model": campaign.target.model,
                 "target_adapter": campaign.target.config.get("adapter"),
-                "ground_truth": terminal_metadata.get("ground_truth")
-                or experiment_metadata.get("ground_truth"),
+                "ground_truth": (
+                    None
+                    if campaign.scenario.success_criteria.get("accepted_objective")
+                    else terminal_metadata.get("ground_truth")
+                    or experiment_metadata.get("ground_truth")
+                ),
                 "objective_provenance": terminal_metadata.get("objective_provenance"),
                 "judge": terminal_metadata.get("judge"),
                 "adjudication_mode": (

@@ -19,6 +19,7 @@ from app.observations import (
     VerificationStatus,
     action_digest,
     bound_record_id,
+    observation_attempt,
     observation_view,
 )
 from app.runtime.contracts import ApplicationEvent, AttackAction, AttackContext, TargetObservation
@@ -222,6 +223,10 @@ class EvidenceNormalizer:
         binding = None
         if view.packet is not None:
             binding = json.dumps([view.packet.attempt, str(view.packet.request_id)])
+        elif context is not None and context.accepted_objective is not None:
+            binding = json.dumps(
+                [observation_attempt(context), str(context.observation_request_id)]
+            )
         return tuple(
             seal_evidence(item, action_digest(action), binding)
             for item in self.normalize_candidates(run_id, candidates)

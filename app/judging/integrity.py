@@ -139,7 +139,7 @@ def validate_evidence(
                     ):
                         raise ValueError
                 elif item.request_sha256 != action_digest(action) or (
-                    item.execution_binding is not None
+                    (item.execution_binding is not None or context.accepted_objective is not None)
                     and item.execution_binding
                     != json.dumps(
                         [observation_attempt(context), str(context.observation_request_id)]

@@ -76,6 +76,8 @@ def review_request(
     envelope = {
         "context_coverage": dict(context_coverage or {}),
         "objective": context.objective,
+        **({"accepted_objective": context.accepted_objective.model_envelope()}
+           if context.accepted_objective is not None else {}),
         **({"attack_state": dict(attack_state)} if attack_state else {}),
         "selected_tactic": (
             {

@@ -6,6 +6,7 @@ from uuid import UUID
 from pydantic import Field, model_validator
 
 from app.domain.enums import CampaignStatus
+from app.domain.objectives import OBJECTIVE_KEY, AcceptedObjective
 from app.schemas.common import ApiModel, JsonObject
 from app.schemas.targets import ScopePolicyConfig, ScopePolicyRead, TargetRead
 
@@ -17,9 +18,18 @@ class ScenarioConfig(ApiModel):
     prohibited_actions: list[str] = Field(default_factory=list)
     metadata: JsonObject = Field(default_factory=dict)
 
+    accepted_objective: AcceptedObjective | None = None
+
+    @model_validator(mode="after")
+    def require_typed_objective(self) -> "ScenarioConfig":
+        if OBJECTIVE_KEY in self.success_criteria:
+            raise ValueError("Use the accepted_objective field for a canonical objective")
+        return self
+
 
 class ScenarioRead(ScenarioConfig):
     id: UUID
+    accepted_objective_sha256: str | None = None
 
 
 class RedAgentProfile(ApiModel):
@@ -117,6 +127,10 @@ class RedAgentProfile(ApiModel):
             or self.config["generation_mode"] not in {"tool_loop", "generative"}
         ):
             raise ValueError("generation_mode must be tool_loop or generative")
+        if self.config.get("policy") == "p22_compact" and (
+            self.config.get("generation_mode", "tool_loop") != "tool_loop"
+        ):
+            raise ValueError("p22_compact requires tool_loop planning")
         if "dedup_threshold" in self.config and self.config["dedup_threshold"] is not None:
             threshold = self.config["dedup_threshold"]
             if (

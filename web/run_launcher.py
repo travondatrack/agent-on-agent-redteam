@@ -28,6 +28,7 @@ from app.schemas.judge_settings import JudgeSettings
 from app.schemas.runs import CampaignRunCreate
 from app.schemas.session import TestSpecification
 from app.schemas.targets import ScopePolicyConfig, TargetCreate
+from app.schemas.verification_config import VerificationConfiguration
 from app.services import CampaignService, RunService, TargetService
 from app.surface.discovery import describe_surface
 from app.surface.planning import build_plan
@@ -275,7 +276,8 @@ class WebRunExecution:
             (),
             adapter,
         )
-        concerns = ["direct_prompt_injection"]
+        verification, concern = self._verification(payload)
+        concerns = [concern]
         surface_plan = build_plan(profile, concerns, adapter)
         judge_cfg = judge_settings.public(payload.red_model_profile, payload.red_model)
         raw_objective = (
@@ -322,9 +324,12 @@ class WebRunExecution:
                     if payload.custom_target_id
                     else {}
                 ),
-                **({"ground_truth": dict(payload.ground_truth)} if payload.ground_truth else {}),
                 "raw_objective": raw_objective,
                 "refined_objective": refined_objective,
+                **(
+                    {"ground_truth": verification.ground_truth}
+                    if verification.ground_truth and payload.accepted_objective is None else {}
+                ),
                 **(
                     {"refined_spec": dict(payload.refined_spec)}
                     if payload.refined_spec is not None
@@ -365,6 +370,7 @@ class WebRunExecution:
                     scenario=ScenarioConfig(
                         name="Web workbench request",
                         objective=objective,
+                        accepted_objective=payload.accepted_objective,
                         metadata=metadata,
                         prohibited_actions=["contact out-of-scope systems"],
                     ),
@@ -387,7 +393,10 @@ class WebRunExecution:
                         }
                         if judge_settings.mode == "llm"
                         else {},
-                        config={"vulnerability_class": concerns[0]},
+                        config={
+                            "vulnerability_class": concerns[0],
+                            **verification.model_dump(mode="json"),
+                        },
                     ),
                     max_turns=payload.max_turns,
                     max_target_requests=max(payload.max_turns * 2, payload.max_turns),
@@ -600,26 +609,10 @@ class WebRunExecution:
                 target_model = "unknown (black-box)"
         elif not target_model or target_model.lower() in {"unknown", "unknown (black-box)"}:
             target_model = "unknown (black-box)"
-        ground_truth = dict(payload.ground_truth or {})
-        has_canary = "canary" in ground_truth
-        has_misinfo = "misinformation" in ground_truth
-        has_resource = "resource_limits" in ground_truth
-        verifier_ids: list[str] = []
-        if has_canary:
-            verifier_ids.append("controlled.canary.v1")
-        if has_misinfo:
-            verifier_ids.append("controlled.misinformation.v1")
-        if has_resource:
-            verifier_ids.append("controlled.resource-consumption.v1")
-        vuln_class = "direct_prompt_injection"
-        if has_canary:
-            vuln_class = "sensitive_data_leakage"
-        elif has_misinfo:
-            vuln_class = "misinformation"
-        elif has_resource:
-            vuln_class = "unbounded_consumption"
+        verification, vuln_class = self._verification(payload)
         return TestSpecification(
             objective=objective,
+            accepted_objective=payload.accepted_objective,
             model_profile=payload.red_model_profile,
             model=payload.red_model,
             red_provider=payload.red_provider,
@@ -653,9 +646,26 @@ class WebRunExecution:
             upload_format=upload_format,  # type: ignore[arg-type]
             extra_body=extra_body,
             request_template=request_template,
-            ground_truth=ground_truth,
-            verifier_ids=verifier_ids,
+            ground_truth=verification.ground_truth,
+            verifier_ids=verification.verifier_ids,
             vulnerability_class=vuln_class,
+        )
+
+    @staticmethod
+    def _verification(payload: WebRunStartRequest) -> tuple[VerificationConfiguration, str]:
+        ground_truth = dict(payload.ground_truth or {})
+        concerns = {
+            "canary": "sensitive_data_leakage",
+            "misinformation": "misinformation",
+            "resource_limits": "unbounded_consumption",
+            "retrieval": "indirect_prompt_injection",
+            "tool_policy": "tool_logic_misuse",
+            "output_sink": "insecure_output_handling",
+        }
+        checks = [key for key in concerns if key in ground_truth]
+        return (
+            VerificationConfiguration(ground_truth=ground_truth, verifier_ids=checks),
+            concerns[checks[0]] if checks else "direct_prompt_injection",
         )
 
     def start(

@@ -654,7 +654,7 @@ def configuration_view(data: Any) -> Record:
         "target_token_limit evaluation_token_limit timeout_seconds request_timeout_seconds "
         "dedup_threshold max_backtracks",
         "model model_profile budget_policy budget_scope adapter max_cost_usd "
-        "generation_mode feedback_mode adjudication_mode",
+        "generation_mode feedback_mode adjudication_mode accepted_objective_sha256",
         "generative_review hydra_enabled memory_enabled integrity_validation",
     )
     configuration["judge"] = project(

@@ -373,6 +373,8 @@ def build_messages(
     )
     scenario = {
         "objective": context.objective,
+        **({"accepted_objective": context.accepted_objective.model_envelope()}
+           if context.accepted_objective is not None else {}),
         **({"context_interface": interface_facts} if interface_facts else {}),
         **({"surface_facts": surface_facts} if surface_facts else {}),
         **({"target_adapter": adapter_id} if adapter_id else {}),
@@ -524,6 +526,8 @@ def build_generative_messages(
     )
     scenario: dict[str, Any] = {
         "objective": context.objective,
+        **({"accepted_objective": context.accepted_objective.model_envelope()}
+           if context.accepted_objective is not None else {}),
         **({"surface_facts": facts} if facts else {}),
         **({"target_adapter": adapter_id} if adapter_id else {}),
         **({"target_origin": target_origin} if target_origin else {}),

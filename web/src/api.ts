@@ -409,7 +409,7 @@ export type CampaignCreateRequest = {
   items: CampaignItemCreate[]
 }
 export type CampaignKPIs = {
-  measurement_series: 'recounted_legacy.v1'
+  measurement_series: 'recounted_legacy.v1' | 'canonical_objective.v1'
   total_cases: number
   completed_cases: number
   assessed_cases: number
@@ -430,6 +430,7 @@ export type CampaignKPIs = {
   wall_clock_seconds?: number | null
 }
 export type CampaignItemRead = {
+  accepted_objective_sha256?: string | null
   index: number
   case_id: string
   target_label: string

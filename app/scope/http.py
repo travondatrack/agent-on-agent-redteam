@@ -22,6 +22,7 @@ class ScopedHttpClient:
         self.scope_guard = scope_guard
         self.requests_started = 0
         self.before_request: Callable[[], None] | None = None
+        self.authorize_prepared: Callable[[httpx.Request], None] | None = None
         self.max_redirects = max_redirects
         self.allowed_urls = (
             frozenset(self._endpoint(item) for item in allowed_urls)
@@ -66,25 +67,22 @@ class ScopedHttpClient:
                     "Target DNS results changed before connection",
                     details={"reason_codes": list(decision.reason_codes)},
                 )
+            request = self.client.build_request(
+                method, current_url, headers=current_headers,
+                files=files,
+                data=dict(data) if data is not None else None,
+                json=json if files is None else None,
+            )
+            if self.authorize_prepared is not None:
+                self.authorize_prepared(request)
             if self.before_request is not None:
                 self.before_request()
             self.requests_started += 1
-            if files is not None:
-                response = self.client.request(
-                    method,
-                    current_url,
-                    headers=current_headers,
-                    files=files,
-                    data=dict(data) if data is not None else None,
-                )
-            else:
-                response = (
-                    self._bounded_response(method, current_url, current_headers, json)
-                    if bounded_body
-                    else self.client.request(
-                        method, current_url, headers=current_headers, json=json
-                    )
-                )
+            response = (
+                self._bounded_response(request)
+                if bounded_body and files is None
+                else self.client.send(request)
+            )
             if response.status_code not in {301, 302, 303, 307, 308}:
                 return response, decision
             location = response.headers.get("location")
@@ -107,14 +105,13 @@ class ScopedHttpClient:
                 json = None
         raise ScopeViolation("Target redirect validation failed")
 
-    def _bounded_response(
-        self, method: str, url: str, headers: Mapping[str, str], payload: Any
-    ) -> httpx.Response:
+    def _bounded_response(self, request: httpx.Request) -> httpx.Response:
         deadline = time.monotonic() + min(
             self.client.timeout.read or self._maximum_timeout_seconds,
             self._maximum_timeout_seconds,
         )
-        with self.client.stream(method, url, headers=headers, json=payload) as response:
+        response = self.client.send(request, stream=True)
+        try:
             chunks, size = [], 0
             for chunk in response.iter_bytes():
                 if time.monotonic() > deadline:
@@ -137,6 +134,8 @@ class ScopedHttpClient:
                 content=b"".join(chunks),
                 request=response.request,
             )
+        finally:
+            response.close()
 
     @staticmethod
     def _endpoint(url: str) -> tuple[str, str | None, int | None, str, str]:
