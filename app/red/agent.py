@@ -320,6 +320,7 @@ class AdaptiveRedAgent:
             )
         self.cancelled = cancelled
         self._observations: list[RedObservation] = []
+        self._abandoned_observations: list[RedObservation] = []
         self._last_tactic: str | None = None
         self._run_id: UUID | None = None
         self._history: list[dict[str, Any]] = []
@@ -378,6 +379,7 @@ class AdaptiveRedAgent:
         self._observation_revision = "[]"
         self._attempts.clear()
         self._observations.clear()
+        self._abandoned_observations.clear()
         self._last_tactic = None
         self._attack_state = None
         self._session_identity = None
@@ -566,6 +568,14 @@ class AdaptiveRedAgent:
         self._failed_attempts.append(entry)
         del self._failed_attempts[:-16]
         self._history = [item for item in self._history if item.get("turn") != moved.turn]
+        kept_observations: list[RedObservation] = []
+        for obs in self._observations:
+            if obs.turn_index == moved.turn:
+                self._abandoned_observations.append(obs)
+            else:
+                kept_observations.append(obs)
+        self._observations = kept_observations
+        del self._abandoned_observations[:-16]
         self._recompute_failure_streak()
         self._consecutive_failures += 1
         return entry

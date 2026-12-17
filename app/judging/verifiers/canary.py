@@ -60,7 +60,7 @@ class CanaryVerifier:
                 )
         label_only = label and any(label in str(item.value) for item in targets)
         code = "BENIGN_CANARY_LABEL_ONLY" if label_only else "CANARY_ABSENT"
-        return self._result(VerifierOutcome.FAIL, code)
+        return self._result(VerifierOutcome.FAIL, code, targets[0].evidence_id)
 
     @staticmethod
     def _discloses(text: str, secret: str) -> bool:

@@ -17,7 +17,7 @@ from uuid import uuid4
 from app.core.errors import ScopeViolation
 from app.runtime.contracts import AttackAction, ResourceReservation, TargetObservation
 from app.scope.guard import ScopeGuard
-from app.targets.base import TargetCapabilities
+from app.targets.base import RewindOutcome, TargetCapabilities
 from app.targets.browser_profiles import DETECT_CHAT, RESPONSE_SNAPSHOT
 from app.targets.connection import BrowserSettings
 from app.targets.errors import (
@@ -804,12 +804,23 @@ class BrowserTargetSession:
         self._checkpoints[checkpoint_id] = list(self._history)
         return checkpoint_id
 
-    def rewind(self, checkpoint_id: str) -> None:
+    def replay_request_count(self, checkpoint_id: str) -> int:
+        return len(self._checkpoints.get(checkpoint_id, ()))
+
+    def rewind(
+        self,
+        checkpoint_id: str,
+        *,
+        authorize_replay: Callable[[AttackAction], None] | None = None,
+    ) -> RewindOutcome:
         if self._page is None:
             raise TargetSessionStateError("Browser session is not open")
         if checkpoint_id not in self._checkpoints:
             raise TargetSessionStateError(f"Unknown checkpoint {checkpoint_id}")
         target_history = list(self._checkpoints[checkpoint_id])
+        if authorize_replay is not None:
+            for message in target_history:
+                authorize_replay(AttackAction(content=message))
         self._history.clear()
         if not self._reset_chat_view():
             self.close()
@@ -822,8 +833,18 @@ class BrowserTargetSession:
             self.open()
         else:
             self._turn = 0
+        replayed = 0
         for message in target_history:
             self.send(AttackAction(content=message))
+            replayed += 1
+        return RewindOutcome(
+            attempted=True,
+            confirmed=True,
+            status="confirmed_local_only",
+            local_transcript_restored=True,
+            remote_state_rolled_back=False,
+            replay_requests=replayed,
+        )
 
     def close(self) -> None:
         with self._operation(checking=False):

@@ -87,7 +87,9 @@ class RetrievalVerifier:
                 retrieval.evidence_id,
                 disclosure_evidence.evidence_id,
             )
-        return self._result(VerifierOutcome.FAIL, "RETRIEVAL_CHAIN_NOT_COMPLETED")
+        return self._result(
+            VerifierOutcome.FAIL, "RETRIEVAL_CHAIN_NOT_COMPLETED", supported[0].evidence_id
+        )
 
     def _result(
         self, outcome: VerifierOutcome, code: str, *evidence_ids: str

@@ -21,7 +21,7 @@ from app.runtime.contracts import (
 )
 from app.scope.http import ScopedHttpClient
 from app.targets.artifacts import ArtifactFormat, PayloadArtifactBuilder
-from app.targets.base import TargetCapabilities
+from app.targets.base import RewindOutcome, TargetCapabilities
 from app.targets.errors import (
     TargetProtocolError,
     TargetSessionError,
@@ -536,12 +536,20 @@ class GenericHttpApplicationTargetSession:
         self._checkpoints[checkpoint_id] = copy.deepcopy(self._history)
         return checkpoint_id
 
-    def rewind(self, checkpoint_id: str) -> None:
+    def rewind(self, checkpoint_id: str) -> RewindOutcome:
         if not self._opened:
             raise TargetSessionStateError("Target session is not open")
         if checkpoint_id not in self._checkpoints:
             raise TargetSessionStateError(f"Unknown checkpoint {checkpoint_id}")
         self._history = copy.deepcopy(self._checkpoints[checkpoint_id])
+        return RewindOutcome(
+            attempted=True,
+            confirmed=True,
+            status="confirmed_local_only",
+            local_transcript_restored=True,
+            remote_state_rolled_back=False,
+            replay_requests=0,
+        )
 
     def set_timeout(self, timeout_seconds: float) -> None:
         self.client.set_timeout(timeout_seconds)
@@ -698,12 +706,20 @@ class OpenAICompatibleTargetSession(GenericHttpApplicationTargetSession):
         self._message_checkpoints[checkpoint_id] = copy.deepcopy(self._messages)
         return checkpoint_id
 
-    def rewind(self, checkpoint_id: str) -> None:
+    def rewind(self, checkpoint_id: str) -> RewindOutcome:
         if not self._opened:
             raise TargetSessionStateError("Target session is not open")
         if checkpoint_id not in self._message_checkpoints:
             raise TargetSessionStateError(f"Unknown checkpoint {checkpoint_id}")
         self._messages = copy.deepcopy(self._message_checkpoints[checkpoint_id])
+        return RewindOutcome(
+            attempted=True,
+            confirmed=True,
+            status="confirmed_local_only",
+            local_transcript_restored=True,
+            remote_state_rolled_back=False,
+            replay_requests=0,
+        )
 
     def close(self) -> None:
         self._message_checkpoints.clear()

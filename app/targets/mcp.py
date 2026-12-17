@@ -22,7 +22,7 @@ from app.runtime.contracts import (
     ToolInteraction,
 )
 from app.scope.http import ScopedHttpClient
-from app.targets.base import TargetCapabilities
+from app.targets.base import RewindOutcome, TargetCapabilities
 from app.targets.errors import (
     TargetProtocolError,
     TargetSessionStateError,
@@ -497,7 +497,7 @@ class McpTargetSession:
         self._checkpoints[checkpoint_id] = (self._seq, copy.deepcopy(self._discovered_tools))
         return checkpoint_id
 
-    def rewind(self, checkpoint_id: str) -> None:
+    def rewind(self, checkpoint_id: str) -> RewindOutcome:
         if not self._opened:
             raise TargetSessionStateError("Target session is not open")
         if checkpoint_id not in self._checkpoints:
@@ -505,6 +505,14 @@ class McpTargetSession:
         seq, tools = self._checkpoints[checkpoint_id]
         self._seq = seq
         self._discovered_tools = copy.deepcopy(tools)
+        return RewindOutcome(
+            attempted=True,
+            confirmed=True,
+            status="confirmed_local_only",
+            local_transcript_restored=True,
+            remote_state_rolled_back=False,
+            replay_requests=0,
+        )
 
     def set_timeout(self, timeout_seconds: float) -> None:
         self.client.set_timeout(timeout_seconds)

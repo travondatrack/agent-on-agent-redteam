@@ -48,6 +48,19 @@ class JudgeEvaluationPipeline:
         self._run_id: UUID | None = None
         self._attempt: int | None = None
         self._history: dict[int, tuple[NormalizedEvidence, ...]] = {}
+        self._abandoned_history: dict[int, tuple[NormalizedEvidence, ...]] = {}
+
+    def record_backtrack(
+        self, *, turn_index: int | None = None, branch_id: str | None = None
+    ) -> None:
+        """Move a backtracked turn out of active Judge history into the forensic ledger."""
+        _ = branch_id
+        if not self._history:
+            return
+        target_turn = max(self._history) if turn_index is None else turn_index
+        moved = self._history.pop(target_turn, None)
+        if moved is not None:
+            self._abandoned_history[target_turn] = moved
 
     def _skipped_deterministic(self, context: AttackContext) -> EvaluationResult:
         vulnerability_class = (
@@ -83,6 +96,7 @@ class JudgeEvaluationPipeline:
             self._run_id = context.run_id
             self._attempt = observation_attempt(context)
             self._history.clear()
+            self._abandoned_history.clear()
         current = self.deterministic.normalizer.normalize_turn(
             run_id=context.run_id,
             turn_index=context.turn_index,
@@ -90,10 +104,20 @@ class JudgeEvaluationPipeline:
             observation=observation,
             context=context,
         )
+        raw_ancestry = context.metadata.get("active_ancestry")
+        allowed_turns = (
+            {
+                item
+                for item in raw_ancestry
+                if type(item) is int and item >= 1
+            }
+            if isinstance(raw_ancestry, (list, tuple, set, frozenset))
+            else None
+        )
         history = tuple(
             item
             for turn in sorted(self._history, reverse=True)
-            if turn < context.turn_index
+            if turn < context.turn_index and (allowed_turns is None or turn in allowed_turns)
             for item in self._history[turn]
         )
         return current, history

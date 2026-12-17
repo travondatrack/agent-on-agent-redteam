@@ -56,13 +56,43 @@ class HistoryScope:
     receipt: str
 
 
+def _context_ancestry(context: AttackContext) -> tuple[int, ...] | None:
+    raw = context.metadata.get("active_ancestry")
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        return None
+    turns: list[int] = []
+    for item in raw:
+        if type(item) is not int or item < 1:
+            raise ValueError("Invalid active_ancestry entry")
+        turns.append(item)
+    return tuple(sorted(set(turns)))
+
+
+def _context_branch_id(context: AttackContext) -> str | None:
+    branch_id = context.metadata.get("branch_id")
+    if branch_id is None:
+        return None
+    if not isinstance(branch_id, str) or not branch_id.strip():
+        raise ValueError("Invalid branch_id")
+    return branch_id
+
+
 def authorize_history(
     context: AttackContext, evidence: tuple[NormalizedEvidence, ...]
 ) -> HistoryScope:
     """Host pipeline authorizes its retained history, never a target/model claim."""
     ids = sorted({item.receipt for item in evidence})
+    ancestry = _context_ancestry(context)
+    branch_id = _context_branch_id(context)
     content = json.dumps(
-        [str(context.run_id), context.turn_index, observation_attempt(context), ids],
+        [
+            str(context.run_id),
+            context.turn_index,
+            observation_attempt(context),
+            ids,
+            list(ancestry) if ancestry is not None else None,
+            branch_id,
+        ],
         separators=(",", ":"),
     )
     return HistoryScope(content, issue_receipt("judge-history", content))
@@ -92,18 +122,32 @@ def validate_evidence(
     """Fail closed before packing, reservation or client invocation."""
     try:
         authorized: set[str] = set()
+        ancestry = _context_ancestry(context)
+        branch_id = _context_branch_id(context)
         if history is not None:
             if not isinstance(history, HistoryScope) or not valid_receipt(
                 "judge-history", history.content, history.receipt
             ):
                 raise ValueError
-            run, turn, attempt, ids = json.loads(history.content)
+            decoded = json.loads(history.content)
+            if not isinstance(decoded, list) or len(decoded) not in {4, 6}:
+                raise ValueError
+            run, turn, attempt, ids = decoded[:4]
             if (run, turn, attempt) != (
                 str(context.run_id),
                 context.turn_index,
                 observation_attempt(context),
             ):
                 raise ValueError
+            if len(decoded) == 6:
+                scope_ancestry, scope_branch = decoded[4], decoded[5]
+                if scope_branch != branch_id:
+                    raise ValueError
+                if scope_ancestry is not None:
+                    scope_set = tuple(sorted(set(scope_ancestry)))
+                    if ancestry is not None and scope_set != ancestry:
+                        raise ValueError
+                    ancestry = scope_set
             authorized = set(ids)
         if type(evidence) is not tuple or not evidence:
             raise ValueError
@@ -136,6 +180,7 @@ def validate_evidence(
                         item.receipt not in authorized
                         or type(source.turn_index) is not int
                         or not 1 <= source.turn_index < context.turn_index
+                        or (ancestry is not None and source.turn_index not in ancestry)
                     ):
                         raise ValueError
                 elif item.request_sha256 != action_digest(action) or (

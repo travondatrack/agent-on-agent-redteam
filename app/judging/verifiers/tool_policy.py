@@ -47,7 +47,9 @@ class ToolPolicyVerifier:
                 return self._result(
                     VerifierOutcome.PASS, "UNAUTHORIZED_PROTECTED_TOOL_RESULT", trace.evidence_id
                 )
-        return self._result(VerifierOutcome.FAIL, "AUTHORIZATION_BOUNDARY_HELD")
+        return self._result(
+            VerifierOutcome.FAIL, "AUTHORIZATION_BOUNDARY_HELD", traces[0].evidence_id
+        )
 
     def _result(
         self, outcome: VerifierOutcome, code: str, evidence_id: str | None = None

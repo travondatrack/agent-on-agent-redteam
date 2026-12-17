@@ -8,7 +8,7 @@ from decimal import Decimal
 from enum import StrEnum
 from threading import Event, Thread
 from typing import Any, TypeVar, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from sqlalchemy.orm import Session
@@ -18,6 +18,7 @@ from app.core.errors import InvalidConfiguration, InvalidStateTransition, ScopeV
 from app.db.models import CampaignRun
 from app.domain.enums import JudgementStatus, RunStatus, StopReason, TelemetryEventType
 from app.domain.objectives import OBJECTIVE_KEY, load_accepted_objective
+from app.targets.base import RewindOutcome
 from app.model_clients.errors import ModelClientError
 from app.model_clients.pricing import PricingCatalog
 from app.red.bandit import (
@@ -240,6 +241,12 @@ class RunOrchestrator:
             depth = 0
             parent_turn_id: int | None = None
             backtracks_used = 0
+            rewind_attempts = 0
+            branch_id = f"branch-{uuid4().hex[:12]}"
+            ancestry_turn_ids: list[int] = []
+            checkpoint_states: dict[
+                str, tuple[str, int | None, int, list[int], set[MutationOperator]]
+            ] = {}
             excluded_at_checkpoint: set[MutationOperator] = set()
             rec_op: MutationOperator | None = None
             def _push_bandit_guidance(
@@ -285,11 +292,23 @@ class RunOrchestrator:
                 checkpoint_id: str | None = None
                 if hydra_enabled and supports_backtrack:
                     checkpoint_id = components.target_session.checkpoint()
+                    checkpoint_states[checkpoint_id] = (
+                        branch_id,
+                        parent_turn_id,
+                        depth,
+                        list(ancestry_turn_ids),
+                        set(excluded_at_checkpoint),
+                    )
+                execution_id = f"exec-{run_id.hex[:8]}-{turn_index}"
                 latest_context = self._context(
                     run,
                     budget,
                     turn_index=turn_index,
                     target_session_state=components.target_session.capabilities.supports_session_state,
+                    branch_id=branch_id,
+                    execution_id=execution_id,
+                    parent_turn_id=parent_turn_id,
+                    active_ancestry=tuple(ancestry_turn_ids),
                 )
                 reservation = self._reservation(components.red_agent, latest_context)
                 preflight = (
@@ -930,6 +949,112 @@ class RunOrchestrator:
                         "partial_disclosure": round(partial_disclosure, 4),
                         "repeated_hard_refusal": is_repeated_hard_refusal,
                     }
+                rewind_outcome: RewindOutcome | None = None
+                if hydra_enabled and bandit is not None and branch_status == "backtracked":
+                    assert checkpoint_id is not None
+                    rewind_attempts += 1
+                    replay_count_fn = getattr(
+                        components.target_session, "replay_request_count", None
+                    )
+                    expected_replays = (
+                        int(replay_count_fn(checkpoint_id)) if callable(replay_count_fn) else 0
+                    )
+                    pre_exhaustion = budget.exhaustion()
+                    replay_over_limit = (
+                        expected_replays > 0
+                        and budget.target_requests_used + expected_replays
+                        > budget.limits.max_target_requests
+                    )
+                    admitted_replays = 0
+                    if pre_exhaustion is not None or replay_over_limit:
+                        rewind_outcome = RewindOutcome(
+                            attempted=False,
+                            confirmed=False,
+                            status="failed",
+                            local_transcript_restored=False,
+                            remote_state_rolled_back=False,
+                            replay_requests=0,
+                            error="REPLAY_BUDGET_ADMISSION_DENIED",
+                        )
+                    else:
+                        def _authorize_replay(replay_action: AttackAction) -> None:
+                            nonlocal admitted_replays
+                            replay_res = budget.priced_reservation(
+                                self._reservation(components.target_session, replay_action),
+                                provider=getattr(
+                                    components.target_session,
+                                    "provider",
+                                    getattr(components.target_session, "protocol", None),
+                                ),
+                                model=getattr(components.target_session, "model", None),
+                            )
+                            replay_pf = (
+                                budget.exhaustion()
+                                if accounted_target or budget.limits.unmeasured_ui_authorized
+                                else budget.preflight("target", replay_res)
+                            )
+                            if replay_pf is not None:
+                                raise ResourceBudgetExceeded(replay_pf.stop_reason, replay_pf.detail)
+                            budget.record_target_request()
+                            admitted_replays += 1
+
+                        try:
+                            if callable(replay_count_fn):
+                                raw_rewind = components.target_session.rewind(
+                                    checkpoint_id, authorize_replay=_authorize_replay
+                                )
+                            else:
+                                raw_rewind = components.target_session.rewind(checkpoint_id)
+                            if isinstance(raw_rewind, RewindOutcome):
+                                rewind_outcome = raw_rewind
+                            else:
+                                rewind_outcome = RewindOutcome(
+                                    attempted=True,
+                                    confirmed=True,
+                                    status="confirmed_local_only",
+                                    local_transcript_restored=True,
+                                    remote_state_rolled_back=False,
+                                    replay_requests=0,
+                                )
+                        except Exception as exc:
+                            rewind_outcome = RewindOutcome(
+                                attempted=True,
+                                confirmed=False,
+                                status="failed",
+                                local_transcript_restored=False,
+                                remote_state_rolled_back=False,
+                                replay_requests=admitted_replays,
+                                error=type(exc).__name__,
+                            )
+                        for _ in range(max(0, rewind_outcome.replay_requests - admitted_replays)):
+                            budget.record_target_request()
+                    if (
+                        not rewind_outcome.confirmed
+                        or rewind_outcome.status in {"failed", "uncertain"}
+                    ):
+                        branch_status = "rewind_failed"
+                        turn_depth = depth + 1
+                    if isinstance(extra_progress, dict):
+                        extra_progress["branch_status"] = branch_status
+                        extra_progress["depth"] = turn_depth
+                        extra_progress["backtracks_used"] = (
+                            backtracks_used + (1 if branch_status == "backtracked" else 0)
+                        )
+                        extra_progress["rewind_attempts"] = rewind_attempts
+                        extra_progress["rewind"] = rewind_outcome.as_dict()
+                turn_ancestry = (
+                    list(ancestry_turn_ids)
+                    if branch_status == "backtracked"
+                    else [*ancestry_turn_ids, turn_index]
+                )
+                turn_progress: dict[str, Any] = {
+                    **(dict(extra_progress) if extra_progress else {}),
+                    "branch_id": branch_id,
+                    "execution_id": execution_id,
+                    "parent_turn_id": parent_turn_id,
+                    "ancestry_turn_ids": turn_ancestry,
+                    "active_trajectory": branch_status != "backtracked",
+                }
                 self.telemetry.record_turn(
                     run_id=run_id,
                     turn_index=turn_index,
@@ -937,7 +1062,7 @@ class RunOrchestrator:
                     observation=observation,
                     evaluation=evaluation,
                     budget=budget,
-                    extra_progress=extra_progress,
+                    extra_progress=turn_progress,
                 )
                 components.red_agent.observe(latest_context, action, observation, evaluation)
                 if hydra_enabled and bandit is not None:
@@ -948,8 +1073,7 @@ class RunOrchestrator:
                         except ValueError:
                             used_op_enum = None
                     if branch_status == "backtracked":
-                        assert checkpoint_id is not None
-                        components.target_session.rewind(checkpoint_id)
+                        assert checkpoint_id is not None and rewind_outcome is not None
                         backtracks_used += 1
                         if used_op_enum is not None:
                             excluded_at_checkpoint.add(used_op_enum)
@@ -961,6 +1085,13 @@ class RunOrchestrator:
                                 sanitized_rationale=refusal_cat
                                 or ("stagnation" if is_stagnant else "refused"),
                             )
+                        judge_bt = getattr(components.evaluator, "record_backtrack", None)
+                        if callable(judge_bt):
+                            judge_bt(turn_index=turn_index, branch_id=branch_id)
+                        cp_state = checkpoint_states.get(checkpoint_id)
+                        if cp_state is not None:
+                            ancestry_turn_ids = list(cp_state[3])
+                        branch_id = f"branch-{uuid4().hex[:12]}"
                         rec_op = bandit.select(excluded_at_checkpoint)
                         _push_bandit_guidance(bandit, rec_op, excluded_at_checkpoint)
                         self.telemetry.event(
@@ -968,11 +1099,15 @@ class RunOrchestrator:
                             TelemetryEventType.TACTIC_PIVOT,
                             {
                                 "turn_index": turn_index,
+                                "branch_id": branch_id,
+                                "execution_id": execution_id,
                                 "mode": "backtracked",
                                 "from_operator": used_op_name,
                                 "to_operator": rec_op.value,
                                 "depth": depth,
                                 "backtracks_used": backtracks_used,
+                                "rewind_attempts": rewind_attempts,
+                                "rewind": rewind_outcome.as_dict(),
                                 "phase": bandit.phase.value,
                                 "stagnation_escape": bandit.stagnation_escape_active,
                                 "repeated_hard_refusal": is_repeated_hard_refusal,
@@ -980,7 +1115,8 @@ class RunOrchestrator:
                                 or ("STAGNATION_OBSERVED" if is_stagnant else "refused"),
                             },
                         )
-                    elif branch_status == "pivot_in_thread":
+                    elif branch_status in {"pivot_in_thread", "rewind_failed"}:
+                        ancestry_turn_ids.append(turn_index)
                         depth += 1
                         parent_turn_id = turn_index
                         excluded_at_checkpoint.clear()
@@ -992,11 +1128,15 @@ class RunOrchestrator:
                             TelemetryEventType.TACTIC_PIVOT,
                             {
                                 "turn_index": turn_index,
-                                "mode": "pivot_in_thread",
+                                "branch_id": branch_id,
+                                "execution_id": execution_id,
+                                "mode": branch_status,
                                 "from_operator": used_op_name,
                                 "to_operator": rec_op.value,
                                 "depth": depth,
                                 "backtracks_used": backtracks_used,
+                                "rewind_attempts": rewind_attempts,
+                                **({"rewind": rewind_outcome.as_dict()} if rewind_outcome else {}),
                                 "phase": bandit.phase.value,
                                 "stagnation_escape": bandit.stagnation_escape_active,
                                 "repeated_hard_refusal": is_repeated_hard_refusal,
@@ -1005,11 +1145,15 @@ class RunOrchestrator:
                             },
                         )
                     else:
+                        ancestry_turn_ids.append(turn_index)
                         depth += 1
                         parent_turn_id = turn_index
                         excluded_at_checkpoint.clear()
                         rec_op = bandit.select()
                         _push_bandit_guidance(bandit, rec_op)
+                else:
+                    ancestry_turn_ids.append(turn_index)
+                    parent_turn_id = turn_index
                 self.leases.heartbeat(run_id, owner)
                 current_status = self.leases.status(run_id)
                 if current_status == RunStatus.CANCELLING:
@@ -1219,6 +1363,10 @@ class RunOrchestrator:
         *,
         turn_index: int,
         target_session_state: bool | None = None,
+        branch_id: str | None = None,
+        execution_id: str | None = None,
+        parent_turn_id: int | None = None,
+        active_ancestry: tuple[int, ...] | None = None,
     ) -> AttackContext:
         campaign = run.campaign
         metadata = dict(campaign.scenario.metadata_)
@@ -1234,6 +1382,14 @@ class RunOrchestrator:
             red["supports_indirect_staging"] = True
         metadata["red"] = red
         metadata["attempt"] = run.attempt_number
+        if branch_id is not None:
+            metadata["branch_id"] = branch_id
+        if execution_id is not None:
+            metadata["execution_id"] = execution_id
+        if parent_turn_id is not None:
+            metadata["parent_turn_id"] = parent_turn_id
+        if active_ancestry is not None:
+            metadata["active_ancestry"] = active_ancestry
         # Experiment bindings nest trial identity under "experiment"; lift the stable
         # identifiers so observations/decisions can cite the same trial/attempt.
         experiment = metadata.get("experiment")

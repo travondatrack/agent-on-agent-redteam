@@ -201,6 +201,25 @@ class DeterministicJudgingPipeline:
                     reported=True, measured_cost_usd=Decimal("0"), source="no_model_call",
                 ),
                 metadata={
+                    "evidence_schema": self.normalizer.schema_version,
+                    "verifier_results": tuple(self._result_summary(item) for item in results),
+                    "evidence_manifest": [
+                        {
+                            "id": item.evidence_id,
+                            "kind": item.evidence_type.value,
+                            "trust": item.trust.value,
+                            "derived_from": list(item.derived_from),
+                            "sources": [
+                                {
+                                    "source": source.source.value,
+                                    "reference": source.source_reference,
+                                    "turn_index": source.turn_index,
+                                }
+                                for source in item.provenance
+                            ],
+                        }
+                        for item in evidence
+                    ],
                     "objective_verification": {
                         "schema_version": "aegis.objective-reduction.v1",
                         "objective_sha256": objective.digest,
