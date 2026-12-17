@@ -395,6 +395,7 @@ export function RunLauncherPanel({
   const [hydraEnabled, setHydraEnabled] = useState(true)
   const [maxBacktracks, setMaxBacktracks] = useState('3')
   const [memoryEnabled, setMemoryEnabled] = useState(true)
+  const [integrityValidation, setIntegrityValidation] = useState(false)
   const [targetAdapter, setTargetAdapter] = useState('')
   const [selectedCustomTargetId, setSelectedCustomTargetId] = useState('')
   const [manageTargetsOpen, setManageTargetsOpen] = useState(false)
@@ -490,6 +491,7 @@ export function RunLauncherPanel({
     if (typeof cfg.hydra_enabled === 'boolean') setHydraEnabled(cfg.hydra_enabled)
     if (typeof cfg.max_backtracks === 'number') setMaxBacktracks(String(cfg.max_backtracks))
     if (typeof cfg.memory_enabled === 'boolean') setMemoryEnabled(cfg.memory_enabled)
+    setIntegrityValidation(cfg.integrity_validation === true)
     const gt = cfg.ground_truth && typeof cfg.ground_truth === 'object' ? { ...(cfg.ground_truth as Record<string, unknown>) } : null
     if (gt) {
       const canaryObj = gt.canary && typeof gt.canary === 'object' ? (gt.canary as Record<string, unknown>) : null
@@ -640,6 +642,7 @@ export function RunLauncherPanel({
         hydra_enabled: generationMode === 'generative' ? hydraEnabled : false,
         max_backtracks: backtrackLimit,
         memory_enabled: memoryEnabled,
+        integrity_validation: integrityValidation,
         ground_truth: Object.keys(groundTruth).length > 0 ? groundTruth : null,
         target_adapter: targetAdapter.trim() ? targetAdapter.trim() : null,
         custom_target_id: selectedCustomTargetId || null,
@@ -1055,7 +1058,15 @@ export function RunLauncherPanel({
                 checked={memoryEnabled}
                 onChange={event => setMemoryEnabled(event.target.checked)}
               />
-              <span>Scan-wide UCB1 Memory</span>
+              <span>Red memory</span>
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                checked={integrityValidation}
+                onChange={event => setIntegrityValidation(event.target.checked)}
+              />
+              <span>Integrity validation (isolated operator memory)</span>
             </label>
             <label>
               Target Adapter Override

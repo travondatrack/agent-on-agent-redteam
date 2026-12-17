@@ -8,12 +8,14 @@ from uuid import UUID
 
 from pydantic import ValidationError
 
+from app.domain.enums import JudgementStatus
 from app.domain.state_machine import ACTIVE_RUN_STATES, TERMINAL_RUN_STATES
 from app.metrics.adaptation import estimate_run_token_savings
 from app.metrics.diversity import operator_entropy, semantic_diversity
 from app.metrics.models import TurnSample
 from app.metrics.statistics import distribution
 from app.red.feedback import classify_refusal_summary, sanitize_diagnostic_text
+from app.runtime.outcomes import outcome_kind
 from app.services.resource_projection import budget_breakdown
 from app.surface.coverage import coverage_report
 from web.contracts import (
@@ -156,10 +158,26 @@ def summary(key: str, title: str, source: str, record: Record) -> RunRead:
     terminal = (
         True if status in TERMINAL_RUN_STATES else False if status in ACTIVE_RUN_STATES else None
     )
-    verdict = (
-        code(judgment.get("status")) if terminal and judgment.get("pending") is not True else None
-    )
+    verdict = code(judgment.get("status")) if judgment.get("pending") is not True else None
     verified = judgment.get("verified_success")
+    assessment = None
+    if verdict in JudgementStatus:
+        evaluation = mapping(judgment.get("evaluation"))
+        assessment = outcome_kind(
+            JudgementStatus(verdict),
+            verified is True,
+            {**evaluation, "reason_codes": judgment.get("reason_codes") or ()},
+        )
+        if (
+            assessment == "inconclusive"
+            and verdict == JudgementStatus.SUCCESS
+            and verified is False
+            and not evaluation.get("outcome_contract")
+            and run.get("stop_reason") == "OBJECTIVE_ASSESSED"
+        ):
+            assessment = "semantic_success"
+    elif terminal:
+        assessment = "unavailable"
     config = mapping(record.get("configuration"))
     turns = records(record.get("turns"))
     transcript_turns = records(mapping(record.get("transcript")).get("turns"))
@@ -217,6 +235,7 @@ def summary(key: str, title: str, source: str, record: Record) -> RunRead:
         duration_seconds=numeric(metrics.get("elapsed_seconds")),
         verdict=verdict,
         verified_success=verified if verdict and isinstance(verified, bool) else None,
+        assessment_outcome=assessment,
         red_tokens=component_token(metrics, "red_agent", "total_tokens"),
         judge_tokens=component_token(metrics, "evaluation", "total_tokens"),
         generation_mode=code(config.get("generation_mode")),
@@ -636,7 +655,7 @@ def configuration_view(data: Any) -> Record:
         "dedup_threshold max_backtracks",
         "model model_profile budget_policy budget_scope adapter max_cost_usd "
         "generation_mode feedback_mode adjudication_mode",
-        "generative_review hydra_enabled memory_enabled",
+        "generative_review hydra_enabled memory_enabled integrity_validation",
     )
     configuration["judge"] = project(
         mapping(data).get("judge"),

@@ -38,7 +38,7 @@ from web.projection import (
 
 DEMO_TITLES = ("Shipping notice review", "Archive consistency check", "Pending notice review")
 RECORD_ERRORS = (OSError, ValueError, TypeError, KeyError, ValidationError, SQLAlchemyError)
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 
 
 def _decode_cache_key(raw_key: str) -> tuple[str, str] | None:
@@ -277,6 +277,9 @@ class History:
                 "feedback_mode": red_config.get("feedback_mode"),
                 "hydra_enabled": red_config.get("hydra_enabled"),
                 "max_backtracks": red_config.get("max_backtracks"),
+                "integrity_validation": campaign.red_agent_profile.get(
+                    "integrity_validation", False
+                ),
                 "memory_enabled": (
                     red_config.get("memory_enabled")
                     if "memory_enabled" in red_config
@@ -392,6 +395,7 @@ class History:
                     "campaign_id": str(run_row.campaign_id),
                     "status": judgement_row.status.value,
                     "verified_success": judgement_row.verified_success,
+                    "reason_codes": judgement_row.reason_codes,
                     "pending": False,
                 }
             metrics = dict(run_row.metrics or {})

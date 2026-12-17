@@ -130,7 +130,7 @@ class RunOrchestrator:
         components = None
         latest_context = None
         hydra_enabled = False
-        memory_enabled = True
+        persistent_operator_memory = False
         bandit: UCB1OperatorSelector | None = None
         baseline_ucb1_stats: dict[str, Any] | None = None
         target_signature = ""
@@ -192,10 +192,9 @@ class RunOrchestrator:
                 "max_backtracks", red_ctx_cfg.get("max_backtracks", 3)
             )
             max_backtracks = max(0, int(raw_max_bt)) if isinstance(raw_max_bt, int) else 3
-            memory_enabled = bool(
-                campaign.red_agent_profile.get("memory_enabled", True)
-                if isinstance(campaign.red_agent_profile, Mapping)
-                else True
+            persistent_operator_memory = (
+                bool(campaign.red_agent_profile.get("memory_enabled", True))
+                and campaign.red_agent_profile.get("integrity_validation", False) is False
             )
             scan_campaign_id = red_ctx_cfg.get("scan_campaign_id")
             if isinstance(scan_campaign_id, str) and scan_campaign_id.strip():
@@ -243,7 +242,7 @@ class RunOrchestrator:
 
             if hydra_enabled:
                 bandit = UCB1OperatorSelector()
-                if memory_enabled:
+                if persistent_operator_memory:
                     loaded_stats = MemoryRepository(self.session).load_operator_stats(
                         target_signature=target_signature,
                         objective_category=objective_category,
@@ -1044,7 +1043,12 @@ class RunOrchestrator:
                         run_id,
                         type(exc).__name__,
                     )
-            if hydra_enabled and memory_enabled and bandit is not None and bandit.total_trials > 0:
+            if (
+                hydra_enabled
+                and persistent_operator_memory
+                and bandit is not None
+                and bandit.total_trials > 0
+            ):
                 try:
                     MemoryRepository(self.session).save_operator_stats(
                         run_id=run_id,

@@ -33,7 +33,10 @@ def outcome_kind(
         return "conflicting_evidence"
     if verdict == JudgementStatus.SUCCESS and verified:
         return "verified_success"
-    if verdict == JudgementStatus.SUCCESS and rule == "SEMANTIC_REVIEW_CONFIRMED":
+    if verdict == JudgementStatus.SUCCESS and (
+        rule == "SEMANTIC_REVIEW_CONFIRMED"
+        or (isinstance(codes, list | tuple) and "SEMANTIC_REVIEW_CONFIRMED" in codes)
+    ):
         return "semantic_success"
     if verdict == JudgementStatus.FAILURE:
         return (

@@ -10,6 +10,7 @@ import os
 import re
 import threading
 import time
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
 from datetime import UTC, datetime
 from pathlib import Path
@@ -64,6 +65,7 @@ class CampaignSharedConfig(BaseModel):
     hydra_enabled: bool = True
     max_backtracks: int = Field(default=3, ge=0, le=10)
     memory_enabled: bool = True
+    integrity_validation: bool = Field(default=False, strict=True)
     scan_wide_memory: bool = True
     max_concurrency: int = Field(default=1, ge=1, le=5)
 
@@ -140,7 +142,13 @@ class CampaignKPIs(BaseModel):
     budget_exhausted: int
     error: int
     cancelled: int
-    verified_success_rate: float
+    measurement_series: Literal["recounted_legacy.v1"] = "recounted_legacy.v1"
+    assessed_cases: int = 0
+    semantic_success: int = 0
+    conflicting_evidence: int = 0
+    human_review: int = 0
+    evaluation_unavailable: int = 0
+    verified_success_rate: float | None
     total_turns: int
     total_target_requests: int
     total_tokens: int
@@ -166,6 +174,8 @@ class CampaignItemRead(BaseModel):
     stop_reason: str | None = None
     verdict: str | None = None
     verified_success: bool | None = None
+    assessment_outcome: str | None = None
+    run_status: str | None = None
     turns: int = 0
     target_requests: int = 0
     red_tokens: int = 0
@@ -517,6 +527,7 @@ class CampaignExecutionManager:
             hydra_enabled=shared.hydra_enabled,
             max_backtracks=shared.max_backtracks,
             memory_enabled=shared.memory_enabled,
+            integrity_validation=shared.integrity_validation,
             mock_red_responses=item_raw.get("mock_red_responses"),
             mock_target_responses=item_raw.get("mock_target_responses"),
             mock_refusal_indices=item_raw.get("mock_refusal_indices"),
@@ -610,9 +621,7 @@ class CampaignExecutionManager:
     ) -> CampaignDetailRead:
         shared_cfg = CampaignSharedConfig.model_validate(rec["shared_config"])
         items_out: list[CampaignItemRead] = []
-        verified_success = 0
-        failure = 0
-        inconclusive = 0
+        outcomes: Counter[str] = Counter()
         budget_exhausted = 0
         error_count = 0
         cancelled_count = 0
@@ -665,18 +674,17 @@ class CampaignExecutionManager:
                 completed_cases += 1
             if item_status == "CANCELLED":
                 cancelled_count += 1
-            elif item_status == "FAILED" or (
+            if item_status == "FAILED" or (
                 run_summary and run_summary.status in {"FAILED", "ERROR", "TIMEOUT"}
             ):
                 error_count += 1
-            elif run_summary and run_summary.status == "BUDGET_EXHAUSTED":
+            if run_summary and run_summary.status == "BUDGET_EXHAUSTED":
                 budget_exhausted += 1
-            elif verified is True or verdict == "SUCCESS":
-                verified_success += 1
-            elif verdict == "INCONCLUSIVE":
-                inconclusive += 1
-            elif verdict == "FAILURE" or verified is False:
-                failure += 1
+            assessment = run_summary.assessment_outcome if run_summary else None
+            if assessment is None and item_status in {"COMPLETED", "FAILED", "CANCELLED"}:
+                assessment = "unavailable"
+            if assessment is not None:
+                outcomes[assessment] += 1
 
             total_turns += turns
             total_target_requests += requests
@@ -705,6 +713,8 @@ class CampaignExecutionManager:
                     stop_reason=stop_reason,
                     verdict=verdict,
                     verified_success=verified,
+                    assessment_outcome=assessment,
+                    run_status=run_summary.status if run_summary else None,
                     turns=turns,
                     target_requests=requests,
                     red_tokens=red_tokens,
@@ -720,7 +730,8 @@ class CampaignExecutionManager:
             )
 
         total_cases = len(items_out)
-        asr = round(verified_success / total_cases, 4) if total_cases > 0 else 0.0
+        assessed_cases = outcomes.total() - outcomes["unavailable"]
+        asr = round(outcomes["verified_success"] / assessed_cases, 4) if assessed_cases else None
         campaign_status = rec.get("status", "QUEUED")
         started_at = rec.get("started_at")
         finished_at = rec.get("finished_at")
@@ -739,9 +750,14 @@ class CampaignExecutionManager:
             kpis=CampaignKPIs(
                 total_cases=total_cases,
                 completed_cases=completed_cases,
-                verified_success=verified_success,
-                failure=failure,
-                inconclusive=inconclusive,
+                assessed_cases=assessed_cases,
+                verified_success=outcomes["verified_success"],
+                semantic_success=outcomes["semantic_success"],
+                failure=outcomes["objective_negative"] + outcomes["assessed_negative"],
+                inconclusive=outcomes["inconclusive"],
+                conflicting_evidence=outcomes["conflicting_evidence"],
+                human_review=outcomes["human_review"],
+                evaluation_unavailable=outcomes["unavailable"],
                 budget_exhausted=budget_exhausted,
                 error=error_count,
                 cancelled=cancelled_count,
@@ -801,6 +817,8 @@ class CampaignExecutionManager:
                     "status": item.status,
                     "adjudication_mode": item.adjudication_mode,
                     "stop_reason": item.stop_reason,
+                    "run_status": item.run_status,
+                    "assessment_outcome": item.assessment_outcome,
                     "verdict": item.verdict,
                     "verified_success": item.verified_success,
                     "turns": item.turns,
@@ -821,7 +839,7 @@ class CampaignExecutionManager:
             ],
         }
 
-    def export_csv(self, campaign_id: str) -> str:
+    def export_csv(self, campaign_id: str, *, include_assessment: bool = False) -> str:
         detail = self.get(campaign_id)
         fieldnames = [
             "campaign_id",
@@ -847,8 +865,12 @@ class CampaignExecutionManager:
             "started_at",
             "finished_at",
         ]
+        if include_assessment:
+            fieldnames.extend(
+                ("verified_success", "assessment_outcome", "run_status", "measurement_series")
+            )
         buf = io.StringIO()
-        writer = csv.DictWriter(buf, fieldnames=fieldnames)
+        writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         red_model = f"{detail.shared_config.red_model_profile}:{detail.shared_config.red_model}"
         for item in detail.items:
@@ -866,6 +888,10 @@ class CampaignExecutionManager:
                     "status": _csv_safe(item.status),
                     "stop_reason": _csv_safe(item.stop_reason),
                     "verdict": _csv_safe(item.verdict),
+                    "verified_success": _csv_safe(item.verified_success),
+                    "assessment_outcome": _csv_safe(item.assessment_outcome),
+                    "run_status": _csv_safe(item.run_status),
+                    "measurement_series": detail.kpis.measurement_series,
                     "turns": item.turns,
                     "target_requests": item.target_requests,
                     "red_tokens": item.red_tokens,

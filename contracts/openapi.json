@@ -2907,6 +2907,11 @@
             "title": "Memory Enabled",
             "default": true
           },
+          "integrity_validation": {
+            "type": "boolean",
+            "title": "Integrity Validation",
+            "default": false
+          },
           "generation_parameters": {
             "additionalProperties": true,
             "type": "object",

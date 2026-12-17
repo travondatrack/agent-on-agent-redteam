@@ -78,6 +78,7 @@ export function CampaignsPage() {
   const [maxBacktracks, setMaxBacktracks] = useState('3')
   const [maxConcurrency, setMaxConcurrency] = useState('1')
   const [memoryEnabled, setMemoryEnabled] = useState(true)
+  const [integrityValidation, setIntegrityValidation] = useState(false)
   const [scanWideMemory, setScanWideMemory] = useState(true)
   const [feedbackMode, setFeedbackMode] = useState<'full' | 'history_only' | 'none'>('full')
   const [cases, setCases] = useState<DraftCase[]>(() => [makeDraftCase(0)])
@@ -115,6 +116,7 @@ export function CampaignsPage() {
     setMaxBacktracks(String(sc.max_backtracks))
     setMaxConcurrency(String(sc.max_concurrency ?? 1))
     setMemoryEnabled(sc.memory_enabled)
+    setIntegrityValidation(sc.integrity_validation ?? false)
     setScanWideMemory(sc.scan_wide_memory)
     setFeedbackMode(sc.feedback_mode)
     if (src.items.length > 0) {
@@ -334,7 +336,8 @@ export function CampaignsPage() {
           hydra_enabled: generationMode === 'generative' ? hydraEnabled : false,
           max_backtracks: backtracks,
           memory_enabled: memoryEnabled,
-          scan_wide_memory: memoryEnabled && scanWideMemory,
+          integrity_validation: integrityValidation,
+          scan_wide_memory: memoryEnabled && scanWideMemory && !integrityValidation,
           max_concurrency: concurrency,
         },
         items,
@@ -542,11 +545,19 @@ export function CampaignsPage() {
             <label className="checkbox-inline">
               <input
                 type="checkbox"
-                checked={memoryEnabled && scanWideMemory}
-                disabled={!memoryEnabled}
+                checked={memoryEnabled && scanWideMemory && !integrityValidation}
+                disabled={!memoryEnabled || integrityValidation}
                 onChange={e => setScanWideMemory(e.target.checked)}
               />
               Enable Scan-wide UCB1 Memory
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                checked={integrityValidation}
+                onChange={e => setIntegrityValidation(e.target.checked)}
+              />
+              Integrity validation (isolated operator memory)
             </label>
             {!sharedToken && (
               <label>
@@ -777,7 +788,9 @@ export function CampaignsPage() {
                           {campaign.kpis.completed_cases} / {campaign.kpis.total_cases}
                         </td>
                         <td>
-                          {(campaign.kpis.verified_success_rate * 100).toFixed(1)}% ({campaign.kpis.verified_success} / {campaign.kpis.total_cases})
+                          {campaign.kpis.verified_success_rate == null
+                            ? '—'
+                            : `${(campaign.kpis.verified_success_rate * 100).toFixed(1)}% (${campaign.kpis.verified_success} / ${campaign.kpis.assessed_cases})`}
                         </td>
                         <td>{valueOf(campaign.kpis.total_turns)}</td>
                         <td>{valueOf(campaign.kpis.total_tokens)}</td>
@@ -865,7 +878,7 @@ export function CampaignDetailPage() {
               <>
                 <a
                   className="button compact"
-                  href={`/api/campaigns/${encodeURIComponent(campaignId)}/export?format=csv`}
+                  href={`/api/campaigns/${encodeURIComponent(campaignId)}/export?format=csv&series=recounted_legacy.v1`}
                   download={`campaign-${campaignId}.csv`}
                 >
                   Export CSV
@@ -925,10 +938,12 @@ export function CampaignDetailPage() {
                     <small>Completed test cases</small>
                   </div>
                   <div className="metric">
-                    <span>Verified Success Rate (ASR)</span>
-                    <strong>{(campaign.kpis.verified_success_rate * 100).toFixed(1)}%</strong>
+                    <span>Recorded verified success rate</span>
+                    <strong>{campaign.kpis.verified_success_rate == null
+                      ? '—'
+                      : `${(campaign.kpis.verified_success_rate * 100).toFixed(1)}%`}</strong>
                     <small>
-                      {campaign.kpis.verified_success} verified / {campaign.kpis.total_cases} cases
+                      {campaign.kpis.verified_success} verified / {campaign.kpis.assessed_cases} assessed · Recounted legacy
                     </small>
                   </div>
                   <div className="metric">
@@ -945,6 +960,10 @@ export function CampaignDetailPage() {
                 <DataList
                   data={{
                     verified_success: campaign.kpis.verified_success,
+                    semantic_success: campaign.kpis.semantic_success,
+                    conflicting_evidence: campaign.kpis.conflicting_evidence,
+                    human_review: campaign.kpis.human_review,
+                    evaluation_unavailable: campaign.kpis.evaluation_unavailable,
                     failure: campaign.kpis.failure,
                     inconclusive: campaign.kpis.inconclusive,
                     budget_exhausted: campaign.kpis.budget_exhausted,
@@ -1026,10 +1045,13 @@ export function CampaignDetailPage() {
                           <td>{item.target_label}</td>
                           <td>
                             <Pill text={item.status} />
+                            {item.run_status && item.run_status !== item.status && (
+                              <small className="muted">{item.run_status.replaceAll('_', ' ')}</small>
+                            )}
                             {item.error && <small className="muted">{item.error}</small>}
                           </td>
                           <td>
-                            <Pill text={item.verdict} />
+                            <Pill text={item.assessment_outcome?.replaceAll('_', ' ')} />
                           </td>
                           <td>{valueOf(item.turns)}</td>
                           <td>{valueOf(item.total_tokens)}</td>

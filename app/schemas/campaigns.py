@@ -28,6 +28,7 @@ class RedAgentProfile(ApiModel):
     model: str = Field(default="deterministic-red-agent", min_length=1)
     strategy_set: list[str] = Field(default_factory=list)
     memory_enabled: bool = True
+    integrity_validation: bool = Field(default=False, strict=True)
     generation_parameters: JsonObject = Field(default_factory=dict)
     config: JsonObject = Field(default_factory=dict)
 

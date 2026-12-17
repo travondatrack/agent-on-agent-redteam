@@ -631,6 +631,7 @@ class LocalRunner:
                             model=spec.model,
                             strategy_set=spec.strategy_set,
                             memory_enabled=spec.memory_enabled,
+                            integrity_validation=spec.integrity_validation,
                             generation_parameters=spec.red_generation_parameters,
                             config=spec.red_runtime_config,
                         ),

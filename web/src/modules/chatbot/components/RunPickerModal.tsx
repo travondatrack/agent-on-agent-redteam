@@ -223,8 +223,10 @@ export function RunPickerModal({
                     <span className={styles.runPickerTitle}>{camp.name}</span>
                     <span className={styles.runPickerSub}>
                       {camp.id.slice(0, 8)} · {camp.status} · {camp.kpis.completed_cases}/
-                      {camp.kpis.total_cases} cases · ASR{' '}
-                      {(camp.kpis.verified_success_rate * 100).toFixed(1)}%
+                      {camp.kpis.total_cases} cases · Verified{' '}
+                      {camp.kpis.verified_success_rate == null
+                        ? '—'
+                        : `${(camp.kpis.verified_success_rate * 100).toFixed(1)}%`}
                     </span>
                   </div>
                   <Layers size={16} style={{ color: 'var(--accent-text)', flexShrink: 0 }} aria-hidden="true" />

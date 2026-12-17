@@ -43,6 +43,7 @@ export type WebRunStartRequest = {
   hydra_enabled?: boolean
   max_backtracks?: number
   memory_enabled?: boolean
+  integrity_validation?: boolean
   ground_truth?: Record<string, unknown> | null
   target_adapter?: string | null
   custom_target_id?: string | null
@@ -386,6 +387,7 @@ export type CampaignSharedConfig = {
   hydra_enabled: boolean
   max_backtracks: number
   memory_enabled: boolean
+  integrity_validation?: boolean
   scan_wide_memory: boolean
   max_concurrency?: number
 }
@@ -407,15 +409,21 @@ export type CampaignCreateRequest = {
   items: CampaignItemCreate[]
 }
 export type CampaignKPIs = {
+  measurement_series: 'recounted_legacy.v1'
   total_cases: number
   completed_cases: number
+  assessed_cases: number
   verified_success: number
+  semantic_success: number
+  conflicting_evidence: number
+  human_review: number
+  evaluation_unavailable: number
   failure: number
   inconclusive: number
   budget_exhausted: number
   error: number
   cancelled: number
-  verified_success_rate: number
+  verified_success_rate: number | null
   total_turns: number
   total_target_requests: number
   total_tokens: number
@@ -439,6 +447,8 @@ export type CampaignItemRead = {
   stop_reason?: string | null
   verdict?: string | null
   verified_success?: boolean | null
+  assessment_outcome?: string | null
+  run_status?: string | null
   turns: number
   target_requests: number
   red_tokens?: number

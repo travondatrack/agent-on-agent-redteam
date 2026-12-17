@@ -77,6 +77,7 @@ class SessionRead(BaseModel):
 
 
 class RunRead(BaseModel):
+    assessment_outcome: str | None = None
     key: str
     id: str
     campaign_id: str | None
@@ -248,6 +249,7 @@ class WebRunStartRequest(BaseModel):
     hydra_enabled: bool = True
     max_backtracks: int = Field(default=3, ge=0, le=10)
     memory_enabled: bool = True
+    integrity_validation: bool = Field(default=False, strict=True)
     ground_truth: dict[str, Any] | None = None
     target_adapter: AdapterKind | None = None
     custom_target_id: str | None = Field(default=None, max_length=64)

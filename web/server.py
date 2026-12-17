@@ -387,12 +387,13 @@ def create_workbench(
     def export_campaign(
         campaign_id: str,
         format: Annotated[Literal["csv", "json"], Query()] = "json",
+        series: Annotated[Literal["recounted_legacy.v1"] | None, Query()] = None,
     ):
         safe_id = (
             "".join(ch for ch in campaign_id if ch.isalnum() or ch in {"-", "_"}) or "campaign"
         )
         if format == "csv":
-            csv_body = campaigns.export_csv(campaign_id)
+            csv_body = campaigns.export_csv(campaign_id, include_assessment=series is not None)
             return Response(
                 content=csv_body,
                 media_type="text/csv; charset=utf-8",

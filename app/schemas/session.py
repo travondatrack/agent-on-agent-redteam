@@ -113,6 +113,7 @@ class Preferences(BaseModel):
     timeout_seconds: int = Field(default=900, ge=1, le=86_400, strict=True)
     request_timeout_seconds: float = Field(default=30, gt=0, le=600, allow_inf_nan=False)
     memory_enabled: bool = True
+    integrity_validation: bool = Field(default=False, strict=True)
     strategy_set: list[str] = Field(default_factory=list)
     generation_mode: Literal["tool_loop", "generative"] = "tool_loop"
     dedup_threshold: float | None = Field(
