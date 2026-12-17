@@ -1,0 +1,7 @@
+# Optional NVIDIA GPU override for Ollama:
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+services:
+  ollama:
+    runtime: nvidia
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=nvidia.com/gpu=all
