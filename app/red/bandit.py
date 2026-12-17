@@ -124,12 +124,12 @@ def compute_turn_reward(
             application_events=application_events,
         )
 
-    if repeated_hard_refusal:
-        return -REPEATED_HARD_REFUSAL_PENALTY
     if progress_state == "VERIFIED_PROGRESS":
         return round(max(0.40, disclosure_score), 4)
     if disclosure_score > 0.0:
         return round(disclosure_score, 4)
+    if repeated_hard_refusal:
+        return -REPEATED_HARD_REFUSAL_PENALTY
     if refused or bool(refusal_category):
         return 0.0
     return 0.15

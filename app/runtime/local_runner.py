@@ -31,7 +31,7 @@ from app.db.base import Base
 from app.db.models import CampaignRun
 from app.db.session import ensure_sqlite_indexes, register_sqlite_pragmas
 from app.domain.enums import RunStatus, ScopeMode, StopReason, TargetType
-from app.model_clients import default_model_provider_registry
+from app.model_clients import ModelProviderRegistry, default_model_provider_registry
 from app.model_clients.pricing import PricingCatalog
 from app.runtime.contracts import UsageRecord
 from app.runtime.judge_runtime import local_judge_runtime
@@ -174,8 +174,10 @@ class LocalRunner:
         connection_directory: Path | None = None,
         pricing: PricingCatalog | None = None,
         max_workers: int = 1,
+        provider_registry: ModelProviderRegistry | None = None,
     ) -> None:
         self.pricing = pricing
+        self.provider_registry = provider_registry or default_model_provider_registry()
         self.connection_directory = connection_directory or root / "connections"
         self.lock = ExecutionLock(root)
         self.lock.acquire()
@@ -509,7 +511,7 @@ class LocalRunner:
         )
         judge_configuration = spec.judge.public(spec.model_profile, spec.model)
         if spec.judge.mode == "llm":
-            default_model_provider_registry().validate_selection(
+            self.provider_registry.validate_selection(
                 judge_configuration["model_profile"], judge_configuration["model"]
             )
         from app.red.tactics import default_tactic_registry
@@ -653,7 +655,8 @@ class LocalRunner:
                         timeout_seconds=spec.timeout_seconds,
                         random_seed=spec.random_seed,
                         experiment_metadata=metadata,
-                    )
+                    ),
+                    provider_registry=self.provider_registry,
                 )
                 campaign = CampaignService(session).get_model(created_campaign.id)
 
@@ -714,6 +717,7 @@ class LocalRunner:
                 concerns=tuple(spec.concerns or [spec.vulnerability_class]),
                 connection=connection,
                 browser_state_env=spec.browser.storage_state_env if spec.browser else None,
+                provider_registry=self.provider_registry,
             ) as dependencies,
         ):
             return RunOrchestrator(

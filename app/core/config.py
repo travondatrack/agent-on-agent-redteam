@@ -37,6 +37,8 @@ class Settings(BaseSettings):
     api_auth_token: SecretStr | None = None
     trusted_local_model_endpoint: str | None = None
     enable_trusted_local_model_provider: bool = False
+    ollama_base_url: str | None = None
+    ollama_default_model: str = "qwen3:0.6b"
 
     @field_validator("deepseek_api_key", "openai_api_key", "api_auth_token", mode="before")
     @classmethod

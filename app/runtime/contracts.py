@@ -4,11 +4,13 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from types import MappingProxyType
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from uuid import UUID, uuid4
 
 from app.domain.enums import JudgementStatus, StopReason
 from app.observations import ObservationPacket
+
+AdjudicationMode = Literal["hybrid", "deterministic_only", "llm_only"]
 
 
 @dataclass(frozen=True, slots=True)

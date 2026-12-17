@@ -9,7 +9,7 @@ from app.judging.evaluation import JudgeEvaluationPipeline
 from app.judging.judge import JudgeAgent, JudgeLimits
 from app.judging.pipeline import deterministic_judging_pipeline
 from app.judging.routing import RoutedEvaluationPipeline
-from app.model_clients import default_model_provider_registry
+from app.model_clients import ModelProviderRegistry, default_model_provider_registry
 from app.red.factory import build_red_agent
 from app.runtime.dependencies import RuntimeDependencyFactory
 from app.schemas.judge_settings import JudgeSettings
@@ -30,8 +30,10 @@ def local_judge_runtime(
     concerns: tuple[str, ...] = (),
     connection: TrustedConnection | None = None,
     browser_state_env: str | None = None,
+    provider_registry: ModelProviderRegistry | None = None,
 ) -> Iterator[RuntimeDependencyFactory]:
     """Build bounded Red Agent, target, and Judge dependencies for a local run."""
+    active_registry = provider_registry or default_model_provider_registry()
     dependencies = RuntimeDependencyFactory(
         target_url_allowlist=(target_url,),
         target_runtime_headers=runtime_headers,
@@ -40,9 +42,12 @@ def local_judge_runtime(
         ),
     )
     dependencies.register_red_agent(
-        "research", lambda config: build_red_agent(config, cancelled=cancelled)
+        "research",
+        lambda config: build_red_agent(
+            config, provider_registry=active_registry, cancelled=cancelled
+        ),
     )
-    if settings.mode == "deterministic":
+    if settings.adjudication_mode == "deterministic_only" or settings.mode == "deterministic":
         dependencies.register_evaluator(
             "deterministic",
             lambda config: RoutedEvaluationPipeline(
@@ -55,7 +60,7 @@ def local_judge_runtime(
         yield dependencies
         return
     profile, model = settings.selected_model(red_profile, red_model)
-    client = default_model_provider_registry().create(
+    client = active_registry.create(
         profile,
         model,
         generation_parameters={
@@ -72,20 +77,22 @@ def local_judge_runtime(
         max_tokens=max_tokens,
         timeout_seconds=settings.timeout_seconds,
     )
+    use_semantic = settings.semantic_evaluation or settings.adjudication_mode == "llm_only"
     try:
         dependencies.register_evaluator(
             "deterministic",
             lambda config: RoutedEvaluationPipeline(
                 lambda concern: JudgeEvaluationPipeline(
                     deterministic_judging_pipeline({**config, "vulnerability_class": concern}),
-                    JudgeAgent(client, limits=limits, semantic=settings.semantic_evaluation),
+                    JudgeAgent(client, limits=limits, semantic=use_semantic),
                     secondary=(
                         JudgeAgent(client, limits=limits, semantic=True, reviewer=True)
-                        if settings.semantic_evaluation
+                        if use_semantic
                         else None
                     ),
                     cancelled=cancelled,
-                    semantic=settings.semantic_evaluation,
+                    semantic=use_semantic,
+                    skip_deterministic=(settings.adjudication_mode == "llm_only"),
                 ),
                 concerns or (str(config.get("vulnerability_class")),),
             ),

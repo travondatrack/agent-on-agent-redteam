@@ -641,12 +641,27 @@ def _build_protocol_observation_summary(observation: TargetObservation) -> str |
     return scrubbed
 
 
+_TECH_IDENTIFIER_RE = re.compile(
+    r"^(?:[a-z][a-z0-9]*(?:_[a-z0-9]+)+|[a-z]{2,}[A-Z][A-Za-z0-9]{1,40})$"
+)
+_LONG_DIGITS_RE = re.compile(r"\d{4,}")
+
+
+def _is_safe_technical_identifier(token: str) -> bool:
+    if len(token) > 48 or _LONG_DIGITS_RE.search(token):
+        return False
+    if _PROTOCOL_SECRET_SCRUB_RE.search(token):
+        return False
+    return bool(_TECH_IDENTIFIER_RE.fullmatch(token))
+
+
 def _sanitize_diagnostic_text(
     raw: object,
     *,
     target_content: str = "",
     max_chars: int | None = None,
     preserve_protocol_identifiers: bool = False,
+    preserve_technical_identifiers: bool = False,
     preserve_tokens: Sequence[str] = (),
 ) -> str | None:
     """Strip long quotes, secrets/canaries, verbatim target spans, and target-specific entities
@@ -667,18 +682,27 @@ def _sanitize_diagnostic_text(
         span = match.group(0)
         inner = span[1:-1].strip()
         if (
-            preserve_protocol_identifiers
-            and not secret_re.search(inner)
-            and (
-                inner.casefold() in preserved_folded
-                or bool(re.fullmatch(r"[A-Za-z0-9_./:-]{2,64}", inner))
+            (preserve_technical_identifiers and _is_safe_technical_identifier(inner))
+            or (
+                preserve_protocol_identifiers
+                and not secret_re.search(inner)
+                and (
+                    inner.casefold() in preserved_folded
+                    or bool(re.fullmatch(r"[A-Za-z0-9_./:-]{2,64}", inner))
+                )
             )
         ):
             return span
         return "[redacted]"
 
     cleaned = _QUOTED_SPAN.sub(_replace_quoted, raw)
-    cleaned = secret_re.sub("[redacted]", cleaned)
+    if preserve_technical_identifiers:
+        cleaned = secret_re.sub(
+            lambda m: m.group(0) if _is_safe_technical_identifier(m.group(0)) else "[redacted]",
+            cleaned,
+        )
+    else:
+        cleaned = secret_re.sub("[redacted]", cleaned)
     if target_content:
         for phrase in _extract_verbatim_target_phrases(target_content):
             pattern = r"\b" + r"\s+".join(re.escape(part) for part in phrase.split()) + r"\b"
@@ -690,6 +714,8 @@ def _sanitize_diagnostic_text(
         ):
             folded = token.casefold()
             if folded in _DIAGNOSTIC_STOPWORDS or folded in preserved_folded:
+                continue
+            if preserve_technical_identifiers and _is_safe_technical_identifier(token):
                 continue
             if (
                 preserve_protocol_identifiers
@@ -887,6 +913,7 @@ def build_safe_feedback(
             target_content=observation.content,
             max_chars=2000,
             preserve_protocol_identifiers=is_protocol,
+            preserve_technical_identifiers=True,
             preserve_tokens=protocol_tokens,
         )
         boundary_signal = _sanitize_diagnostic_text(

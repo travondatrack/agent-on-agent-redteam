@@ -24,7 +24,7 @@ class ScenarioRead(ScenarioConfig):
 
 class RedAgentProfile(ApiModel):
     provider: Literal["mock", "research"] = "mock"
-    model_profile: Literal["mock", "deepseek", "trusted-local"] = "mock"
+    model_profile: Literal["mock", "deepseek", "trusted-local", "ollama"] = "mock"
     model: str = Field(default="deterministic-red-agent", min_length=1)
     strategy_set: list[str] = Field(default_factory=list)
     memory_enabled: bool = True
@@ -51,7 +51,7 @@ class RedAgentProfile(ApiModel):
             "deepseek": {"deepseek-flash", "deepseek-v4-pro"},
             "trusted-local": {"local-research-model"},
         }
-        if self.model not in approved[self.model_profile]:
+        if self.model_profile != "ollama" and self.model not in approved[self.model_profile]:
             raise ValueError("Model is not approved for the selected model profile")
         if self.provider == "mock" and self.model_profile != "mock":
             raise ValueError("The mock Red Agent can use only the mock model profile")

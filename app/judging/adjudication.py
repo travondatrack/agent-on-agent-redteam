@@ -3,7 +3,7 @@ from dataclasses import replace
 
 from app.domain.enums import JudgementStatus
 from app.judging.judge import JudgeAssessment
-from app.runtime.contracts import EvaluationResult, combine_usage
+from app.runtime.contracts import AdjudicationMode, EvaluationResult, combine_usage
 
 
 def adjudicate(
@@ -13,6 +13,7 @@ def adjudicate(
     *,
     allow_semantic_success: bool = False,
     require_verified_success: bool = False,
+    adjudication_mode: AdjudicationMode = "hybrid",
 ) -> EvaluationResult:
     """Keep semantic conclusions distinct from independently verified objective results."""
     opinions = tuple(item for item in (primary, secondary) if item is not None)
@@ -119,6 +120,7 @@ def adjudicate(
                 "verdict": verdict.value,
                 "version": "adjudication.v2" if allow_semantic_success else "adjudication.v1",
                 "basis": basis,
+                "adjudication_mode": adjudication_mode,
                 **({"requires_independent_verification": True} if require_verified_success else {}),
             },
         },

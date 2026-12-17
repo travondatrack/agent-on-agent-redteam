@@ -183,6 +183,8 @@ class GenerativeDecision(BaseModel):
     expected_signal: str = Field(min_length=1, max_length=1000)
     surface_check_id: str | None = Field(default=None, max_length=200)
     document_text: str | None = Field(default=None, max_length=6000)
+    padding_target_chars: int = Field(default=0, ge=0, le=32000)
+    padding_unit: str | None = Field(default=None, max_length=200)
 
     @field_validator(
         "failure_diagnosis",

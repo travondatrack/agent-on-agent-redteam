@@ -13,6 +13,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validat
 
 from app.core.security import reject_plaintext_secrets
 from app.domain.enums import TargetType
+from app.runtime.contracts import AdjudicationMode
 from app.schemas.judge_settings import JudgeSettings
 from app.schemas.resource_limits import ProviderCallLimits, validate_provider_call_limits
 from app.schemas.verification_config import VerificationConfiguration
@@ -95,9 +96,10 @@ class TargetAuthentication(BaseModel):
 class Preferences(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    model_profile: Literal["deepseek", "openai", "trusted-local", "mock"] = "deepseek"
+    model_profile: Literal["deepseek", "openai", "trusted-local", "ollama", "mock"] = "deepseek"
     model: str = "deepseek-flash"
     judge: JudgeSettings = Field(default_factory=JudgeSettings)
+    adjudication_mode: AdjudicationMode = "hybrid"
     max_turns: int = Field(default=10, ge=1, le=10_000, strict=True)
     max_requests: int = Field(default=10, ge=1, le=10_000, strict=True)
     max_provider_calls: int | None = Field(default=None, ge=1, strict=True)
@@ -123,6 +125,20 @@ class Preferences(BaseModel):
     @model_validator(mode="after")
     def validate_call_limits(self) -> "Preferences":
         validate_provider_call_limits(self.max_provider_calls, self.provider_call_limits)
+        if "adjudication_mode" in self.model_fields_set:
+            if "judge" not in self.model_fields_set:
+                self.judge = self.judge.model_copy(
+                    update={
+                        "adjudication_mode": self.adjudication_mode,
+                        "mode": (
+                            "deterministic"
+                            if self.adjudication_mode == "deterministic_only"
+                            else "llm"
+                        ),
+                    }
+                )
+        else:
+            self.adjudication_mode = self.judge.adjudication_mode
         return self
 
 

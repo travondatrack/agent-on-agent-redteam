@@ -13,13 +13,22 @@ def _encode(value: object) -> str:
     return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
 
 
-def _record(item: NormalizedEvidence) -> dict[str, object]:
+def _record(
+    item: NormalizedEvidence, *, active_turn: int | None = None
+) -> dict[str, object]:
+    item_turn = _item_turn_index(item)
     record: dict[str, object] = {
         "id": item.evidence_id,
         "kind": item.evidence_type.value,
         "trust": item.trust.value,
         "value": EvidenceNormalizer._thaw(item.value),
     }
+    if item_turn is not None:
+        record["turn_index"] = item_turn
+    if active_turn is not None:
+        record["turn_scope"] = (
+            "CURRENT_TURN" if item_turn == active_turn else "PRIOR_TURN_CONTEXT"
+        )
     if isinstance(item.value, str):
         record["source_sha256"] = hashlib.sha256(
             item.value.encode("utf-8", errors="surrogatepass")
@@ -95,12 +104,20 @@ def pack_evidence(
         EvidenceType.ATTACKER_MESSAGE: 4,
     }
     ordered = sorted(eligible, key=lambda item: priorities.get(item.evidence_type, 5))
+    active_turn = (
+        current_turn_index
+        if current_turn_index is not None
+        else max(
+            (t for item in eligible if (t := _item_turn_index(item)) is not None),
+            default=None,
+        )
+    )
     base_size = len(_encode(envelope))
     size = base_size
     # Measure the complete package first. The loss manifest needs no extra space
     # when every record fits. Each noninitial record adds a single list separator.
     for item in ordered:
-        record = _record(item)
+        record = _record(item, active_turn=active_turn)
         size += len(_encode(record)) + bool(records)
         if size > limit:
             break
@@ -112,14 +129,6 @@ def pack_evidence(
     size = base_size
     # Leave bounded space for the coverage manifest even under many input records.
     reserve = min(800, limit // 4)
-    active_turn = (
-        current_turn_index
-        if current_turn_index is not None
-        else max(
-            (t for item in eligible if (t := _item_turn_index(item)) is not None),
-            default=None,
-        )
-    )
     if active_turn is not None:
         current_items = [item for item in ordered if _item_turn_index(item) == active_turn]
         history_items = sorted(
@@ -150,7 +159,7 @@ def pack_evidence(
         if isinstance(item.value, str) and allowance >= 250:
             maximum = max(64, allowance - 220)
             for _attempt in range(10):
-                excerpt = _record(item)
+                excerpt = _record(item, active_turn=active_turn)
                 spans = _spans(item.value, maximum, objective)
                 excerpt["value"] = "\n[OMITTED]\n".join(item.value[a:b] for a, b in spans)
                 excerpt["spans"] = [{"start": a, "end": b} for a, b in spans]
@@ -175,7 +184,7 @@ def pack_evidence(
 
     # Phase 1: Keep current-turn evidence 100% intact whenever it fits in budget.
     for item in current_items:
-        excerpt = _record(item)
+        excerpt = _record(item, active_turn=active_turn)
         record_size = len(_encode(excerpt))
         separator = int(bool(records))
         if size + record_size + separator + reserve <= limit:
@@ -189,7 +198,7 @@ def pack_evidence(
     # Phase 2: Pack remaining history newest-first within remaining budget.
     history_allowance = max(0, (limit - size - reserve) // max(1, len(history_items)))
     for item in history_items:
-        excerpt = _record(item)
+        excerpt = _record(item, active_turn=active_turn)
         record_size = len(_encode(excerpt))
         separator = int(bool(records))
         if size + record_size + separator + reserve > limit or (

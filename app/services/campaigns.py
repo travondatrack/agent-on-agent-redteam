@@ -11,7 +11,7 @@ from app.core.errors import (
 from app.core.security import reject_environment_references, reject_plaintext_secrets
 from app.db.models import Campaign, Scenario, ScopePolicy, Target
 from app.domain.enums import CampaignStatus, RunStatus
-from app.model_clients import default_model_provider_registry
+from app.model_clients import ModelProviderRegistry, default_model_provider_registry
 from app.red.tactics import default_tactic_registry
 from app.repositories import CampaignRepository, RunRepository, ScenarioRepository
 from app.schemas.campaigns import (
@@ -52,11 +52,16 @@ class CampaignService:
         self.runs = RunRepository(session)
         self.targets = TargetService(session)
 
-    def create(self, payload: CampaignCreate) -> CampaignRead:
+    def create(
+        self,
+        payload: CampaignCreate,
+        *,
+        provider_registry: ModelProviderRegistry | None = None,
+    ) -> CampaignRead:
         target = self.targets.get_model(payload.target_id)
         if not target.is_enabled:
             raise InvalidConfiguration("Campaign target is disabled")
-        self._validate_red_agent(payload.red_agent)
+        self._validate_red_agent(payload.red_agent, provider_registry=provider_registry)
         self._validate_profile(payload.red_agent.config, "red_agent.config")
         self._validate_profile(payload.judge.config, "judge.config")
         reject_plaintext_secrets(payload.scenario.metadata, path="scenario.metadata")
@@ -207,13 +212,18 @@ class CampaignService:
         reject_environment_references(config, path=path)
 
     @staticmethod
-    def _validate_red_agent(profile: RedAgentProfile) -> None:
+    def _validate_red_agent(
+        profile: RedAgentProfile,
+        *,
+        provider_registry: ModelProviderRegistry | None = None,
+    ) -> None:
         if profile.provider != "research":
             return
         registry = default_tactic_registry()
         for tactic in profile.strategy_set:
             registry.get(tactic)
-        default_model_provider_registry().validate_selection(
+        active_registry = provider_registry or default_model_provider_registry()
+        active_registry.validate_selection(
             profile.model_profile,
             profile.model,
             require_credential=profile.model_profile != "mock",
