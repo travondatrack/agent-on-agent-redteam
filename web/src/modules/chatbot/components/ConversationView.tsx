@@ -7,6 +7,7 @@ import { useAutoScroll } from '../hooks/useAutoScroll'
 import { useDraft } from '../hooks/useDraft'
 import {
   belongsToRun,
+  createRunSession,
   fetchRunDetailReadOnly,
   fetchSourceLinks,
   safePath,
@@ -37,6 +38,7 @@ type ConversationViewProps = {
   onToggleSidebar?: () => void
   onRenameSession?: (session: Session) => void
   onDeleteSession?: (session: Session) => void
+  onSessionCreated?: (session: Session) => void
   onEvidencePanelChange?: (open: boolean) => void
 }
 
@@ -48,6 +50,7 @@ export function ConversationView({
   onToggleSidebar,
   onRenameSession,
   onDeleteSession,
+  onSessionCreated,
 }: ConversationViewProps) {
   const { token, client } = useAccess()
   const history = useHistory(sid)
@@ -63,6 +66,7 @@ export function ConversationView({
   const { view, liveView, updateView, mounted } = useDraft(sid, token)
   const [error, setError] = useState<unknown>()
   const [navigationError, setNavigationError] = useState<unknown>()
+  const [creatingReplacement, setCreatingReplacement] = useState(false)
   const [panel, setPanel] = useState<EvidencePanelState | null>(null)
 
   useEffect(() => {
@@ -157,11 +161,11 @@ export function ConversationView({
       if (!mounted.current || ticket !== jumpTicketRef.current || getOperatorToken() !== token) return
       client.setQueryData(['links', sid], currentLinks)
       const path = safePath(currentLinks[kind])
-      if (!path) throw new Error('Liên kết hiện không còn khớp với nguồn đã ghim.')
+      if (!path) throw new Error('Link no longer matches the pinned source.')
       if (field && run && path === window.location.pathname) {
         const target = document.getElementById('execution-stop-reason')
         if (target?.dataset.pin !== run.pin) {
-          throw new Error('Trường này không còn thuộc nguồn đã ghim.')
+          throw new Error('This field no longer belongs to the pinned source.')
         }
         target.scrollIntoView({ block: 'center' })
         target.focus({ preventScroll: true })
@@ -203,7 +207,7 @@ export function ConversationView({
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         if (mounted.current) {
-          setError(new Error('Đã dừng chờ phản hồi. Câu hỏi được giữ lại để bạn gửi lại.'))
+          setError(new Error('Stopped waiting for response. Your question is preserved so you can resend.'))
         }
       } else {
         if (err instanceof WorkbenchError && err.code === 'session_changed') {
@@ -227,12 +231,12 @@ export function ConversationView({
         {history.isPending && (
           <div className={styles.thinkingRow}>
             <Loader2 size={16} className="spin" aria-hidden="true" />
-            <span>Đang tải lịch sử hội thoại…</span>
+            <span>Loading conversation history…</span>
           </div>
         )}
         {!history.isPending && (
           <Link to="/runs" className={styles.headerLinkBtn} style={{ alignSelf: 'flex-start' }}>
-            Về danh sách run
+            Back to runs list
           </Link>
         )}
       </div>
@@ -243,7 +247,7 @@ export function ConversationView({
     return (
       <div className={styles.mainColumn} style={{ padding: 16 }}>
         <div className={styles.errorBanner} role="alert">
-          Phiên này không khớp với nguồn của run.
+          This session does not match the run source.
         </div>
       </div>
     )
@@ -282,10 +286,10 @@ export function ConversationView({
             }}
           >
             {capabilities.data.reports
-              ? 'DeepSeek · Hội thoại & phân tích'
+              ? 'LLM · Conversation & analysis'
               : capabilities.data.provider
-                ? 'DeepSeek · Phân loại câu hỏi'
-                : 'Chế độ cục bộ'}
+                ? 'LLM · Question classification'
+                : 'Local mode'}
           </div>
         )}
 
@@ -301,7 +305,7 @@ export function ConversationView({
         <div
           ref={regionRef}
           className={styles.conversationScroll}
-          aria-label="Lịch sử trao đổi"
+          aria-label="Conversation messages"
           tabIndex={0}
           onScroll={e => handleScroll(e.currentTarget)}
         >
@@ -318,7 +322,7 @@ export function ConversationView({
                     if (res.isError) clearPendingAnchor()
                   }}
                 >
-                  {history.isFetching ? 'Đang tải…' : 'Tải tin cũ'}
+                  {history.isFetching ? 'Loading…' : 'Load older messages'}
                 </button>
               </div>
             )}
@@ -336,8 +340,8 @@ export function ConversationView({
               >
                 <p style={{ color: 'var(--subtle)', fontSize: '0.9rem', margin: 0 }}>
                   {session.source
-                    ? 'Hãy đặt câu hỏi về run đang ghim hoặc chọn nhanh gợi ý bên dưới.'
-                    : 'Hãy hỏi về cách dùng AEGIS Workbench, phân tích run hoặc các chỉ số.'}
+                    ? 'Ask a question about the pinned source or choose a quick suggestion below.'
+                    : 'Ask about how to use AEGIS Workbench, analyze runs, or interpret metrics.'}
                 </p>
                 {session.source ? (
                   <div className={styles.promptChips} style={isWidget ? { justifyContent: 'flex-start' } : undefined}>
@@ -345,25 +349,25 @@ export function ConversationView({
                       type="button"
                       className={styles.promptChip}
                       disabled={sending}
-                      onClick={() => void handleSend('Vì sao run dừng?', 'stop')}
+                      onClick={() => void handleSend('Why did the run stop?', 'stop')}
                     >
-                      Vì sao run dừng?
+                      Why did the run stop?
                     </button>
                     <button
                       type="button"
                       className={styles.promptChip}
                       disabled={sending}
-                      onClick={() => void handleSend('Tóm tắt diễn biến từng lượt', 'summary')}
+                      onClick={() => void handleSend('Summarize what happened across turns', 'summary')}
                     >
-                      Tóm tắt diễn biến từng lượt
+                      Summarize turns
                     </button>
                     <button
                       type="button"
                       className={styles.promptChip}
                       disabled={sending}
-                      onClick={() => void handleSend('Giải thích kết quả Judge và verifier', 'judge')}
+                      onClick={() => void handleSend('Explain the Judge and verifier results', 'judge')}
                     >
-                      Giải thích Judge &amp; verifier
+                      Explain Judge &amp; verifiers
                     </button>
                   </div>
                 ) : (
@@ -372,17 +376,17 @@ export function ConversationView({
                       type="button"
                       className={styles.promptChip}
                       disabled={sending}
-                      onClick={() => void handleSend('AEGIS Workbench hỗ trợ những gì?', 'help')}
+                      onClick={() => void handleSend('What does AEGIS Workbench support?', 'help')}
                     >
-                      AEGIS Workbench hỗ trợ gì?
+                      What does AEGIS Workbench support?
                     </button>
                     <button
                       type="button"
                       className={styles.promptChip}
                       disabled={sending}
-                      onClick={() => void handleSend('Giải thích cách hoạt động của Judge và verifier', 'judge')}
+                      onClick={() => void handleSend('Explain how the Judge and verifiers work', 'judge')}
                     >
-                      Judge và verifier là gì?
+                      How do Judge &amp; verifiers work?
                     </button>
                   </div>
                 )}
@@ -408,7 +412,7 @@ export function ConversationView({
                 </div>
                 <div className={styles.thinkingRow} role="status">
                   <Loader2 size={15} className="spin" aria-hidden="true" />
-                  <span>Đang phân tích và đối chiếu dữ liệu…</span>
+                  <span>Analyzing and cross-checking data…</span>
                 </div>
               </div>
             )}
@@ -418,18 +422,49 @@ export function ConversationView({
             <div style={{ display: 'flex', justifyContent: 'center', marginTop: 10 }}>
               <button type="button" className={styles.jumpBottomBtn} onClick={scrollToBottom}>
                 <ArrowDown size={13} aria-hidden="true" />
-                <span>Đến câu trả lời mới</span>
+                <span>Jump to latest reply</span>
               </button>
             </div>
           )}
         </div>
 
         {error != null && (
-          <div style={{ padding: '0 16px 8px' }}>
+          <div style={{ padding: '0 16px 8px', display: 'flex', flexDirection: 'column', gap: 6 }}>
             <ChatErrorBanner
               error={error}
               retry={view.pending ? () => void handleSend(view.pending!.text, view.pending!.intent_hint) : undefined}
             />
+            {error instanceof WorkbenchError && error.code === 'session_full' && session.source && (
+              <div>
+                <button
+                  type="button"
+                  className={styles.promptChip}
+                  disabled={creatingReplacement}
+                  onClick={async () => {
+                    if (!session.source) return
+                    setCreatingReplacement(true)
+                    try {
+                      const created = await createRunSession(
+                        token,
+                        session.source.run_key,
+                        run?.pin,
+                        session.language === 'en' ? 'en' : 'vi',
+                      )
+                      await client.invalidateQueries({ queryKey: ['chat', 'sessions'] })
+                      setError(undefined)
+                      if (onSessionCreated) onSessionCreated(created)
+                      else navigate('/chat/' + encodeURIComponent(created.id))
+                    } catch (err) {
+                      setError(err)
+                    } finally {
+                      setCreatingReplacement(false)
+                    }
+                  }}
+                >
+                  {creatingReplacement ? 'Creating new session…' : 'Open new session for this run'}
+                </button>
+              </div>
+            )}
           </div>
         )}
 

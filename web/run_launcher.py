@@ -172,7 +172,11 @@ class WebRunExecution:
 
                 self.state_dir.mkdir(parents=True, exist_ok=True)
                 try:
-                    self._runner = LocalRunner(self.state_dir, max_workers=32)
+                    self._runner = LocalRunner(
+                    self.state_dir,
+                    max_workers=32,
+                    provider_registry=self.providers.registry,
+                )
                 except ValueError as exc:
                     raise HTTPException(409, str(exc)) from exc
             return self._runner
@@ -200,8 +204,11 @@ class WebRunExecution:
             engine.dispose()
 
     def _parse_judge_settings(self, payload: WebRunStartRequest) -> JudgeSettings:
-        if payload.judge_mode == "deterministic":
-            return JudgeSettings(mode="deterministic")
+        if (
+            payload.adjudication_mode == "deterministic_only"
+            or payload.judge_mode == "deterministic"
+        ):
+            return JudgeSettings(mode="deterministic", adjudication_mode="deterministic_only")
         profile: str | None = None
         model: str | None = None
         if payload.judge_model and payload.judge_model.strip():
@@ -212,12 +219,13 @@ class WebRunExecution:
                 model = raw
                 profile = payload.red_model_profile
         elif payload.red_provider == "mock":
-            return JudgeSettings(mode="deterministic")
+            return JudgeSettings(mode="deterministic", adjudication_mode="deterministic_only")
         elif payload.red_model_profile != "mock":
             profile = payload.red_model_profile
             model = payload.red_model
         return JudgeSettings(
             mode="llm",
+            adjudication_mode=payload.adjudication_mode,
             model_profile=profile,  # type: ignore[arg-type]
             model=model,
         )
@@ -407,6 +415,7 @@ class WebRunExecution:
                     target_url=target_url,
                     cancelled=cancel_event.is_set,
                     concerns=tuple(concerns),
+                    provider_registry=self.providers.registry,
                 ) as dependencies,
             ):
                 return RunOrchestrator(
@@ -425,7 +434,7 @@ class WebRunExecution:
         objective = payload.objective.strip()
         if not objective:
             raise HTTPException(422, "Enter a non-empty test objective.")
-        registry = default_model_provider_registry()
+        registry = getattr(self.providers, "registry", None) or default_model_provider_registry()
         try:
             registry.validate_selection(
                 payload.red_model_profile,

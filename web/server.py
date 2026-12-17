@@ -3,6 +3,7 @@
 import argparse
 import logging
 import os
+import secrets
 import sys
 import warnings
 from contextlib import asynccontextmanager
@@ -37,7 +38,7 @@ from web.campaigns import (
 from web.chat_api import ChatMountContext, mount_chat
 from web.chat_context import RunSources
 from web.chat_contracts import ChatError
-from web.chat_settings import chat_enabled, create_chat_deepseek_client
+from web.chat_settings import chat_enabled
 from web.contracts import (
     ArchiveArtifact,
     ConversationCreate,
@@ -79,8 +80,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WEB_DIR = Path(__file__).resolve().parent
 DIST = WEB_DIR / "dist"
 DEFAULT_STATE_ROOT = (
-    WEB_DIR / ".state" if (WEB_DIR / "package.json").is_file()
-    else Path.home() / ".aegis" / "web"
+    WEB_DIR / ".state" if (WEB_DIR / "package.json").is_file() else Path.home() / ".aegis" / "web"
 )
 PAGES = {
     "chat",
@@ -149,12 +149,13 @@ def create_workbench(
     registry = default_model_provider_registry(configured)
     allow_provider_check = not demo and configured.app_env.casefold() == "local"
     providers = ProviderManagement(
-        CredentialVault(state_dir), configured, registry, enabled=allow_provider_check,
+        CredentialVault(state_dir),
+        configured,
+        registry,
+        enabled=allow_provider_check,
         state=state_dir,
     )
-    web_runs = WebRunExecution(
-        state_dir, providers, demo=demo, cache=history._persistent_cache
-    )
+    web_runs = WebRunExecution(state_dir, providers, demo=demo, cache=history._persistent_cache)
     campaigns = CampaignExecutionManager(state_dir, web_runs, demo=demo)
     judge_evaluation = JudgeEvaluation(providers, state_dir)
     host = f"127.0.0.1:{port}"
@@ -219,6 +220,25 @@ def create_workbench(
     app.include_router(synthetic_research_routes(state_dir))
     app.include_router(staging_server.router)
 
+    from web.modules.chatbot.privacy.filter import set_runtime_secret_resolver
+
+    def _vault_secrets() -> tuple[str, ...]:
+        secrets: list[str] = []
+        for s in list((providers.stored or {}).values()) + list(
+            (providers.environment or {}).values()
+        ):
+            if s is not None:
+                val = s.get_secret_value()
+                if val.strip():
+                    secrets.append(val)
+        return tuple(secrets)
+
+    set_runtime_secret_resolver(_vault_secrets)
+
+    from web.modules.chatbot.settings.config import ChatbotSettingsStore, create_chat_llm_client
+
+    chat_settings_store = ChatbotSettingsStore(state_dir)
+
     chat_context = ChatMountContext(
         app=app,
         state_dir=state_dir,
@@ -230,7 +250,15 @@ def create_workbench(
         cli_snapshot_version=history.snapshot_version,
         archive_root=root,
         archive_artifacts=history.artifacts,
-        create_deepseek_client=lambda: create_chat_deepseek_client(configured, registry),
+        campaigns=campaigns,
+        providers=providers,
+        settings=configured,
+        create_deepseek_client=lambda: create_chat_llm_client(
+            configured,
+            registry,
+            providers=providers,
+            chat_settings_store=chat_settings_store,
+        ),
     )
     mount_chat(chat_context)
     chat_sources = RunSources(chat_context) if allow_provider_check and chat_enabled() else None
@@ -238,10 +266,7 @@ def create_workbench(
     @app.middleware("http")
     async def protect(request: Request, call_next):
         headers = request.headers
-        if (
-            request.method == "GET"
-            and request.url.path.startswith("/staging/payloads/")
-        ):
+        if request.method == "GET" and request.url.path.startswith("/staging/payloads/"):
             return await call_next(request)
         source = headers.get("origin")
         if headers.get("host") not in allowed_hosts:
@@ -364,8 +389,7 @@ def create_workbench(
         format: Annotated[Literal["csv", "json"], Query()] = "json",
     ):
         safe_id = (
-            "".join(ch for ch in campaign_id if ch.isalnum() or ch in {"-", "_"})
-            or "campaign"
+            "".join(ch for ch in campaign_id if ch.isalnum() or ch in {"-", "_"}) or "campaign"
         )
         if format == "csv":
             csv_body = campaigns.export_csv(campaign_id)
@@ -467,6 +491,7 @@ def create_workbench(
             target_adapter=payload.target_adapter,
             model_profile_id=payload.model_profile_id,
             settings=effective_settings,
+            registry=providers.registry,
         )
 
     @app.post("/api/workbench/runs/start", response_model=WebRunLiveRead, status_code=201)
@@ -550,7 +575,8 @@ def create_workbench(
         record = experiment_detail(execution_id, source)
         filename = f"experiment-{execution_id}.csv"
         return Response(
-            safe_csv(record), media_type="text/csv",
+            safe_csv(record),
+            media_type="text/csv",
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
 
@@ -594,7 +620,8 @@ def create_workbench(
         )
 
     @app.get("/api/workbench/models", response_model=list[ModelRead])
-    def models():
+    async def models():
+        ollama_status = await providers.async_discover_ollama_models(timeout=2.5)
         result = []
         for alias in registry.aliases():
             for model in sorted(registry.approved_models(alias)):
@@ -606,17 +633,26 @@ def create_workbench(
                     credential = "missing"
                 if alias in providers.diagnostics:
                     credential = providers.diagnostics[alias].credential_status
+                if alias == "ollama":
+                    has_model = not ollama_status.models or model in ollama_status.models
+                    conn_status = (
+                        "ready" if ollama_status.connected and has_model else "unavailable"
+                    )
+                else:
+                    conn_status = (
+                        "fixture"
+                        if alias == "mock"
+                        else "unavailable"
+                        if credential in {"missing", "unusable"}
+                        or (alias in providers.diagnostics and not allow_provider_check)
+                        else "unverified"
+                    )
                 result.append(
                     ModelRead(
                         provider=alias,
                         model=model,
                         credential_status=credential,
-                        connection_status=(
-                            "fixture" if alias == "mock"
-                            else "unavailable" if credential in {"missing", "unusable"}
-                            or (alias in providers.diagnostics and not allow_provider_check)
-                            else "unverified"
-                        ),
+                        connection_status=conn_status,
                         supports_json_schema=metadata["supports_json_schema"],
                         supports_seed=metadata["supports_seed"],
                         metadata_only=bool(metadata.get("metadata_only", False)),
@@ -679,12 +715,14 @@ def create_workbench(
             )
 
     @app.post("/api/workbench/preferences/validate", status_code=204)
-    def check_preferences(preferences: Preferences):
+    def check_preferences(request: Request, preferences: Preferences):
+        providers.authorize(request)
         validate_preferences(preferences)
         return Response(status_code=204)
 
     @app.post("/api/workbench/sessions", response_model=SessionRead, status_code=201)
-    def create_conversation(payload: ConversationCreate):
+    def create_conversation(request: Request, payload: ConversationCreate):
+        providers.authorize(request)
         if demo:
             raise HTTPException(403, "Saved conversations are unavailable in demo mode.")
         preferences = Preferences()
@@ -704,19 +742,22 @@ def create_workbench(
         return conversations.save(payload.title, preferences=preferences)
 
     @app.put("/api/workbench/sessions/{session_id}", response_model=SessionRead)
-    def rename_conversation(session_id: str, payload: ConversationTitle):
+    def rename_conversation(request: Request, session_id: str, payload: ConversationTitle):
+        providers.authorize(request)
         if demo:
             raise HTTPException(403, "Saved conversations are unavailable in demo mode.")
         return conversations.save(payload.title, identity=session_id)
 
     @app.post("/api/workbench/profiles", status_code=201)
-    def create_profile(payload: ProfileWrite):
+    def create_profile(request: Request, payload: ProfileWrite):
+        providers.authorize(request)
         validate_preferences(payload.preferences)
         profiles.mutate(payload.name, payload.preferences, create=True)
         return {"name": payload.name}
 
     @app.put("/api/workbench/profiles/{name}")
-    def update_profile(name: ProfileName, payload: ProfileWrite):
+    def update_profile(request: Request, name: ProfileName, payload: ProfileWrite):
+        providers.authorize(request)
         if name != payload.name:
             raise HTTPException(422, "The saved profile name must match the selected profile.")
         validate_preferences(payload.preferences)
@@ -724,7 +765,8 @@ def create_workbench(
         return {"name": name}
 
     @app.delete("/api/workbench/profiles/{name}", status_code=204)
-    def delete_profile(name: ProfileName):
+    def delete_profile(request: Request, name: ProfileName):
+        providers.authorize(request)
         profiles.mutate(name, None)
 
     @app.get("/api/workbench/custom-targets", response_model=list[CustomTargetRead])
@@ -785,18 +827,22 @@ def main():
     parser.add_argument("--host", type=str, default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument(
-        "--operator-auth", action="store_true",
+        "--operator-auth",
+        action="store_true",
         help="Prompt for a local operator token before enabling provider management",
     )
     parser.add_argument(
         "--state-dir", type=Path, help="Existing or new Workbench preferences directory"
     )
     parser.add_argument(
-        "--archive-root", type=Path, default=ROOT,
+        "--archive-root",
+        type=Path,
+        default=ROOT,
         help="Directory containing reviewed archives at their existing relative paths",
     )
     parser.add_argument(
-        "--clean-research", action="store_true",
+        "--clean-research",
+        action="store_true",
         help="Use only active Web state and disable packaged historical research views",
     )
     source = parser.add_mutually_exclusive_group()
@@ -826,12 +872,14 @@ def main():
             env_token = (os.environ.get("AEGIS_OPERATOR_TOKEN") or "").strip()
             if env_token:
                 token = env_token
+            elif not sys.stdin.isatty():
+                token = secrets.token_urlsafe(24)
+                print(
+                    "WARNING: AEGIS_OPERATOR_TOKEN is not set and stdin is non-interactive. "
+                    f"Generated ephemeral operator token for this session: {token}",
+                    flush=True,
+                )
             else:
-                if not sys.stdin.isatty():
-                    parser.error(
-                        "Operator authentication requires AEGIS_OPERATOR_TOKEN "
-                        "or an interactive terminal."
-                    )
                 with warnings.catch_warnings():
                     warnings.simplefilter("error", GetPassWarning)
                     token = getpass("Workbench operator token (at least 16 ASCII characters): ")
@@ -839,9 +887,14 @@ def main():
                 parser.error("Use at least 16 printable ASCII characters without spaces.")
             settings = settings.model_copy(update={"api_auth_token": SecretStr(token)})
         app = create_workbench(
-            port=args.port, bind_host=args.host, local=args.history_dir, demo=args.demo,
-            state=state_dir, clean_research=args.clean_research,
-            root=args.archive_root.resolve(), settings=settings,
+            port=args.port,
+            bind_host=args.host,
+            local=args.history_dir,
+            demo=args.demo,
+            state=state_dir,
+            clean_research=args.clean_research,
+            root=args.archive_root.resolve(),
+            settings=settings,
         )
     except (ValueError, OSError, GetPassWarning, EOFError):
         parser.error("AEGIS configuration could not be loaded. Check your local settings.")

@@ -89,7 +89,7 @@ export function ChatSidebar({
       id="chatbot-sidebar"
       ref={sidebarRef}
       className={styles.historySidebar}
-      aria-label="Lịch sử hội thoại"
+      aria-label="Conversation history"
     >
       <div className={styles.sidebarTop}>
         <div className={styles.sidebarActions}>
@@ -100,15 +100,15 @@ export function ChatSidebar({
             onClick={onNewHelp}
           >
             <MessageSquarePlus size={16} aria-hidden="true" />
-            <span>Hội thoại mới</span>
+            <span>New Help Chat</span>
           </button>
           <button
             type="button"
             className={styles.newRunBtn}
             disabled={busy}
             onClick={onOpenRunPicker}
-            title="Phân tích một run đã hoàn thành"
-            aria-label="Phân tích một run đã hoàn thành"
+            title="Select Run, Campaign, or Compare"
+            aria-label="Select Run, Campaign, or Compare"
           >
             <Activity size={16} aria-hidden="true" />
           </button>
@@ -116,8 +116,8 @@ export function ChatSidebar({
             type="button"
             className={styles.iconBtn}
             onClick={onCollapse}
-            title="Thu gọn sidebar"
-            aria-label="Thu gọn sidebar"
+            title="Collapse sidebar"
+            aria-label="Collapse sidebar"
           >
             <PanelLeftClose size={17} aria-hidden="true" />
           </button>
@@ -128,8 +128,8 @@ export function ChatSidebar({
           <input
             type="search"
             className={styles.searchInput}
-            placeholder="Tìm hội thoại…"
-            aria-label="Tìm hội thoại"
+            placeholder="Search conversations…"
+            aria-label="Search conversations"
             value={query}
             onChange={e => setQuery(e.target.value)}
           />
@@ -143,7 +143,7 @@ export function ChatSidebar({
       <div className={styles.sessionList}>
         {groups.length === 0 && !isFetching && (
           <p className={styles.sessionSub} style={{ padding: '12px 8px', textAlign: 'center' }}>
-            {normalizedQuery ? 'Không tìm thấy hội thoại phù hợp.' : 'Chưa có hội thoại nào.'}
+            {normalizedQuery ? 'No matching conversations found.' : 'No conversations yet.'}
           </p>
         )}
 
@@ -181,7 +181,7 @@ export function ChatSidebar({
                         <span className={styles.sessionSub}>
                           {session.source
                             ? `Run ${session.source.run_id.slice(0, 8)}`
-                            : 'Trợ giúp'}{' '}
+                            : 'Help'}{' '}
                           · {formatSessionTimestamp(session.updated_at)}
                         </span>
                       </span>
@@ -190,7 +190,7 @@ export function ChatSidebar({
                     <button
                       type="button"
                       className={styles.menuTrigger}
-                      aria-label={`Tùy chọn cho ${session.title}`}
+                      aria-label={`Options for ${session.title}`}
                       aria-haspopup="menu"
                       aria-expanded={menuOpen}
                       disabled={busy}
@@ -215,7 +215,7 @@ export function ChatSidebar({
                           }}
                         >
                           <Pencil size={13} aria-hidden="true" />
-                          <span>Đổi tên</span>
+                          <span>Rename</span>
                         </button>
                         <button
                           type="button"
@@ -227,7 +227,7 @@ export function ChatSidebar({
                           }}
                         >
                           <Trash2 size={13} aria-hidden="true" />
-                          <span>Xóa</span>
+                          <span>Delete</span>
                         </button>
                       </div>
                     )}
@@ -245,7 +245,7 @@ export function ChatSidebar({
             disabled={isFetching}
             onClick={onFetchNextPage}
           >
-            {isFetching ? 'Đang tải…' : 'Tải thêm phiên'}
+            {isFetching ? 'Loading…' : 'Load more sessions'}
           </button>
         )}
       </div>

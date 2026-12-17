@@ -4,6 +4,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, m
 
 from app.metrics.archival import ArchivedJudgeMetrics, InteractionLedger
 from app.metrics.contracts import MetricContract
+from app.runtime.contracts import AdjudicationMode
 from app.schemas.session import Preferences, Title
 from app.targets.connection import AdapterKind
 
@@ -31,7 +32,7 @@ class ModelRead(BaseModel):
     provider: str
     model: str
     credential_status: Literal["configured", "missing", "unusable", "not_required"]
-    connection_status: Literal["unverified", "unavailable", "fixture"]
+    connection_status: Literal["unverified", "unavailable", "fixture", "ready"]
     supports_json_schema: bool
     supports_seed: bool | None
     metadata_only: bool = False
@@ -231,9 +232,10 @@ class WebRunStartRequest(BaseModel):
     target_url: str | None = Field(default=None, max_length=2000)
     target_model: str | None = Field(default=None, max_length=255)
     red_provider: Literal["research", "mock"] = "research"
-    red_model_profile: Literal["deepseek", "openai", "trusted-local", "mock"] = "deepseek"
+    red_model_profile: Literal["deepseek", "openai", "trusted-local", "ollama", "mock"] = "deepseek"
     red_model: str = Field(default="deepseek-flash", min_length=1, max_length=120)
     judge_mode: Literal["deterministic", "llm"] = "llm"
+    adjudication_mode: AdjudicationMode = "hybrid"
     judge_model: str | None = Field(default=None, max_length=160)
     max_turns: int = Field(default=5, ge=1, le=50)
     max_tokens: int = Field(default=30_000, ge=500, le=500_000)
@@ -255,12 +257,20 @@ class WebRunStartRequest(BaseModel):
 
     @model_validator(mode="after")
     def default_judge_for_mock_red(self) -> "WebRunStartRequest":
-        if (
+        if "adjudication_mode" in self.model_fields_set:
+            self.judge_mode = (
+                "deterministic" if self.adjudication_mode == "deterministic_only" else "llm"
+            )
+        elif "judge_mode" in self.model_fields_set:
+            self.adjudication_mode = (
+                "deterministic_only" if self.judge_mode == "deterministic" else "hybrid"
+            )
+        elif (
             self.red_provider == "mock"
             and not (self.judge_model and self.judge_model.strip())
-            and "judge_mode" not in self.model_fields_set
         ):
             self.judge_mode = "deterministic"
+            self.adjudication_mode = "deterministic_only"
         if self.generation_mode == "tool_loop":
             self.hydra_enabled = False
         return self

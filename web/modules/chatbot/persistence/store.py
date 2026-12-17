@@ -11,8 +11,10 @@ from uuid import UUID, uuid4
 
 from web.modules.chatbot.contracts.schemas import (
     Answer,
+    CampaignScope,
     ChatError,
     ChatSession,
+    CompareScope,
     CreateSession,
     Exchange,
     HelpScope,
@@ -39,7 +41,23 @@ def _now() -> str:
 
 def _session(row: sqlite3.Row) -> SessionState:
     pin = Pin.model_validate_json(row["pin"]) if row["pin"] else None
-    scope = RunScope(kind="run", run_key=pin.source.run_key) if pin else HelpScope(kind="help")
+    if pin is None:
+        scope: HelpScope | RunScope | CampaignScope | CompareScope = HelpScope(kind="help")
+    elif pin.source.kind == "campaign":
+        scope = CampaignScope(
+            kind="campaign",
+            campaign_id=pin.source.campaign_id or pin.source.run_id,
+            label=pin.source.label,
+        )
+    elif pin.source.kind == "compare":
+        scope = CompareScope(kind="compare", run_keys=pin.source.run_keys)
+    else:
+        scope = RunScope(
+            kind="run",
+            run_key=pin.source.run_key,
+            is_live=pin.source.is_live,
+            snapshot_turns=pin.source.snapshot_turns,
+        )
     session = ChatSession(
         id=row["id"],
         scope=scope,
@@ -139,9 +157,15 @@ class ChatStore:
             if conn.execute("SELECT count(*) FROM sessions").fetchone()[0] >= 100:
                 raise ChatError(409, "workspace_full", "Delete a session to create a new one.")
             sid, now = uuid4(), _now()
-            title = "Trợ giúp AEGIS" if request.language == "vi" else "AEGIS help"
+            title = "AEGIS Help"
             if pin:
-                title = run_title[:100] or f"Run {pin.source.run_key}"
+                if pin.source.kind == "campaign":
+                    cid = pin.source.campaign_id or pin.source.run_id
+                    title = run_title[:100] or f"Campaign {cid[:12]}"
+                elif pin.source.kind == "compare":
+                    title = run_title[:100] or f"Compare {len(pin.source.run_keys)} runs"
+                else:
+                    title = run_title[:100] or f"Run {pin.source.run_key}"
             conn.execute(
                 "INSERT INTO sessions(id,language,pin,title,created_at,updated_at) "
                 "VALUES(?,?,?,?,?,?)",

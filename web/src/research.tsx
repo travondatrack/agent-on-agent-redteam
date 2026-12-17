@@ -105,7 +105,7 @@ export function RecordedConfiguration({ config }: { config: Record<string, unkno
     ]} />
     <h3>Judge configuration</h3>
     <DataList data={obj(config.judge)} fields={[
-      ['mode', 'Judge mode'], ['model_profile', 'Judge profile'], ['model', 'Judge model'],
+      ['adjudication_mode', 'Evaluation Mode'], ['mode', 'Judge mode'], ['model_profile', 'Judge profile'], ['model', 'Judge model'],
       ['timeout_seconds', 'Recorded Judge timeout (s)'], ['max_attempts', 'Recorded Judge attempt limit'],
       ['max_output_tokens', 'Recorded Judge output cap (tokens)'],
     ]} />
@@ -164,7 +164,7 @@ export function RunPageDetail() {
           Browse runs in this experiment
         </Link> : undefined}
       />
-      {data.run.terminal === true && query.isFetchedAfterMount &&
+      {data.run.terminal !== null && query.isFetchedAfterMount &&
         <RunChat key={JSON.stringify([data.run.key, data.run.id, data.chat_pin])} detail={data} />}
       <Panel
         title="Test Objectives"

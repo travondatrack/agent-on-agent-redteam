@@ -319,6 +319,14 @@ class History:
                 or experiment_metadata.get("ground_truth"),
                 "objective_provenance": terminal_metadata.get("objective_provenance"),
                 "judge": terminal_metadata.get("judge"),
+                "adjudication_mode": (
+                    mapping(terminal_metadata.get("judge")).get("adjudication_mode")
+                    or (
+                        "deterministic_only"
+                        if mapping(terminal_metadata.get("judge")).get("mode") == "deterministic"
+                        else "hybrid"
+                    )
+                ),
                 "verifier_ids": mapping(campaign.judge_profile.get("config")).get("verifier_ids"),
             },
             "surface": experiment_metadata.get("surface"),

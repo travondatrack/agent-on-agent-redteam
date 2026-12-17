@@ -635,14 +635,24 @@ def configuration_view(data: Any) -> Record:
         "target_token_limit evaluation_token_limit timeout_seconds request_timeout_seconds "
         "dedup_threshold max_backtracks",
         "model model_profile budget_policy budget_scope adapter max_cost_usd "
-        "generation_mode feedback_mode",
+        "generation_mode feedback_mode adjudication_mode",
         "generative_review hydra_enabled memory_enabled",
     )
     configuration["judge"] = project(
         mapping(data).get("judge"),
         "timeout_seconds max_attempts max_output_tokens",
-        "mode model model_profile model_selection",
+        "mode adjudication_mode model model_profile model_selection",
     )
+    if (
+        configuration.get("adjudication_mode") is None
+        and configuration["judge"].get("adjudication_mode") is not None
+    ):
+        configuration["adjudication_mode"] = configuration["judge"]["adjudication_mode"]
+    elif (
+        configuration["judge"].get("adjudication_mode") is None
+        and configuration.get("adjudication_mode") is not None
+    ):
+        configuration["judge"]["adjudication_mode"] = configuration["adjudication_mode"]
     configuration["provider_call_limits"] = project(
         mapping(data).get("provider_call_limits"), "red_agent target evaluation"
     )

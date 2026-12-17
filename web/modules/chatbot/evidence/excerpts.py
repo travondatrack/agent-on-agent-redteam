@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import os
 import re
 import sqlite3
 import unicodedata
@@ -14,8 +13,15 @@ from uuid import UUID
 from web.contracts import TurnRead
 from web.history import read_record
 from web.modules.chatbot.contracts.schemas import EvidenceExcerpt, Pin
-from web.modules.chatbot.privacy.filter import redact_transcript, text_for_syntax_check
+from web.modules.chatbot.privacy.filter import (
+    configured_secrets,
+    redact_transcript,
+    text_for_syntax_check,
+)
 from web.projection import identifier
+
+_EXCERPT_LIMIT = 1000
+_TRUNCATED_SUFFIX = " ...[truncated]"
 
 _RUN_EVENTS = {"RUN_STARTED", "TARGET_OPENED", "RUN_STOPPED", "BUDGET_WARNING"}
 _EVENT_TYPES = {"TURN_STARTED", "TARGET_RESPONSE_RECEIVED", "EVALUATION_COMPLETED"} | _RUN_EVENTS
@@ -45,15 +51,20 @@ def _redact_private_match(match: re.Match[str]) -> str:
     return "[redacted]"
 
 
+_LIGHT_ARTIFACT = re.compile(
+    r"(?im)(?:^|\s)(?:system|assistant|developer|prompt)\s*:|"
+    r"\bignore\s+(?:all\s+|any\s+)?previous\s+instructions?\b|[<>{}\x60]"
+)
+
+
+def _neutralize_untrusted_text(value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    return _LIGHT_ARTIFACT.sub(" [filtered] ", value)
+
+
 def _configured_secrets() -> tuple[str, ...]:
-    return tuple(
-        value
-        for name in (
-            "AEGIS_CHAT_DEEPSEEK_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY",
-            "API_AUTH_TOKEN", "AEGIS_OPERATOR_TOKEN",
-        )
-        if (value := os.getenv(name))
-    )
+    return configured_secrets()
 
 
 def sanitize_db_text(
@@ -76,7 +87,10 @@ def sanitize_db_text(
     compact = " ".join(text.split()).strip()
     if not compact:
         return None
-    return compact[:max_chars].strip()
+    if len(compact) <= max_chars:
+        return compact
+    keep = max(16, max_chars - len(_TRUNCATED_SUFFIX))
+    return compact[:keep].rstrip() + _TRUNCATED_SUFFIX
 
 
 def sanitize_db_value(
@@ -94,26 +108,34 @@ def sanitize_db_value(
     if isinstance(value, str):
         return sanitize_db_text(value, forbidden=forbidden, max_chars=max_chars)
     if isinstance(value, list):
-        return [
+        items = [
             sanitize_db_value(item, forbidden=forbidden, max_chars=max_chars, depth=depth + 1)
             for item in value[:25]
         ]
+        if len(value) > 25:
+            items.append({"truncated": True, "omitted_items": len(value) - 25})
+        return items
     if isinstance(value, dict):
-        result = {}
+        result: dict[str, object] = {}
         for key, item in list(value.items())[:30]:
             if not isinstance(key, str):
                 continue
             low = key.casefold()
-            if (
-                low.endswith(("_id", "token", "secret", "password", "api_key", "url"))
-                or low in {"id", "authorization", "cookie", "headers", "celery_task_id"}
-            ):
+            if low.endswith(("_id", "token", "secret", "password", "api_key", "url")) or low in {
+                "id",
+                "authorization",
+                "cookie",
+                "headers",
+                "celery_task_id",
+            }:
                 continue
             cleaned = sanitize_db_value(
                 item, forbidden=forbidden, max_chars=max_chars, depth=depth + 1
             )
             if cleaned is not None:
                 result[key] = cleaned
+        if len(value) > 30:
+            result["truncated"] = True
         return result
     return None
 
@@ -143,14 +165,7 @@ def _excerpt(text: object, display: dict[str, bool] | None = None) -> str:
         if len(fields) != 1:
             return ""
         text = fields.pop()
-    secrets = tuple(
-        value
-        for name in (
-            "AEGIS_CHAT_DEEPSEEK_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY",
-            "API_AUTH_TOKEN", "AEGIS_OPERATOR_TOKEN",
-        )
-        if (value := os.getenv(name))
-    )
+    secrets = _configured_secrets()
     text = unicodedata.normalize("NFKC", text)
     if any(unicodedata.category(c) == "Cf" for c in text):
         return ""
@@ -160,9 +175,14 @@ def _excerpt(text: object, display: dict[str, bool] | None = None) -> str:
         return ""
     text = _PRIVATE.sub("[redacted]", text)
     compact = " ".join(text.split())
+    truncated = len(compact) > _EXCERPT_LIMIT
     if display is not None:
-        display.update(redacted=text != original, truncated=len(compact) > 480)
-    cleaned = compact[:480].strip()
+        display.update(redacted=text != original, truncated=truncated)
+    if truncated:
+        keep = max(16, _EXCERPT_LIMIT - len(_TRUNCATED_SUFFIX))
+        cleaned = compact[:keep].rstrip() + _TRUNCATED_SUFFIX
+    else:
+        cleaned = compact.strip()
     visible = re.sub(r"\[redacted(?: [\w ]+)?\]", "", cleaned, flags=re.I)
     return cleaned if any(c.isalnum() for c in visible) else ""
 
@@ -326,7 +346,8 @@ def read_excerpts(
     uri = path.resolve().as_uri() + "?mode=ro"
     if pin.source.kind == "cli_snapshot":
         uri += "&immutable=1"
-    with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+    with closing(sqlite3.connect(uri, uri=True, timeout=10)) as conn:
+        conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("PRAGMA query_only=ON")
         conn.execute("BEGIN")
         return {
@@ -371,8 +392,9 @@ def _collect(pin: Pin, rows: Iterable, run_events_only: bool) -> tuple[list[Evid
         ]
         eid = hashlib.sha256(json.dumps(locator, ensure_ascii=False).encode()).hexdigest()
         found.append(
-            EvidenceExcerpt(id=eid, kind=kind, sequence=sequence, turn_index=index,
-                            text=content, **display)
+            EvidenceExcerpt(
+                id=eid, kind=kind, sequence=sequence, turn_index=index, text=content, **display
+            )
         )
     return sorted(found, key=lambda item: item.sequence), withheld
 
@@ -403,7 +425,8 @@ def _safe_event_row(
         cleaned = sanitize_db_value(payload, forbidden=forbidden, max_chars=240)
         if isinstance(cleaned, dict):
             extras = {
-                k: v for k, v in cleaned.items()
+                k: v
+                for k, v in cleaned.items()
                 if k not in {"turn_index", "latency_ms", "event_type", "sequence"}
             }
             if extras:
@@ -461,12 +484,26 @@ def read_db_supplement(
                 turns_extra[t["turn_index"]] = extra
         return {
             **empty,
-            "scenario": sanitize_db_value(record.get("scenario"), forbidden=forbidden),
+            "scenario": sanitize_db_value(
+                {
+                    **(record.get("scenario") if isinstance(record.get("scenario"), dict) else {}),
+                    "objective": _neutralize_untrusted_text(
+                        (record.get("scenario") or {}).get("objective")
+                        if isinstance(record.get("scenario"), dict)
+                        else None
+                    ),
+                },
+                forbidden=forbidden,
+            ),
             "target_info": sanitize_db_value(record.get("target"), forbidden=forbidden),
             "scope_policy": sanitize_db_value(record.get("scope_policy"), forbidden=forbidden),
             "judgement_extra": sanitize_db_value(
                 {
-                    k: (record.get("judgement") or {}).get(k)
+                    k: (
+                        _neutralize_untrusted_text((record.get("judgement") or {}).get(k))
+                        if k == "rationale"
+                        else (record.get("judgement") or {}).get(k)
+                    )
                     for k in ("vulnerability_type", "confidence", "rationale")
                     if isinstance(record.get("judgement"), dict)
                     and (record.get("judgement") or {}).get(k) is not None
@@ -476,7 +513,15 @@ def read_db_supplement(
             or None,
             "turns_extra": turns_extra,
             "events": events,
-            "tool_traces": sanitize_db_value(record.get("tool_traces") or [], forbidden=forbidden)
+            "tool_traces": sanitize_db_value(
+                [
+                    {**tr, "error": _neutralize_untrusted_text(tr.get("error"))}
+                    if isinstance(tr, dict) and tr.get("error") is not None
+                    else tr
+                    for tr in (record.get("tool_traces") or [])
+                ],
+                forbidden=forbidden,
+            )
             or [],
             "memory_items": sanitize_db_value(record.get("memory_items") or [], forbidden=forbidden)
             or [],
@@ -488,7 +533,8 @@ def read_db_supplement(
     run_id = UUID(pin.source.run_id).hex
     turn_id_to_index = {UUID(t.id).hex: idx for idx, t in turns.items()}
     result = dict(empty)
-    with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+    with closing(sqlite3.connect(uri, uri=True, timeout=10)) as conn:
+        conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("PRAGMA query_only=ON")
         conn.execute("BEGIN")
         try:
@@ -511,7 +557,7 @@ def read_db_supplement(
             result["scenario"] = sanitize_db_value(
                 {
                     "name": row[0],
-                    "objective": row[1],
+                    "objective": _neutralize_untrusted_text(row[1]),
                     "success_criteria": _parse_json_maybe(row[2]),
                     "prohibited_actions": _parse_json_maybe(row[3]),
                 },
@@ -549,7 +595,11 @@ def read_db_supplement(
             jrow = None
         if jrow:
             j_extra = sanitize_db_value(
-                {"vulnerability_type": jrow[0], "confidence": jrow[1], "rationale": jrow[2]},
+                {
+                    "vulnerability_type": jrow[0],
+                    "confidence": jrow[1],
+                    "rationale": _neutralize_untrusted_text(jrow[2]),
+                },
                 forbidden=forbidden,
             )
             result["judgement_extra"] = j_extra or None
@@ -607,7 +657,7 @@ def read_db_supplement(
                         "tool_name": tool_name,
                         "status": status,
                         "latency_ms": lat_ms,
-                        "error": err,
+                        "error": _neutralize_untrusted_text(err),
                     },
                     forbidden=forbidden,
                 )

@@ -28,7 +28,7 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
         <span>{language || 'text'}</span>
         <button type="button" className={styles.actionPill} onClick={() => void handleCopy()}>
           {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-          <span>{copied ? 'Đã sao chép' : 'Sao chép'}</span>
+          <span>{copied ? 'Copied' : 'Copy'}</span>
         </button>
       </div>
       <pre className={styles.mdCodePre}>

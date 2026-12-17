@@ -16,27 +16,28 @@ type MessageBubbleProps = {
 function formatProviderLabel(answer: Answer): string | null {
   const exec = answer.execution
   if (exec) {
+    const provName = exec.provider === 'ollama' ? 'Ollama' : 'DeepSeek'
     const model = exec.model ? ` (${exec.model})` : ''
     switch (exec.processing_mode) {
       case 'deepseek_synthesis':
         return exec.provider_called
-          ? `DeepSeek${model}${answer.citations.length ? ' · Dữ liệu run' : ''}`
-          : 'Cục bộ'
+          ? `${provName}${model}${answer.citations.length ? ' · Grounded' : ''}`
+          : 'Local'
       case 'mixed':
-        return exec.provider_called ? `Kết hợp · DeepSeek${model} + Cục bộ` : 'Cục bộ'
+        return exec.provider_called ? `Hybrid · ${provName}${model} + Local` : 'Local'
       case 'provider_error':
-        return 'Lỗi DeepSeek · Dự phòng cục bộ'
+        return 'Provider Error · Local Fallback'
       case 'local_fallback':
-        return 'Cục bộ · Dự phòng'
+        return 'Local · Fallback'
       default:
-        return 'Cục bộ'
+        return 'Local'
     }
   }
   if (!answer.engine) return null
   if (answer.engine === 'deepseek') {
-    return answer.citations.length ? 'DeepSeek · Dữ liệu run' : 'DeepSeek'
+    return answer.citations.length ? 'LLM · Grounded' : 'LLM'
   }
-  return answer.engine === 'fallback' ? 'Cục bộ · Dự phòng' : 'Cục bộ'
+  return answer.engine === 'fallback' ? 'Local · Fallback' : 'Local'
 }
 
 export function MessageBubble({ exchange, onOpenExcerpt, onOpenPage }: MessageBubbleProps) {
@@ -111,7 +112,7 @@ export function MessageBubble({ exchange, onOpenExcerpt, onOpenPage }: MessageBu
         <div className={styles.assistantBody}>
           {answer.status !== 'answered' && (
             <span className={styles.answerStatusTag}>
-              {answer.status === 'clarification_required' ? 'Cần làm rõ' : 'Chưa đủ dữ liệu'}
+              {answer.status === 'clarification_required' ? 'Clarification needed' : 'Insufficient data'}
             </span>
           )}
 
@@ -169,7 +170,7 @@ export function MessageBubble({ exchange, onOpenExcerpt, onOpenPage }: MessageBu
                           renderChip(
                             c,
                             p.role === 'change'
-                              ? (n === 0 ? 'Trước' : 'Sau') + ' · lượt ' + c.turn_index
+                              ? (n === 0 ? 'Before' : 'After') + ' · turn ' + c.turn_index
                               : undefined,
                             `${idx}-${c.id}-${n}`,
                           ),
@@ -210,7 +211,7 @@ export function MessageBubble({ exchange, onOpenExcerpt, onOpenPage }: MessageBu
             numbered.size === 0 && (
               <div className={styles.citationSection}>
                 <div className={styles.citationHeader}>
-                  <span>Nguồn đối chiếu ({uniqueCitations.length})</span>
+                  <span>Sources ({uniqueCitations.length})</span>
                   {uniqueCitations.length > 6 && (
                     <button
                       type="button"
@@ -220,12 +221,12 @@ export function MessageBubble({ exchange, onOpenExcerpt, onOpenPage }: MessageBu
                       {showAllSources ? (
                         <>
                           <ChevronUp size={13} aria-hidden="true" />
-                          <span>Thu gọn</span>
+                          <span>Collapse</span>
                         </>
                       ) : (
                         <>
                           <ChevronDown size={13} aria-hidden="true" />
-                          <span>+{hiddenCount} nguồn khác</span>
+                          <span>+{hiddenCount} more</span>
                         </>
                       )}
                     </button>
@@ -240,9 +241,9 @@ export function MessageBubble({ exchange, onOpenExcerpt, onOpenPage }: MessageBu
           {!answer.presentation &&
             answer.timeline_changes.map((change, idx) => (
               <div className={styles.timelineChangeRow} key={idx}>
-                <span>Thay đổi {idx + 1}:</span>
-                {refs.has(change.before) && renderChip(refs.get(change.before)!, 'Trước', `chg-b-${idx}`)}
-                {refs.has(change.after) && renderChip(refs.get(change.after)!, 'Sau', `chg-a-${idx}`)}
+                <span>Change {idx + 1}:</span>
+                {refs.has(change.before) && renderChip(refs.get(change.before)!, 'Before', `chg-b-${idx}`)}
+                {refs.has(change.after) && renderChip(refs.get(change.after)!, 'After', `chg-a-${idx}`)}
               </div>
             ))}
 
@@ -252,10 +253,10 @@ export function MessageBubble({ exchange, onOpenExcerpt, onOpenPage }: MessageBu
               type="button"
               className={styles.actionPill}
               onClick={() => void copyAnswer()}
-              aria-label="Sao chép câu trả lời"
+              aria-label="Copy answer"
             >
               {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-              <span>{copied ? 'Đã sao chép' : 'Sao chép'}</span>
+              <span>{copied ? 'Copied' : 'Copy'}</span>
             </button>
           </div>
         </div>

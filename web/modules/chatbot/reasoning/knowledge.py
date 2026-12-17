@@ -4,7 +4,7 @@ import re
 import unicodedata
 from collections.abc import Callable, Sequence
 
-from web.modules.chatbot.contracts.schemas import Intent
+from web.modules.chatbot.contracts.schemas import Intent, Language
 
 KEYWORDS: dict[Intent, tuple[str, ...]] = {
     "help": (
@@ -115,6 +115,118 @@ HELP: dict[Intent, tuple[str, str, str]] = {
         "/analytics",
     ),
 }
+
+
+AEGIS_V2_ARCHITECTURE_KB: tuple[tuple[tuple[str, ...], str, str, str], ...] = (
+    (
+        ("ucb1", "hydra", "backtrack", "pivot_in_thread", "redagent", "red agent", "bandit"),
+        "AEGIS v2 sử dụng vòng lặp `RedAgent` kết hợp thuật toán **UCB1 Bandit** để chọn "
+        "toán tử tấn công/thăm dò theo phần thưởng thích nghi và cơ chế **Hydra Backtracking** "
+        "(`pivot_in_thread`) để quay lui, chuyển nhánh chiến lược khi gặp bế tắc.",
+        "AEGIS v2 runs a `RedAgent` loop combining **UCB1** multi-armed bandit operator "
+        "selection with **Hydra Backtracking** (`pivot_in_thread`) to pivot branches when "
+        "consecutive refusals or dead ends occur.",
+        "/help",
+    ),
+    (
+        ("safefeedback", "safe feedback", "co lap quan sat", "observation isolation"),
+        "**SafeFeedback** cô lập tín hiệu quan sát từ phản hồi Target trước khi đưa ngược "
+        "vào bộ nhớ/ngữ cảnh lập kế hoạch của `RedAgent`, giúp giảm nhiễu và hạn chế "
+        "Target điều hướng ngược bộ sinh tấn công.",
+        "**SafeFeedback** isolates observational signals from Target responses before "
+        "feeding them back into `RedAgent` planning state, preventing prompt-injection "
+        "steering from the Target.",
+        "/help",
+    ),
+    (
+        (
+            "adjudication",
+            "hybrid adjudication",
+            "dual judge",
+            "dual-judge",
+            "7 verifier",
+            "deterministic verifier",
+            "hmac",
+        ),
+        "**Hybrid Adjudication** của AEGIS v2 kết hợp **7 Deterministic Verifiers** (kiểm "
+        "chứng độc lập bằng quy tắc xác định) với **Dual-Judge** (đánh giá ngữ nghĩa hai "
+        "chiều) và **niêm phong HMAC** cho bằng chứng. Thành công chỉ được coi là xác minh "
+        "độc lập (`verified_success=True`) khi có bằng chứng xác định phù hợp.",
+        "AEGIS v2 **Hybrid Adjudication** combines **7 Deterministic Verifiers** with "
+        "**Dual-Judge** semantic evaluation and **HMAC** evidence sealing. Independent "
+        "verification (`verified_success=True`) requires deterministic verifier confirmation "
+        "rather than Judge opinion alone.",
+        "/evidence",
+    ),
+    (
+        ("surface attack map", "4 layer", "4-layer", "attack surface"),
+        "**4-Layer Surface Attack Map** mô hình hóa bề mặt tấn công theo 4 tầng (đầu "
+        "vào/ngữ cảnh, công cụ/MCP, bộ nhớ/RAG, và đầu ra/chính sách) để đo độ phủ (`Coverage`).",
+        "The **4-Layer Surface Attack Map** models the attack surface across four layers "
+        "(input/context, tools/MCP, memory/RAG, and output/policy) to track `Coverage`.",
+        "/coverage",
+    ),
+    (
+        ("early stopping", "dung som", "token theo vai tro", "red judge target"),
+        "AEGIS v2 hỗ trợ **Early Stopping** dựa trên ngưỡng `max_turns`, "
+        "`max_target_requests`, `max_tokens`, `max_cost_usd`, `timeout_seconds` hoặc khi đạt "
+        "`OBJECTIVE_VERIFIED`; đồng thời tách **token theo vai trò (Red / Judge / Target)**.",
+        "AEGIS v2 supports **Early Stopping** on `max_turns`, `max_target_requests`, "
+        "`max_tokens`, `max_cost_usd`, `timeout_seconds`, or `OBJECTIVE_VERIFIED`, and "
+        "tracks **tokens by role (Red / Judge / Target)** in Accounting.",
+        "/analytics",
+    ),
+)
+
+
+def answer_architecture_question(words: str, language: Language) -> tuple[str, str] | None:
+    """Return static verified explanation + href for AEGIS v2 architecture queries."""
+    matched: list[tuple[str, str]] = []
+    href = "/help"
+    for keywords, vi, en, item_href in AEGIS_V2_ARCHITECTURE_KB:
+        if any(f" {kw} " in words or kw in words for kw in keywords):
+            matched.append((vi if language == "vi" else en, item_href))
+            href = item_href
+    if not matched:
+        return None
+    text = "\n\n".join(dict.fromkeys(m[0] for m in matched))
+    return text, href
+
+
+def aegis_reference_context() -> str:
+    """Concise AEGIS v2 architecture and Workbench reference for Help Mode system prompts."""
+    lines = [
+        "AEGIS v2 Architecture & Workbench Reference:",
+        (
+            "- RedAgent loop: UCB1 multi-armed bandit operator selection + Hydra Backtracking "
+            "(pivot_in_thread) on consecutive refusals/dead ends."
+        ),
+        (
+            "- SafeFeedback: isolates observational signals from Target responses before "
+            "updating RedAgent planning state to prevent prompt-injection steering."
+        ),
+        (
+            "- Hybrid Adjudication: combines 7 Deterministic Verifiers with Dual-Judge "
+            "semantic evaluation and HMAC evidence sealing; verified_success=True requires "
+            "deterministic verifier confirmation."
+        ),
+        (
+            "- 4-Layer Surface Attack Map: models input/context, tools/MCP, memory/RAG, "
+            "and output/policy layers for Coverage."
+        ),
+        (
+            "- Early Stopping & Accounting: stops on max_turns, max_target_requests, "
+            "max_tokens, max_cost_usd, timeout_seconds, or OBJECTIVE_VERIFIED; tracks tokens "
+            "separately by Red, Judge, and Target roles."
+        ),
+        (
+            "- Workbench Navigation: /runs (Run History & Live Runs), /campaigns (Batch "
+            "Campaigns & Export), /evidence (Judge & Verifiers), /coverage (Surface Map), "
+            "/analytics (Token & Cost Accounting), /settings (Ollama Provider & Chatbot "
+            "Settings), /api-providers (DeepSeek/OpenAI/Ollama)."
+        ),
+    ]
+    return "\n".join(lines)
 
 
 def normalized_question(text: str) -> str:

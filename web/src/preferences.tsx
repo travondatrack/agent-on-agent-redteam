@@ -3,9 +3,9 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { BookOpen, Check, Copy, Pencil, Plus, Save, ShieldCheck, Trash2 } from 'lucide-react'
 import { Link, useBlocker, useLocation, useNavigate, useOutletContext, useSearchParams } from 'react-router-dom'
 import {
-  displayDate, label, obj, request, useData, valueOf,
-  type Data, type Model, type Profile, type ProviderDiagnostic,
-  type TransportFailureKind, type Verification, type Workspace,
+  displayDate, label, obj, request, useData, useOperatorToken, valueOf,
+  type ChatbotSettings, type Data, type Model, type OllamaStatus, type Profile,
+  type ProviderDiagnostic, type TransportFailureKind, type Verification, type Workspace,
 } from './api'
 import { RecordedConfiguration } from './research'
 import { DataList, Empty, Notice, PageTitle, Panel, Pill, QueryState, SearchBox } from './ui'
@@ -476,15 +476,378 @@ function ConfirmDelete({ profile, cancel, submit, busy, error }: {
   </dialog>
 }
 
+export function OllamaProviderPanel() {
+  const client = useQueryClient()
+  const [sharedToken, setSharedToken] = useOperatorToken()
+  const [localToken, setLocalToken] = useState('')
+  const token = sharedToken || localToken.trim()
+
+  const ollamaQuery = useQuery({
+    queryKey: ['providers/ollama'],
+    enabled: Boolean(token),
+    staleTime: 0,
+    queryFn: ({ signal }) => request<OllamaStatus>('providers/ollama', 'GET', undefined, signal, token),
+  })
+
+  const [baseUrl, setBaseUrl] = useState('http://127.0.0.1:11434')
+  const [defaultModel, setDefaultModel] = useState('qwen3:0.6b')
+  const [pullModel, setPullModel] = useState('')
+  const [message, setMessage] = useState('')
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    if (ollamaQuery.data) {
+      setBaseUrl(ollamaQuery.data.base_url)
+      setDefaultModel(ollamaQuery.data.default_model)
+    }
+  }, [ollamaQuery.data])
+
+  const ensureToken = () => {
+    const active = sharedToken || localToken.trim()
+    if (active && active !== sharedToken) setSharedToken(active)
+    if (!active) {
+      setError('Enter the Operator Token (via Operator Auth in the top bar or below).')
+      return ''
+    }
+    return active
+  }
+
+  const saveAndCheck = async () => {
+    const active = ensureToken()
+    if (!active) return
+    setBusy(true); setError(''); setMessage('')
+    try {
+      const updated = await request<OllamaStatus>('providers/ollama', 'PUT', {
+        base_url: baseUrl.trim(),
+        default_model: defaultModel.trim() || 'qwen3:0.6b',
+      }, undefined, active)
+      setBaseUrl(updated.base_url)
+      setDefaultModel(updated.default_model)
+      setMessage(
+        updated.connected
+          ? `Connected to Ollama (${updated.models.length} model(s)).`
+          : `Saved configuration, but Ollama is unreachable${updated.error ? `: ${updated.error}` : '.'}`,
+      )
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ['providers/ollama'] }),
+        client.invalidateQueries({ queryKey: ['models'] }),
+        client.invalidateQueries({ queryKey: ['chat/settings'] }),
+      ])
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save Ollama configuration.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const refreshModels = async () => {
+    const active = ensureToken()
+    if (!active) return
+    setBusy(true); setError(''); setMessage('')
+    try {
+      const updated = await ollamaQuery.refetch()
+      await client.invalidateQueries({ queryKey: ['models'] })
+      if (updated.data) {
+        setMessage(
+          updated.data.connected
+            ? `Refreshed: ${updated.data.models.length} model(s) discovered.`
+            : `Unable to connect to ${updated.data.base_url}.`,
+        )
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to refresh Ollama models.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const pullNewModel = async () => {
+    const active = ensureToken()
+    const target = pullModel.trim()
+    if (!active || !target) {
+      if (!target) setError('Enter a model name to pull (e.g. qwen3:0.6b or llama3.2:3b).')
+      return
+    }
+    setBusy(true); setError(''); setMessage('')
+    try {
+      const updated = await request<OllamaStatus>('providers/ollama/pull', 'POST', { model: target }, undefined, active)
+      setPullModel('')
+      setMessage(`Pulled ${target} (${updated.models.length} model(s) available).`)
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ['providers/ollama'] }),
+        client.invalidateQueries({ queryKey: ['models'] }),
+        client.invalidateQueries({ queryKey: ['chat/settings'] }),
+      ])
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to pull Ollama model.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const statusData = ollamaQuery.data
+  const modelOptions = Array.from(new Set([...(statusData?.models ?? []), defaultModel, 'qwen3:0.6b', 'llama3.2:3b'].filter(Boolean)))
+
+  return (
+    <Panel
+      title="Ollama Local Provider"
+      description="Connect a local or container Ollama server for Red Agent, Judge, Target, and Chatbot inference."
+      action={
+        <Pill text={statusData?.connected ? 'Connected' : 'Disconnected'} />
+      }
+    >
+      <div className="panel-section stack">
+        {!sharedToken && (
+          <label className="field">
+            <span>Operator Token (required to save or probe)</span>
+            <input
+              type="password"
+              value={localToken}
+              onChange={e => setLocalToken(e.target.value)}
+              placeholder="Enter Operator Token…"
+            />
+          </label>
+        )}
+
+        <label className="field">
+          <span>Base URL</span>
+          <input
+            type="url"
+            value={baseUrl}
+            onChange={e => setBaseUrl(e.target.value)}
+            placeholder="http://127.0.0.1:11434"
+            disabled={busy}
+          />
+        </label>
+
+        <div className="button-row">
+          {['http://ollama:11434', 'http://host.docker.internal:11434', 'http://127.0.0.1:11434'].map(preset => (
+            <button
+              key={preset}
+              type="button"
+              className="button compact"
+              disabled={busy}
+              onClick={() => setBaseUrl(preset)}
+            >
+              {preset}
+            </button>
+          ))}
+        </div>
+
+        <label className="field">
+          <span>Default Model</span>
+          <select value={defaultModel} onChange={e => setDefaultModel(e.target.value)} disabled={busy}>
+            {modelOptions.map(m => (
+              <option key={m} value={m}>{m}</option>
+            ))}
+          </select>
+        </label>
+
+        <div className="button-row">
+          <button type="button" className="button primary" disabled={busy} onClick={() => void saveAndCheck()}>
+            {busy ? 'Working…' : 'Save & Test'}
+          </button>
+          <button type="button" className="button" disabled={busy} onClick={() => void refreshModels()}>
+            Refresh Models
+          </button>
+        </div>
+
+        <div className="button-row" style={{ alignItems: 'flex-end' }}>
+          <label className="field" style={{ flex: 1 }}>
+            <span>Pull Model (ollama pull)</span>
+            <input
+              type="text"
+              value={pullModel}
+              onChange={e => setPullModel(e.target.value)}
+              placeholder="e.g. qwen3:0.6b, llama3.2:3b, mistral:7b"
+              disabled={busy}
+            />
+          </label>
+          <button type="button" className="button" disabled={busy} onClick={() => void pullNewModel()}>
+            Pull Model
+          </button>
+        </div>
+
+        {message && <Notice>{message}</Notice>}
+        {error && <Notice error>{error}</Notice>}
+        {statusData?.error && !error && <Notice>{statusData.error}</Notice>}
+      </div>
+    </Panel>
+  )
+}
+
+function ChatbotSettingsPanel() {
+  const client = useQueryClient()
+  const [sharedToken, setSharedToken] = useOperatorToken()
+  const [localToken, setLocalToken] = useState('')
+  const token = sharedToken || localToken.trim()
+
+  const modelsQuery = useData<Model[]>('models')
+  const chatSettingsQuery = useQuery({
+    queryKey: ['chat/settings'],
+    enabled: Boolean(token),
+    staleTime: 0,
+    queryFn: ({ signal }) => request<ChatbotSettings>('chat/settings', 'GET', undefined, signal, token),
+  })
+
+  const [enabled, setEnabled] = useState(true)
+  const [llmEnabled, setLlmEnabled] = useState(true)
+  const [reportsEnabled, setReportsEnabled] = useState(true)
+  const [provider, setProvider] = useState<'auto' | 'deepseek' | 'ollama'>('auto')
+  const [model, setModel] = useState('')
+  const [message, setMessage] = useState('')
+  const [error, setError] = useState('')
+  const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    if (chatSettingsQuery.data) {
+      setEnabled(chatSettingsQuery.data.enabled)
+      setLlmEnabled(chatSettingsQuery.data.llm_enabled)
+      setReportsEnabled(chatSettingsQuery.data.reports_enabled)
+      setProvider(chatSettingsQuery.data.provider)
+      setModel(chatSettingsQuery.data.model)
+    }
+  }, [chatSettingsQuery.data])
+
+  const availableModels = (modelsQuery.data ?? []).filter(item => {
+    if (item.metadata_only || item.provider === 'mock') return false
+    if (provider === 'deepseek') return item.provider === 'deepseek'
+    if (provider === 'ollama') return item.provider === 'ollama'
+    return item.provider === 'deepseek' || item.provider === 'ollama'
+  })
+
+  const save = async () => {
+    const active = sharedToken || localToken.trim()
+    if (active && active !== sharedToken) setSharedToken(active)
+    if (!active) {
+      setError('Enter the Operator Token to save Chatbot settings.')
+      return
+    }
+    setSaving(true); setError(''); setMessage('')
+    try {
+      const updated = await request<ChatbotSettings>('chat/settings', 'PUT', {
+        enabled,
+        llm_enabled: llmEnabled,
+        reports_enabled: reportsEnabled,
+        provider,
+        model: model.trim(),
+      }, undefined, active)
+      setMessage(
+        updated.enabled
+          ? `Saved Chatbot settings (${updated.active_provider ? `${updated.active_provider}:${updated.active_model}` : 'Local mode'}).`
+          : 'Saved: Chatbot Workbench is disabled.',
+      )
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ['chat/status'] }),
+        client.invalidateQueries({ queryKey: ['chat/settings'] }),
+        client.invalidateQueries({ queryKey: ['capabilities'] }),
+        client.invalidateQueries({ queryKey: ['models'] }),
+      ])
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save Chatbot settings.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Panel
+      title="Chatbot Settings (Research Assistant)"
+      description="Enable or disable the Chatbot, select an LLM provider (DeepSeek or Ollama), and control report synthesis dynamically."
+      action={
+        chatSettingsQuery.data && (
+          <Pill text={chatSettingsQuery.data.provider_ready ? `${chatSettingsQuery.data.active_provider}:${chatSettingsQuery.data.active_model}` : 'Local / Standby'} />
+        )
+      }
+    >
+      <div className="panel-section stack">
+        {!sharedToken && (
+          <label className="field">
+            <span>Operator Token</span>
+            <input
+              type="password"
+              value={localToken}
+              onChange={e => setLocalToken(e.target.value)}
+              placeholder="Enter Operator Token…"
+            />
+          </label>
+        )}
+
+        <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} disabled={saving} />
+          <span>Enable Chatbot Workbench (Chat tab &amp; RunChatWidget)</span>
+        </label>
+
+        <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <input type="checkbox" checked={llmEnabled} onChange={e => setLlmEnabled(e.target.checked)} disabled={saving || !enabled} />
+          <span>Use LLM for analysis &amp; synthesis</span>
+        </label>
+
+        <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <input type="checkbox" checked={reportsEnabled} onChange={e => setReportsEnabled(e.target.checked)} disabled={saving || !enabled || !llmEnabled} />
+          <span>Enable deep report synthesis</span>
+        </label>
+
+        <label className="field">
+          <span>Chatbot Provider</span>
+          <select
+            value={provider}
+            onChange={e => {
+              setProvider(e.target.value as 'auto' | 'deepseek' | 'ollama')
+              setModel('')
+            }}
+            disabled={saving || !enabled || !llmEnabled}
+          >
+            <option value="auto">Auto (prefer DeepSeek, fallback to Ollama)</option>
+            <option value="deepseek">DeepSeek</option>
+            <option value="ollama">Ollama Local</option>
+          </select>
+        </label>
+
+        <label className="field">
+          <span>Chatbot Model</span>
+          <select
+            value={model}
+            onChange={e => setModel(e.target.value)}
+            disabled={saving || !enabled || !llmEnabled}
+          >
+            <option value="">Provider default</option>
+            {availableModels.map(item => (
+              <option
+                key={`${item.provider}:${item.model}`}
+                value={provider === 'auto' ? `${item.provider}:${item.model}` : item.model}
+              >
+                {item.provider}:{item.model} ({item.connection_status})
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <div className="button-row">
+          <button type="button" className="button primary" disabled={saving} onClick={() => void save()}>
+            {saving ? 'Saving…' : 'Save Chatbot Settings'}
+          </button>
+        </div>
+
+        {message && <Notice>{message}</Notice>}
+        {error && <Notice error>{error}</Notice>}
+      </div>
+    </Panel>
+  )
+}
+
 export function SettingsPage() {
   const { theme, setTheme } = useOutletContext<{ theme: string; setTheme: (theme: string) => void }>()
   const status = useData<Workspace>('status')
   return <>
-    <PageTitle title="Settings" description="Manage appearance and inspect the local workspace connection." />
+    <PageTitle title="Settings" description="Manage appearance, local Ollama provider, Chatbot settings, and workspace connection." />
     <Panel title="Appearance"><div className="button-row padded">
       {['light', 'dark'].map(item => <button type="button" key={item} className={'button' + (theme === item ? ' selected-button' : '')}
         aria-pressed={theme === item} onClick={() => setTheme(item)}>{theme === item && <Check size={16} />}{label(item)} theme</button>)}
     </div></Panel>
+    <OllamaProviderPanel />
+    <ChatbotSettingsPanel />
     <Panel title="Workspace connection" action={<ShieldCheck size={19} />}>
       <QueryState query={status}>{data => <>
         <DataList data={data} fields={[['mode', 'Data mode'], ['status', 'Data availability'], ['local_history', 'CLI history selected']]} />

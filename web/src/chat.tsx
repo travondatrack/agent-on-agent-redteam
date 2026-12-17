@@ -11,7 +11,7 @@ export function ChatErrorNotice({ error, retry }: { error: unknown; retry?: () =
 export function ChatPage() {
   return (
     <ChatbotErrorBoundary>
-      <Suspense fallback={<div className="panel padded">Đang tải AEGIS Research Assistant…</div>}>
+      <Suspense fallback={<div className="panel padded">Loading AEGIS Research Assistant…</div>}>
         <LazyChatbotWorkspacePage />
       </Suspense>
     </ChatbotErrorBoundary>

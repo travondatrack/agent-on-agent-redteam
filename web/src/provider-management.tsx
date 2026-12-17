@@ -2,6 +2,7 @@ import { useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
 import { displayDate, label, request, useOperatorToken, type ProviderDiagnostic } from './api'
+import { OllamaProviderPanel } from './preferences'
 import { DataList, Notice, PageTitle, Panel, QueryState } from './ui'
 
 type Provider = 'deepseek' | 'openai'
@@ -257,5 +258,6 @@ export function ApiProviders() {
         </div>
       }}</QueryState>
     </Panel>
+    <OllamaProviderPanel />
   </>
 }

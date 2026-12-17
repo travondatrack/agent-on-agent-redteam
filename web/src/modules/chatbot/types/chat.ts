@@ -1,4 +1,4 @@
-export type SourceKind = 'web_sqlite' | 'cli_snapshot' | 'archive'
+export type SourceKind = 'web_sqlite' | 'cli_snapshot' | 'archive' | 'campaign' | 'compare'
 export type Language = 'vi' | 'en'
 
 export type Source = {
@@ -6,11 +6,19 @@ export type Source = {
   label: string
   run_key: string
   run_id: string
+  is_live?: boolean
+  snapshot_turns?: number | null
+  campaign_id?: string | null
+  run_keys?: string[]
 }
 
 export type Session = {
   id: string
-  scope?: { kind: 'help' } | { kind: 'run'; run_key: string }
+  scope?:
+    | { kind: 'help' }
+    | { kind: 'run'; run_key: string; is_live?: boolean; snapshot_turns?: number | null }
+    | { kind: 'campaign'; campaign_id: string; label?: string | null }
+    | { kind: 'compare'; run_keys: string[] }
   title: string
   created_at?: string
   updated_at: string
@@ -21,7 +29,7 @@ export type Session = {
 
 export type Citation = {
   id: string
-  kind: 'runs' | 'evidence' | 'coverage' | 'analytics' | 'help' | 'excerpt' | string
+  kind: 'runs' | 'campaigns' | 'evidence' | 'coverage' | 'analytics' | 'help' | 'excerpt' | string
   label: string
   source?: Source | null
   turn_index: number | null
@@ -104,6 +112,9 @@ export type SessionsPage = {
 export type Capabilities = {
   provider: boolean
   reports: boolean
+  active_provider?: string | null
+  active_model?: string | null
+  provider_ready?: boolean
 }
 
 export type RunBinding = {

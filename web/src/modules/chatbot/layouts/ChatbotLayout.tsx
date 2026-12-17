@@ -21,7 +21,7 @@ export function ChatbotLayout({
         <button
           type="button"
           className={styles.drawerScrim}
-          aria-label="Đóng danh sách hội thoại"
+          aria-label="Close conversation sidebar"
           tabIndex={-1}
           onClick={onDismissSidebar}
         />

@@ -2,7 +2,7 @@ import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, FastAPI, Request, Response
@@ -14,8 +14,12 @@ from starlette.exceptions import HTTPException
 from app.model_clients.base import ModelClient
 from web.contracts import ArchiveArtifact, RunDetail
 from web.modules.chatbot.contracts.schemas import (
+    CampaignScope,
     ChatError,
     ChatSession,
+    CompareScope,
+    CreateCampaignSession,
+    CreateCompareSession,
     CreateSession,
     EvidenceExcerpt,
     Exchange,
@@ -30,9 +34,12 @@ from web.modules.chatbot.providers.deepseek import DeepSeekClassifier
 from web.modules.chatbot.retrieval.sources import RunSources
 from web.modules.chatbot.services.orchestrator import ChatService
 from web.modules.chatbot.settings.config import (
+    ChatbotSettingsData,
+    ChatbotSettingsRead,
+    ChatbotSettingsStore,
     chat_enabled,
-    deepseek_enabled,
     reports_enabled,
+    resolve_chatbot_provider,
 )
 
 
@@ -53,24 +60,49 @@ class ChatMountContext:
     cli_snapshot_version: Callable[[], tuple[int, int] | None]
     archive_root: Path
     archive_artifacts: Mapping[str, ArchiveArtifact]
+    campaigns: Any = None
+    providers: Any = None
+    settings: Any = None
     create_deepseek_client: Callable[[], ModelClient] | None = None
 
 
 def mount_chat(context: ChatMountContext) -> None:
-    if not context.local_non_demo or not chat_enabled():
+    if not context.local_non_demo:
         return
     try:
         chat = FastAPI(
             openapi_url=None, docs_url=None, redoc_url=None, default_response_class=ChatJSONResponse
         )
         store = ChatStore(context.state_dir)
+        settings_store = ChatbotSettingsStore(context.state_dir)
         sources = RunSources(context)
         classifier = (
             DeepSeekClassifier(context.create_deepseek_client)
-            if deepseek_enabled() and context.create_deepseek_client is not None
+            if context.create_deepseek_client is not None
             else None
         )
-        service = ChatService(store, sources, classifier, reports=reports_enabled())
+        service = ChatService(
+            store,
+            sources,
+            classifier,
+            reports=reports_enabled(),
+            settings_store=settings_store,
+            provider_resolver=lambda: (
+                resolve_chatbot_provider(
+                    settings_store.read(), context.settings, context.providers
+                )[:3]
+                if context.settings is not None
+                else (
+                    (
+                        "deepseek"
+                        if classifier is not None and settings_store.read().llm_enabled
+                        else None
+                    ),
+                    settings_store.read().model or "deepseek-flash",
+                    bool(classifier is not None and settings_store.read().llm_enabled),
+                )
+            ),
+        )
     except Exception:  # Isolate Workbench startup from optional Chatbot initialization errors.
         logging.getLogger("uvicorn.error").exception("Failed to initialize Chatbot module")
         return
@@ -99,27 +131,103 @@ def mount_chat(context: ChatMountContext) -> None:
             {"detail": exc.detail, "code": code}, status_code=exc.status_code, headers=exc.headers
         )
 
-    @chat.get("/status")
-    def status() -> dict[str, bool]:
-        return {"enabled": True}
+    def _settings_read() -> ChatbotSettingsRead:
+        cfg = settings_store.read()
+        if context.settings is not None:
+            active_prov, active_model, ready, reason = resolve_chatbot_provider(
+                cfg, context.settings, context.providers
+            )
+        else:
+            active_prov = "deepseek" if classifier is not None and cfg.llm_enabled else None
+            active_model = cfg.model or ("deepseek-flash" if active_prov else None)
+            ready = bool(classifier is not None and cfg.llm_enabled)
+            reason = None if ready else ("llm_disabled" if not cfg.llm_enabled else "unavailable")
+        return ChatbotSettingsRead(
+            enabled=cfg.enabled,
+            llm_enabled=cfg.llm_enabled,
+            reports_enabled=cfg.reports_enabled,
+            provider=cfg.provider,
+            model=cfg.model,
+            active_provider=active_prov,
+            active_model=active_model,
+            provider_ready=ready,
+            reason=reason,
+        )
 
-    @secured.post("/sessions", status_code=201)
-    def create(payload: CreateSession) -> ChatSession:
+    @chat.get("/status")
+    def status(response: Response) -> dict[str, bool]:
+        if not settings_store.path.is_file() and not chat_enabled():
+            response.status_code = 404
+            return {"enabled": False}
+        cfg = settings_store.read()
+        return {"enabled": cfg.enabled}
+
+    @secured.get("/settings", response_model=ChatbotSettingsRead)
+    def get_settings_route() -> ChatbotSettingsRead:
+        return _settings_read()
+
+    @secured.put("/settings", response_model=ChatbotSettingsRead)
+    @secured.post("/settings", response_model=ChatbotSettingsRead)
+    def update_settings_route(payload: ChatbotSettingsData) -> ChatbotSettingsRead:
+        saved = settings_store.save(payload)
+        service.reports = saved.reports_enabled
+        return _settings_read()
+
+    def _create_session_for_scope(payload: CreateSession) -> ChatSession:
+        if not settings_store.read().enabled:
+            raise ChatError(404, "chat_disabled", "Chatbot is disabled in Settings.")
         pin = None
         if isinstance(payload.scope, RunScope):
             pin, run = sources.resolve(payload.scope.run_key)
             if payload.expected_pin and pin.fingerprint() != payload.expected_pin:
                 raise ChatError(
-                    409, "source_changed", "Nguồn run đã thay đổi. Hãy mở lại chi tiết run."
+                    409, "source_changed", "Run source changed. Reopen Run details to continue."
                 )
-            if run.run.terminal is not True:
-                raise ChatError(409, "run_not_terminal", "Select a confirmed terminal run.")
             return store.create(payload, pin, run.run.title)
+        if isinstance(payload.scope, CampaignScope):
+            pin, camp = sources.resolve_campaign(payload.scope.campaign_id)
+            return store.create(payload, pin, camp.name)
+        if isinstance(payload.scope, CompareScope):
+            pin, records = sources.resolve_compare(payload.scope.run_keys)
+            title = " vs ".join(r.run.title[:24] for r in records[:3])
+            if len(records) > 3:
+                title += f" (+{len(records) - 3})"
+            return store.create(payload, pin, title)
         return store.create(payload, pin)
 
+    @secured.post("/sessions", status_code=201)
+    def create(payload: CreateSession) -> ChatSession:
+        return _create_session_for_scope(payload)
+
+    @secured.post("/sessions/campaign", status_code=201)
+    def create_campaign(payload: CreateCampaignSession) -> ChatSession:
+        return _create_session_for_scope(
+            CreateSession(
+                scope=CampaignScope(kind="campaign", campaign_id=payload.campaign_id),
+                language=payload.language,
+            )
+        )
+
+    @secured.post("/sessions/compare", status_code=201)
+    def create_compare(payload: CreateCompareSession) -> ChatSession:
+        return _create_session_for_scope(
+            CreateSession(
+                scope=CompareScope(kind="compare", run_keys=payload.run_keys),
+                language=payload.language,
+            )
+        )
+
     @secured.get("/capabilities")
-    def capabilities() -> dict[str, bool]:
-        return {"provider": classifier is not None, "reports": bool(classifier and service.reports)}
+    def capabilities() -> dict[str, Any]:
+        info = _settings_read()
+        has_llm = bool(classifier is not None and info.llm_enabled and info.provider_ready)
+        return {
+            "provider": has_llm,
+            "reports": bool(has_llm and info.reports_enabled),
+            "active_provider": info.active_provider,
+            "active_model": info.active_model,
+            "provider_ready": info.provider_ready,
+        }
 
     @secured.get("/sessions")
     def sessions() -> SessionsPage:
@@ -163,7 +271,13 @@ def mount_chat(context: ChatMountContext) -> None:
         items = store.messages(sid, before=seq + 1).items
         if state.pin and items and items[-1].seq == seq:
             for c in items[-1].answer.citations:
-                if c.kind == "excerpt" and c.id == eid and c.source == state.pin.source:
+                if (
+                    c.kind == "excerpt"
+                    and c.id == eid
+                    and c.source is not None
+                    and c.source.kind == state.pin.source.kind
+                    and c.source.run_key == state.pin.source.run_key
+                ):
                     item = sources.find_excerpt(state.pin, c.turn_index, eid)
                     if item is not None:
                         response.headers["Cache-Control"] = "no-store"

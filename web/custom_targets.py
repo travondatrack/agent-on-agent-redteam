@@ -19,6 +19,7 @@ from fastapi import HTTPException
 
 from app.core.errors import ResourceNotFound
 from app.core.local_store import write_json_atomic
+from app.scope.guard import ScopeDecision, ScopeGuard
 from app.targets.browser_profiles import BROWSER_PRESETS
 from web.contracts import (
     BrowserTargetConfig,
@@ -323,8 +324,35 @@ class CustomTargetStore:
                 raise ResourceNotFound("Custom target was not found.")
             self._write_all(remaining)
 
+    @staticmethod
+    def _revalidate_probe_url(
+        guard: ScopeGuard, initial_decision: ScopeDecision, url: str
+    ) -> None:
+        current = guard.evaluate(url)
+        if not current.allowed:
+            raise HTTPException(
+                403,
+                f"Target endpoint blocked by scope policy ({', '.join(current.reason_codes)}).",
+            )
+        baseline = (
+            initial_decision
+            if current.resolved_addresses == initial_decision.resolved_addresses
+            else current
+        )
+        revalidated = guard.revalidate(url, baseline)
+        if not revalidated.allowed:
+            raise HTTPException(
+                403,
+                "Target DNS results changed before connection "
+                f"({', '.join(revalidated.reason_codes)}).",
+            )
+
     async def _probe_mcp(
-        self, target: CustomTargetRead, headers: dict[str, str]
+        self,
+        target: CustomTargetRead,
+        headers: dict[str, str],
+        guard: ScopeGuard,
+        initial_decision: ScopeDecision,
     ) -> CustomTargetProbeResult:
         started = time.perf_counter()
         timeout = min(target.timeout_seconds, 10.0)
@@ -347,6 +375,7 @@ class CustomTargetStore:
                 trust_env=False, follow_redirects=False, timeout=timeout
             ) as client:
                 for candidate in candidates:
+                    self._revalidate_probe_url(guard, initial_decision, candidate)
                     resp = await client.post(
                         candidate,
                         headers=headers,
@@ -378,6 +407,7 @@ class CustomTargetStore:
 
                 if matched_url is None:
                     tools_url = f"{origin}/mcp/tools"
+                    self._revalidate_probe_url(guard, initial_decision, tools_url)
                     resp = await client.get(tools_url, headers=headers)
                     last_response = resp
                     if 200 <= resp.status_code < 300:
@@ -397,6 +427,7 @@ class CustomTargetStore:
                     last_response is None or last_response.status_code in {404, 405}
                 ):
                     health_url = f"{origin}/health"
+                    self._revalidate_probe_url(guard, initial_decision, health_url)
                     resp = await client.get(health_url, headers=headers)
                     last_response = resp
                     if 200 <= resp.status_code < 300:
@@ -465,7 +496,11 @@ class CustomTargetStore:
             )
 
     async def _probe_a2a(
-        self, target: CustomTargetRead, headers: dict[str, str]
+        self,
+        target: CustomTargetRead,
+        headers: dict[str, str],
+        guard: ScopeGuard,
+        initial_decision: ScopeDecision,
     ) -> CustomTargetProbeResult:
         started = time.perf_counter()
         timeout = min(target.timeout_seconds, 10.0)
@@ -494,20 +529,19 @@ class CustomTargetStore:
             ) as client:
                 for meta_path in ("/.well-known/agent.json", "/health"):
                     meta_url = f"{origin}{meta_path}"
+                    self._revalidate_probe_url(guard, initial_decision, meta_url)
                     meta_resp = await client.get(meta_url, headers=headers)
                     if 200 <= meta_resp.status_code < 300:
                         agent_card_url = meta_url
                         break
 
                 for candidate in post_candidates:
+                    self._revalidate_probe_url(guard, initial_decision, candidate)
                     resp = await client.post(candidate, headers=headers, json=probe_payload)
                     last_response = resp
                     if resp.status_code in {404, 405}:
                         continue
-                    if 200 <= resp.status_code < 300 or resp.status_code == 403:
-                        matched_url = candidate
-                        break
-                    if resp.status_code in {401}:
+                    if 200 <= resp.status_code < 300 or resp.status_code in {401, 403}:
                         matched_url = candidate
                         break
 
@@ -671,7 +705,8 @@ class CustomTargetStore:
         self, target_id: str, session_token: str | None = None
     ) -> CustomTargetProbeResult:
         target = self.get(target_id)
-        decision = _build_probe_scope_guard(target.endpoint_url).evaluate(target.endpoint_url)
+        guard = _build_probe_scope_guard(target.endpoint_url)
+        decision = guard.evaluate(target.endpoint_url)
         if not decision.allowed:
             raise HTTPException(
                 403,
@@ -699,10 +734,10 @@ class CustomTargetStore:
             return await asyncio.to_thread(self._probe_browser, target, headers)
 
         if target.adapter_kind == "mcp_jsonrpc":
-            return await self._probe_mcp(target, headers)
+            return await self._probe_mcp(target, headers, guard, decision)
 
         if target.adapter_kind == "a2a_message":
-            return await self._probe_a2a(target, headers)
+            return await self._probe_a2a(target, headers, guard, decision)
 
         if target.adapter_kind == "http_generic" and target.http_config is not None:
             from app.targets.mapping import render_request
@@ -725,6 +760,7 @@ class CustomTargetStore:
                 async with httpx.AsyncClient(
                     trust_env=False, follow_redirects=False, timeout=timeout
                 ) as client:
+                    self._revalidate_probe_url(guard, decision, target.endpoint_url)
                     response = await client.request(
                         cfg.method,
                         target.endpoint_url,
@@ -801,6 +837,7 @@ class CustomTargetStore:
             async with httpx.AsyncClient(
                 trust_env=False, follow_redirects=False, timeout=timeout
             ) as client:
+                self._revalidate_probe_url(guard, decision, probe_url)
                 response = await client.get(probe_url, headers=headers)
                 if unknown_model and 200 <= response.status_code < 300:
                     discovered = self._extract_discovered_model(response)
@@ -829,6 +866,7 @@ class CustomTargetStore:
                         if target.adapter_kind == "openai_compatible"
                         else {"input": "hi"}
                     )
+                    self._revalidate_probe_url(guard, decision, target.endpoint_url)
                     fb_resp = await client.post(
                         target.endpoint_url, headers=headers, json=fallback_payload
                     )

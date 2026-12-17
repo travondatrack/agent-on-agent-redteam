@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 
 Language = Literal["vi", "en"]
 Intent = Literal["help", "summary", "stop", "judge", "coverage", "accounting"]
-SourceKind = Literal["web_sqlite", "cli_snapshot", "archive"]
+SourceKind = Literal["web_sqlite", "cli_snapshot", "archive", "campaign", "compare"]
 RunKey = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_-]{1,128}$")]
 
 
@@ -191,12 +191,59 @@ class HelpScope(Contract):
 class RunScope(Contract):
     kind: Literal["run"]
     run_key: RunKey
+    is_live: bool = False
+    snapshot_turns: int | None = None
+
+
+class CampaignScope(Contract):
+    kind: Literal["campaign"]
+    campaign_id: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)
+    ]
+    label: str | None = None
+
+
+class CompareScope(Contract):
+    kind: Literal["compare"]
+    run_keys: Annotated[list[RunKey], Field(min_length=2, max_length=5)]
+
+    @field_validator("run_keys")
+    @classmethod
+    def validate_unique_run_keys(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("Duplicate run_keys are not allowed")
+        return value
+
+
+ChatScope = Annotated[
+    HelpScope | RunScope | CampaignScope | CompareScope,
+    Field(discriminator="kind"),
+]
 
 
 class CreateSession(Contract):
-    scope: Annotated[HelpScope | RunScope, Field(discriminator="kind")]
-    language: Language = "vi"
+    scope: ChatScope
+    language: Language = "en"
     expected_pin: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")] | None = None
+
+
+class CreateCampaignSession(Contract):
+    campaign_id: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)
+    ]
+    language: Language = "en"
+
+
+class CreateCompareSession(Contract):
+    run_keys: Annotated[list[RunKey], Field(min_length=2, max_length=5)]
+    language: Language = "en"
+
+    @field_validator("run_keys")
+    @classmethod
+    def validate_unique_run_keys(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("Duplicate run_keys are not allowed")
+        return value
 
 
 class RenameSession(Contract):
@@ -221,6 +268,13 @@ class Source(Contract):
     label: str
     run_key: RunKey
     run_id: str
+    is_live: bool = False
+    snapshot_turns: int | None = None
+    campaign_id: str | None = None
+    run_keys: list[RunKey] = Field(default_factory=list)
+
+
+ChatSource = Source
 
 
 class Pin(Contract):
@@ -233,7 +287,7 @@ class Pin(Contract):
 
 class ChatSession(Contract):
     id: UUID
-    scope: HelpScope | RunScope
+    scope: HelpScope | RunScope | CampaignScope | CompareScope
     title: str
     language: Language
     source: Source | None
@@ -258,7 +312,7 @@ class EvidenceSelection(Contract):
 
 class Citation(Contract):
     id: str
-    kind: Literal["runs", "evidence", "coverage", "analytics", "help", "excerpt"]
+    kind: Literal["runs", "campaigns", "evidence", "coverage", "analytics", "help", "excerpt"]
     label: str
     source: Source | None = None
     turn_index: int | None = None
@@ -271,7 +325,7 @@ class TimelineChange(Contract):
 
 
 class Answer(Contract):
-    engine: Literal["deepseek", "local", "fallback"] | None = None
+    engine: Literal["deepseek", "ollama", "local", "fallback"] | None = None
     execution: ExecutionMeta | None = None
     status: Literal["answered", "clarification_required", "insufficient_data"]
     text: str

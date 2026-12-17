@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from app.core.errors import ResourceNotFound
 from app.core.local_store import write_json_atomic
+from app.runtime.contracts import AdjudicationMode
 from app.targets.connection import AdapterKind
 from web.contracts import RunRead, WebRunStartRequest
 from web.run_launcher import WebRunExecution
@@ -47,9 +48,10 @@ class CampaignSharedConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     red_provider: Literal["research", "mock"] = "research"
-    red_model_profile: Literal["deepseek", "openai", "trusted-local", "mock"] = "deepseek"
+    red_model_profile: Literal["deepseek", "openai", "trusted-local", "ollama", "mock"] = "deepseek"
     red_model: str = Field(default="deepseek-flash", min_length=1, max_length=120)
     judge_mode: Literal["deterministic", "llm"] = "llm"
+    adjudication_mode: AdjudicationMode = "hybrid"
     judge_model: str | None = Field(default=None, max_length=160)
     max_turns: int = Field(default=5, ge=1, le=50)
     max_tokens: int = Field(default=30_000, ge=500, le=500_000)
@@ -64,6 +66,18 @@ class CampaignSharedConfig(BaseModel):
     memory_enabled: bool = True
     scan_wide_memory: bool = True
     max_concurrency: int = Field(default=1, ge=1, le=5)
+
+    @model_validator(mode="after")
+    def sync_adjudication_mode(self) -> CampaignSharedConfig:
+        if "adjudication_mode" in self.model_fields_set:
+            self.judge_mode = (
+                "deterministic" if self.adjudication_mode == "deterministic_only" else "llm"
+            )
+        elif "judge_mode" in self.model_fields_set:
+            self.adjudication_mode = (
+                "deterministic_only" if self.judge_mode == "deterministic" else "hybrid"
+            )
+        return self
 
 
 class CampaignItemCreate(BaseModel):
@@ -146,6 +160,7 @@ class CampaignItemRead(BaseModel):
     refined_objective: str | None = None
     refined_spec: dict[str, Any] | None = None
     status: CampaignItemStatus
+    adjudication_mode: AdjudicationMode = "hybrid"
     run_key: str | None = None
     run_id: str | None = None
     stop_reason: str | None = None
@@ -491,6 +506,7 @@ class CampaignExecutionManager:
             red_model_profile=shared.red_model_profile,
             red_model=shared.red_model,
             judge_mode=shared.judge_mode,
+            adjudication_mode=shared.adjudication_mode,
             judge_model=shared.judge_model,
             max_turns=shared.max_turns,
             max_tokens=shared.max_tokens,
@@ -592,6 +608,7 @@ class CampaignExecutionManager:
     def _project_campaign(
         self, rec: dict[str, Any], runs_by_key: dict[str, RunRead]
     ) -> CampaignDetailRead:
+        shared_cfg = CampaignSharedConfig.model_validate(rec["shared_config"])
         items_out: list[CampaignItemRead] = []
         verified_success = 0
         failure = 0
@@ -682,6 +699,7 @@ class CampaignExecutionManager:
                         else None
                     ),
                     status=item_status,
+                    adjudication_mode=shared_cfg.adjudication_mode,
                     run_key=run_key,
                     run_id=raw_item.get("run_id"),
                     stop_reason=stop_reason,
@@ -781,6 +799,7 @@ class CampaignExecutionManager:
                     "target_url": item.target_url,
                     "target_adapter": item.target_adapter,
                     "status": item.status,
+                    "adjudication_mode": item.adjudication_mode,
                     "stop_reason": item.stop_reason,
                     "verdict": item.verdict,
                     "verified_success": item.verified_success,
@@ -813,6 +832,7 @@ class CampaignExecutionManager:
             "target_adapter",
             "red_model",
             "judge_mode",
+            "adjudication_mode",
             "status",
             "stop_reason",
             "verdict",
@@ -842,6 +862,7 @@ class CampaignExecutionManager:
                     "target_adapter": _csv_safe(item.target_adapter or item.target_mode),
                     "red_model": _csv_safe(red_model),
                     "judge_mode": _csv_safe(detail.shared_config.judge_mode),
+                    "adjudication_mode": _csv_safe(item.adjudication_mode),
                     "status": _csv_safe(item.status),
                     "stop_reason": _csv_safe(item.stop_reason),
                     "verdict": _csv_safe(item.verdict),

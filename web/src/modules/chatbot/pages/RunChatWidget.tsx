@@ -68,8 +68,8 @@ function RunChatInner({ detail }: { detail: RunDetail }) {
       try {
         const current = await fetchRunDetailReadOnly(run.key, controller.signal)
         if (controller.signal.aborted || getOperatorToken() !== token) return
-        if (widgetKey(current) !== openKey || current.run.terminal !== true) {
-          if (current.run.terminal === true) writeSessionStorage(widgetKey(current), '1')
+        if (widgetKey(current) !== openKey && current.run.terminal === true) {
+          writeSessionStorage(widgetKey(current), '1')
           workbench.setQueryData([path], current)
           return
         }
@@ -107,7 +107,7 @@ function RunChatInner({ detail }: { detail: RunDetail }) {
           onClick={() => void expand()}
         >
           <MessageSquare size={18} aria-hidden="true" />
-          <span>Hỏi về run này</span>
+          <span>Ask about this run</span>
         </button>
       )}
 
@@ -117,7 +117,7 @@ function RunChatInner({ detail }: { detail: RunDetail }) {
           ref={widgetRef}
           hidden={!visible}
           className={styles.widgetWindow}
-          aria-label="Hỏi về run này"
+          aria-label="Ask about this run"
           onKeyDown={event => {
             if (event.key === 'Escape' && !event.defaultPrevented) {
               event.preventDefault()
@@ -131,14 +131,17 @@ function RunChatInner({ detail }: { detail: RunDetail }) {
             </span>
             <div className={styles.widgetHeadingCopy}>
               <h2 title={run.title}>{run.title}</h2>
-              <small>Run · {run.id.slice(0, 8)}</small>
+              <small>
+                Run · {run.id.slice(0, 8)}
+                {run.terminal !== true && ' · Live Snapshot'}
+              </small>
             </div>
             {activeSid && (
               <button
                 type="button"
                 className={styles.iconBtn}
-                title="Mở trong AEGIS Research Assistant"
-                aria-label="Mở trong AEGIS Research Assistant"
+                title="Open in AEGIS Research Assistant"
+                aria-label="Open in AEGIS Research Assistant"
                 onClick={() => navigate('/chat/' + activeSid)}
               >
                 <Maximize2 size={15} aria-hidden="true" />
@@ -148,7 +151,7 @@ function RunChatInner({ detail }: { detail: RunDetail }) {
               ref={minimizeRef}
               type="button"
               className={styles.iconBtn}
-              aria-label="Thu nhỏ hội thoại"
+              aria-label="Minimize conversation"
               onClick={collapse}
             >
               <Minus size={17} aria-hidden="true" />
@@ -172,7 +175,7 @@ function RunChatInner({ detail }: { detail: RunDetail }) {
           ) : (
             <div style={{ padding: 12 }}>
               <div className={styles.errorBanner} role="alert">
-                Chưa xác minh được nguồn của run này.
+                Unable to verify the source of this run.
               </div>
             </div>
           )}
@@ -199,9 +202,9 @@ function RunWidgetSessions({
   const [error, setError] = useState<unknown>()
 
   async function spawnSession(): Promise<Session> {
-    if (getOperatorToken() !== token) throw new Error('Operator Auth đã thay đổi.')
-    const session = await createRunSession(token, run.key, run.pin, 'vi')
-    if (!belongsToRun(session, run)) throw new Error('Phiên trả về không khớp với nguồn của run.')
+    if (getOperatorToken() !== token) throw new Error('Operator Auth has changed.')
+    const session = await createRunSession(token, run.key, run.pin, 'en')
+    if (!belongsToRun(session, run)) throw new Error('Returned session does not match this run source.')
     void client.invalidateQueries({ queryKey: ['sessions'] })
     return session
   }
@@ -269,7 +272,7 @@ function RunWidgetSessions({
 
       {list.isPending && (
         <p style={{ padding: '12px 14px', color: 'var(--muted)', fontSize: '0.84rem' }} role="status">
-          Đang mở hội thoại…
+          Opening conversation…
         </p>
       )}
 
@@ -278,7 +281,7 @@ function RunWidgetSessions({
           <div className={styles.widgetSessionsBar}>
             {options.length > 1 ? (
               <select
-                aria-label="Chọn phiên hội thoại"
+                aria-label="Select conversation session"
                 className={styles.widgetSessionSelect}
                 value={selected.id}
                 onChange={e => choose(e.target.value)}
@@ -290,21 +293,27 @@ function RunWidgetSessions({
                 ))}
               </select>
             ) : (
-              <span>Hội thoại</span>
+              <span>Conversation</span>
             )}
             <button
               type="button"
               className={styles.iconBtn}
               disabled={creating || list.isFetching}
               onClick={() => void handleAddSession()}
-              title="Tạo phiên mới"
-              aria-label="Tạo phiên mới"
+              title="Create new session"
+              aria-label="Create new session"
             >
               <Plus size={15} aria-hidden="true" />
             </button>
           </div>
 
-          <ConversationView key={selected.id} sid={selected.id} run={run} visible={visible} />
+          <ConversationView
+            key={selected.id}
+            sid={selected.id}
+            run={run}
+            visible={visible}
+            onSessionCreated={s => choose(s.id)}
+          />
         </>
       )}
     </>

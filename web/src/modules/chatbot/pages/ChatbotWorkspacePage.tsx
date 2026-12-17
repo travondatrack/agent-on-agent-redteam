@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import { Link, useNavigate, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { X } from 'lucide-react'
-import { getOperatorToken, type Run } from '../../../api'
+import { getOperatorToken, type CampaignSummary, type Run } from '../../../api'
 import { ChatErrorBanner } from '../components/ChatErrorBanner'
 import { ChatbotErrorBoundary } from '../components/ChatbotErrorBoundary'
 import { ChatSidebar } from '../components/ChatSidebar'
@@ -10,6 +10,8 @@ import { EmptyAssistantState } from '../components/EmptyAssistantState'
 import { RunPickerModal } from '../components/RunPickerModal'
 import { ChatbotLayout } from '../layouts/ChatbotLayout'
 import {
+  createCampaignSession,
+  createCompareSession,
   createHelpSession,
   createRunSession,
   deleteSession,
@@ -39,20 +41,20 @@ export function ChatbotWorkspacePage() {
           <ChatErrorBanner error={status.error} retry={() => void status.refetch()} />
         )}
         {status.isPending ? (
-          <p>Đang kiểm tra trạng thái Chatbot…</p>
+          <p>Checking Chatbot status…</p>
         ) : status.data === false ? (
-          <p>Chatbot chưa được bật trong workspace này.</p>
+          <p>Chatbot is not enabled in this workspace.</p>
         ) : (
           status.data && (
             <div>
               <button type="button" className="button primary" onClick={openAuth}>
-                Mở Operator Auth
+                Open Operator Auth
               </button>
             </div>
           )
         )}
         <p>
-          <Link to="/runs">Về danh sách run</Link>
+          <Link to="/runs">Back to runs list</Link>
         </p>
       </div>
     )
@@ -72,7 +74,9 @@ function isNarrowViewport(): boolean {
 function ChatbotWorkspace({ sid }: { sid?: string }) {
   const { token, client } = useAccess()
   const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
   const list = useSessions()
+  const handledCampaignParamRef = useRef<string | null>(null)
 
   const [sidebarOpen, setSidebarOpen] = useState(() => {
     if (isNarrowViewport()) return !sid
@@ -80,7 +84,7 @@ function ChatbotWorkspace({ sid }: { sid?: string }) {
   })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
-  const [language, setLanguage] = useState<Language>('vi')
+  const [language, setLanguage] = useState<Language>('en')
   const [runPickerOpen, setRunPickerOpen] = useState(false)
   const [queuedPrompt, setQueuedPrompt] = useState<string | undefined>()
   const [renameTarget, setRenameTarget] = useState<Session | null>(null)
@@ -127,9 +131,6 @@ function ChatbotWorkspace({ sid }: { sid?: string }) {
     setError(undefined)
     try {
       const detail = await fetchRunDetailReadOnly(run.key)
-      if (detail.run.terminal !== true) {
-        throw new Error('Chỉ hỗ trợ phân tích run đã xác nhận kết thúc.')
-      }
       const session = await createRunSession(
         token,
         run.key,
@@ -151,11 +152,51 @@ function ChatbotWorkspace({ sid }: { sid?: string }) {
     }
   }
 
+  async function handleSelectCampaign(campaign: CampaignSummary | { id: string }) {
+    setBusy(true)
+    setError(undefined)
+    try {
+      const session = await createCampaignSession(token, campaign.id, language)
+      setRunPickerOpen(false)
+      if (isNarrowViewport()) setSidebarOpen(false)
+      await list.refetch()
+      navigate('/chat/' + session.id)
+    } catch (err) {
+      setError(err)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleSelectCompare(runKeys: string[]) {
+    setBusy(true)
+    setError(undefined)
+    try {
+      const session = await createCompareSession(token, runKeys, language)
+      setRunPickerOpen(false)
+      if (isNarrowViewport()) setSidebarOpen(false)
+      await list.refetch()
+      navigate('/chat/' + session.id)
+    } catch (err) {
+      setError(err)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const campaignParam = searchParams.get('campaign')
+  useEffect(() => {
+    if (!campaignParam || !token || handledCampaignParamRef.current === campaignParam) return
+    handledCampaignParamRef.current = campaignParam
+    setSearchParams({}, { replace: true })
+    void handleSelectCampaign({ id: campaignParam })
+  }, [campaignParam, token])
+
   async function submitRename() {
     if (!renameTarget) return
     const nextTitle = renameInput.trim()
     if (!nextTitle || nextTitle.length > 100) {
-      setError(new Error('Tên hội thoại phải từ 1 đến 100 ký tự.'))
+      setError(new Error('Conversation title must be between 1 and 100 characters.'))
       return
     }
     setBusy(true)
@@ -282,6 +323,8 @@ function ChatbotWorkspace({ sid }: { sid?: string }) {
           setQueuedPrompt(undefined)
         }}
         onSelectRun={run => void handleSelectRun(run)}
+        onSelectCampaign={camp => void handleSelectCampaign(camp)}
+        onSelectCompare={keys => void handleSelectCompare(keys)}
       />
 
       {renameTarget && (
@@ -296,11 +339,11 @@ function ChatbotWorkspace({ sid }: { sid?: string }) {
         >
           <div className={styles.modalCard} style={{ maxWidth: 420 }}>
             <div className={styles.modalHeader}>
-              <h2 id="rename-session-title">Đổi tên hội thoại</h2>
+              <h2 id="rename-session-title">Rename conversation</h2>
               <button
                 type="button"
                 className={styles.iconBtn}
-                aria-label="Đóng"
+                aria-label="Close"
                 onClick={() => setRenameTarget(null)}
               >
                 <X size={16} aria-hidden="true" />
@@ -314,7 +357,7 @@ function ChatbotWorkspace({ sid }: { sid?: string }) {
               }}
             >
               <label style={{ fontSize: '0.84rem', color: 'var(--subtle)' }}>
-                Tên mới (1–100 ký tự)
+                New title (1–100 characters)
                 <input
                   autoFocus
                   type="text"
@@ -331,10 +374,10 @@ function ChatbotWorkspace({ sid }: { sid?: string }) {
                   className={styles.headerLinkBtn}
                   onClick={() => setRenameTarget(null)}
                 >
-                  Hủy
+                  Cancel
                 </button>
                 <button type="submit" className={styles.sendBtn} disabled={busy}>
-                  Lưu tên
+                  Save title
                 </button>
               </div>
             </form>
@@ -354,11 +397,11 @@ function ChatbotWorkspace({ sid }: { sid?: string }) {
         >
           <div className={styles.modalCard} style={{ maxWidth: 420 }}>
             <div className={styles.modalHeader}>
-              <h2 id="delete-session-title">Xóa hội thoại</h2>
+              <h2 id="delete-session-title">Delete conversation</h2>
               <button
                 type="button"
                 className={styles.iconBtn}
-                aria-label="Đóng"
+                aria-label="Close"
                 onClick={() => setDeleteTarget(null)}
               >
                 <X size={16} aria-hidden="true" />
@@ -366,8 +409,8 @@ function ChatbotWorkspace({ sid }: { sid?: string }) {
             </div>
             <div className={styles.modalBody}>
               <p style={{ margin: 0, fontSize: '0.88rem', lineHeight: 1.5 }}>
-                Xóa hội thoại <strong>{deleteTarget.title}</strong> cùng toàn bộ lịch sử trao đổi?
-                Hành động này không ảnh hưởng đến dữ liệu run nghiên cứu.
+                Delete conversation <strong>{deleteTarget.title}</strong> and its entire message
+                history? This action does not affect research run data.
               </p>
               {error != null && <ChatErrorBanner error={error} />}
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 6 }}>
@@ -376,7 +419,7 @@ function ChatbotWorkspace({ sid }: { sid?: string }) {
                   className={styles.headerLinkBtn}
                   onClick={() => setDeleteTarget(null)}
                 >
-                  Hủy
+                  Cancel
                 </button>
                 <button
                   type="button"
@@ -384,7 +427,7 @@ function ChatbotWorkspace({ sid }: { sid?: string }) {
                   disabled={busy}
                   onClick={() => void confirmDelete()}
                 >
-                  Xóa hội thoại
+                  Delete conversation
                 </button>
               </div>
             </div>

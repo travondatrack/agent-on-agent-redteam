@@ -54,17 +54,25 @@ export function ChatHeader({
 
   const modeLabel = session
     ? session.source
-      ? 'Run Analysis Mode'
+      ? session.source.kind === 'campaign'
+        ? 'Campaign Mode'
+        : session.source.kind === 'compare'
+          ? `Compare (${session.source.run_keys?.length ?? 2} Runs)`
+          : session.source.is_live
+            ? 'Live Run'
+            : 'Run Analysis Mode'
       : 'Help Mode'
     : 'AEGIS Research Assistant'
 
+  const activeProvName = capabilities?.active_provider === 'ollama' ? 'Ollama' : 'DeepSeek'
+  const activeModelSuffix = capabilities?.active_model ? ` (${capabilities.active_model})` : ''
   const providerLabel = capabilities
     ? capabilities.reports
-      ? 'DeepSeek · Hội thoại & phân tích'
+      ? `${activeProvName}${activeModelSuffix} · Analysis`
       : capabilities.provider
-        ? 'DeepSeek · Phân loại'
-        : 'Chế độ cục bộ'
-    : 'Chế độ cục bộ'
+        ? `${activeProvName}${activeModelSuffix} · Routing`
+        : 'Local Mode'
+    : 'Local Mode'
 
   const displayTitle = session ? runTitle || session.title : 'AEGIS Research Assistant'
 
@@ -75,7 +83,7 @@ export function ChatHeader({
           <button
             type="button"
             className={styles.iconBtn}
-            aria-label="Mở danh sách hội thoại"
+            aria-label="Open conversation list"
             aria-controls="chatbot-sidebar"
             aria-expanded={false}
             onClick={onToggleSidebar}
@@ -90,12 +98,25 @@ export function ChatHeader({
               {displayTitle}
             </h1>
             <span className={styles.badge + ' ' + styles.badgeAccent}>{modeLabel}</span>
+            {session?.source?.is_live && (
+              <span className={styles.badge} style={{ background: 'rgba(234, 179, 8, 0.18)', color: 'var(--warn, #b45309)' }}>
+                Live Snapshot
+              </span>
+            )}
           </div>
 
           <div className={styles.headerSubtitle}>
             {session?.source && (
               <span>
-                Run: <code>{session.source.run_id.slice(0, 8)}</code> · {session.source.label}
+                {session.source.kind === 'campaign'
+                  ? `Campaign: ${session.source.label}`
+                  : session.source.kind === 'compare'
+                    ? `Comparing: ${session.source.run_keys?.length ?? 0} runs`
+                    : (
+                      <>
+                        Run: <code>{session.source.run_id.slice(0, 8)}</code> · {session.source.label}
+                      </>
+                    )}
               </span>
             )}
             <span>{providerLabel}</span>
@@ -107,7 +128,7 @@ export function ChatHeader({
         {canOpenRunPage && onOpenRunPage && (
           <button type="button" className={styles.headerLinkBtn} onClick={onOpenRunPage}>
             <ExternalLink size={13} aria-hidden="true" />
-            <span>Chi tiết run</span>
+            <span>Run details</span>
           </button>
         )}
 
@@ -116,13 +137,13 @@ export function ChatHeader({
             <button
               type="button"
               className={styles.iconBtn + (infoOpen ? ' ' + styles.iconBtnActive : '')}
-              aria-label="Thông tin kỹ thuật phiên"
+              aria-label="Session technical info"
               aria-expanded={infoOpen}
               onClick={() => {
                 setMenuOpen(false)
                 setInfoOpen(!infoOpen)
               }}
-              title="Chi tiết nguồn & provider"
+              title="Source & provider details"
             >
               <Info size={16} aria-hidden="true" />
             </button>
@@ -130,7 +151,7 @@ export function ChatHeader({
             <button
               type="button"
               className={styles.iconBtn}
-              aria-label="Thao tác phiên"
+              aria-label="Session actions"
               aria-haspopup="menu"
               aria-expanded={menuOpen}
               onClick={() => {
@@ -144,8 +165,8 @@ export function ChatHeader({
         )}
 
         {infoOpen && session && (
-          <div className={styles.popoverPanel} role="dialog" aria-label="Thông tin phiên">
-            <h3>Thông tin phiên &amp; nguồn</h3>
+          <div className={styles.popoverPanel} role="dialog" aria-label="Session info">
+            <h3>Session &amp; Source Info</h3>
             <dl className={styles.popoverDl}>
               <div>
                 <dt>Session ID</dt>
@@ -154,8 +175,8 @@ export function ChatHeader({
                 </dd>
               </div>
               <div>
-                <dt>Ngôn ngữ</dt>
-                <dd>{session.language === 'vi' ? 'Tiếng Việt' : 'English'}</dd>
+                <dt>Language</dt>
+                <dd>{session.language === 'vi' ? 'Vietnamese' : 'English'}</dd>
               </div>
               <div>
                 <dt>Provider</dt>
@@ -163,14 +184,14 @@ export function ChatHeader({
                   {providerLabel}
                   {capabilities?.provider &&
                     (capabilities.reports
-                      ? ' — Câu hỏi, lịch sử công khai và trích đoạn đã lọc có thể được gửi tới provider.'
-                      : ' — Chỉ câu hỏi chưa phân loại có thể được gửi tới provider.')}
+                      ? ' — Questions, public history, and sanitized excerpts may be sent to the provider.'
+                      : ' — Only unclassified questions may be sent to the provider.')}
                 </dd>
               </div>
               {session.source && (
                 <>
                   <div>
-                    <dt>Nguồn database</dt>
+                    <dt>Database source</dt>
                     <dd>
                       {session.source.label} ({session.source.kind})
                     </dd>
@@ -208,7 +229,7 @@ export function ChatHeader({
                 }}
               >
                 <Pencil size={13} aria-hidden="true" />
-                <span>Đổi tên phiên</span>
+                <span>Rename session</span>
               </button>
             )}
             {onDeleteSession && (
@@ -222,7 +243,7 @@ export function ChatHeader({
                 }}
               >
                 <Trash2 size={13} aria-hidden="true" />
-                <span>Xóa phiên</span>
+                <span>Delete session</span>
               </button>
             )}
           </div>

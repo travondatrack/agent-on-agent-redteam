@@ -1,4 +1,4 @@
-import { request, type Run, type RunDetail } from '../../../api'
+import { request, type CampaignSummary, type Run, type RunDetail } from '../../../api'
 import type {
   Capabilities,
   Excerpt,
@@ -60,6 +60,32 @@ export function createRunSession(
     expected_pin: expectedPin,
     language,
   })
+}
+
+export function createCampaignSession(
+  token: string,
+  campaignId: string,
+  language: Language = 'vi',
+): Promise<Session> {
+  return chatRequest<Session>(token, 'sessions/campaign', 'POST', {
+    campaign_id: campaignId,
+    language,
+  })
+}
+
+export function createCompareSession(
+  token: string,
+  runKeys: string[],
+  language: Language = 'vi',
+): Promise<Session> {
+  return chatRequest<Session>(token, 'sessions/compare', 'POST', {
+    run_keys: runKeys,
+    language,
+  })
+}
+
+export function fetchCampaignsReadOnly(signal?: AbortSignal): Promise<CampaignSummary[]> {
+  return request<CampaignSummary[]>('/api/campaigns', 'GET', undefined, signal)
 }
 
 export function renameSession(token: string, sid: string, title: string): Promise<Session> {
@@ -133,7 +159,7 @@ export function fetchCompletedRuns(query: string, signal?: AbortSignal): Promise
   const params = new URLSearchParams({
     q: query.trim(),
     sort: 'newest',
-    limit: '30',
+    page_size: '30',
     page: '1',
   })
   return request<RunPage>('runs?' + params.toString(), 'GET', undefined, signal)
@@ -144,6 +170,9 @@ export function fetchRunDetailReadOnly(runKey: string, signal?: AbortSignal): Pr
 }
 
 export function belongsToRun(session: Session, run: RunBinding): boolean {
+  if (session.source?.is_live) {
+    return session.source.run_key === run.key && session.source.run_id === run.id
+  }
   return (
     session.source_pin === run.pin &&
     session.source?.run_key === run.key &&
@@ -152,7 +181,7 @@ export function belongsToRun(session: Session, run: RunBinding): boolean {
 }
 
 export function safePath(path: string | undefined): string | undefined {
-  return path && /^\/(?:help|runs|coverage|evidence|analytics)(?:\/[a-zA-Z0-9_-]+)?$/.test(path)
+  return path && /^\/(?:help|runs|campaigns|coverage|evidence|analytics)(?:\/[a-zA-Z0-9_-]+)?$/.test(path)
     ? path
     : undefined
 }

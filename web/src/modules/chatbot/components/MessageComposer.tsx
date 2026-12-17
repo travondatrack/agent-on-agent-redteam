@@ -43,13 +43,14 @@ export function MessageComposer({
     }
   }
 
+  const provName = capabilities?.active_provider === 'ollama' ? 'Ollama' : 'DeepSeek'
   const modeLabel = capabilities
     ? capabilities.reports
-      ? 'DeepSeek · Hội thoại & phân tích'
+      ? `${provName} · Analysis`
       : capabilities.provider
-        ? 'DeepSeek · Phân loại'
-        : 'Chế độ cục bộ'
-    : 'Chế độ cục bộ'
+        ? `${provName} · Routing`
+        : 'Local Mode'
+    : 'Local Mode'
 
   return (
     <div className={styles.composerDock}>
@@ -69,12 +70,12 @@ export function MessageComposer({
             disabled={sending}
             placeholder={
               capabilities?.reports
-                ? source ? 'Hỏi DeepSeek về run đã ghim hoặc đặt câu hỏi khác…' : 'Hỏi DeepSeek…'
+                ? source ? 'Ask about the pinned source or ask a question…' : 'Ask AEGIS Assistant…'
                 : source
-                  ? 'Hỏi về run đã ghim (Enter để gửi, Shift+Enter xuống dòng)…'
-                  : 'Nhập câu hỏi trợ giúp AEGIS (Enter để gửi, Shift+Enter xuống dòng)…'
+                  ? 'Ask about the pinned source (Enter to send, Shift+Enter for newline)…'
+                  : 'Ask about AEGIS Workbench (Enter to send, Shift+Enter for newline)…'
             }
-            aria-label={source ? 'Câu hỏi về run này' : 'Câu hỏi trợ giúp'}
+            aria-label={source ? 'Question about this source' : 'Help question'}
             onChange={e => onChangeDraft(e.target.value)}
             onKeyDown={handleKeyDown}
           />
@@ -84,31 +85,31 @@ export function MessageComposer({
               type="button"
               className={styles.stopBtn}
               onClick={onStop}
-              aria-label="Dừng chờ phản hồi"
+              aria-label="Stop waiting for response"
             >
               <Square size={13} aria-hidden="true" />
-              <span>Dừng</span>
+              <span>Stop</span>
             </button>
           ) : (
             <button
               type="submit"
               className={styles.sendBtn}
               disabled={!canSend}
-              aria-label={hasPending ? 'Gửi lại' : 'Gửi'}
+              aria-label={hasPending ? 'Retry' : 'Send'}
             >
               {hasPending ? <RotateCcw size={14} aria-hidden="true" /> : <ArrowUp size={15} aria-hidden="true" />}
-              <span>{hasPending ? 'Gửi lại' : 'Gửi'}</span>
+              <span>{hasPending ? 'Retry' : 'Send'}</span>
             </button>
           )}
         </div>
 
         <div className={styles.composerMeta}>
           <span>
-            {source ? `${source.label} · ${source.run_id.slice(0, 8)}` : 'Trợ giúp Workbench'} ·{' '}
+            {source ? `${source.label} · ${source.run_id.slice(0, 8)}` : 'Workbench Help'} ·{' '}
             {modeLabel}
           </span>
           <span style={{ color: charCount > 2000 ? 'var(--bad)' : undefined }}>
-            {charCount}/2.000
+            {charCount}/2,000
           </span>
         </div>
       </form>

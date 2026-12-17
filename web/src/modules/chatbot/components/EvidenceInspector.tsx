@@ -85,7 +85,7 @@ export function EvidenceInspector({
             <button
               type="button"
               className={styles.iconBtn}
-              aria-label="Quay lại câu trả lời"
+              aria-label="Back to answer"
               onClick={onClose}
             >
               <ArrowLeft size={16} aria-hidden="true" />
@@ -99,7 +99,7 @@ export function EvidenceInspector({
         <button
           type="button"
           className={styles.iconBtn}
-          aria-label="Đóng Evidence Inspector"
+          aria-label="Close Evidence Inspector"
           onClick={onClose}
         >
           <X size={16} aria-hidden="true" />
@@ -138,7 +138,7 @@ export function EvidenceInspector({
               <button
                 type="button"
                 className={styles.iconBtn}
-                aria-label="Sao chép Evidence ID"
+                aria-label="Copy Evidence ID"
                 onClick={() => void copyId()}
                 style={{ width: 24, height: 24 }}
               >
@@ -164,20 +164,20 @@ export function EvidenceInspector({
           <div className={styles.inspectorMetaItem}>
             <span className={styles.inspectorMetaLabel}>Turn index</span>
             <span className={styles.inspectorMetaValue}>
-              {turn == null ? 'Cấp run' : `Lượt ${turn}`}
+              {turn == null ? 'Run level' : `Turn ${turn}`}
             </span>
           </div>
 
           <div className={styles.inspectorMetaItem}>
-            <span className={styles.inspectorMetaLabel}>Loại record</span>
+            <span className={styles.inspectorMetaLabel}>Record type</span>
             <span className={styles.inspectorMetaValue}>
-              {result ? EXCERPT_KIND_LABELS[result.kind] || result.kind : 'Đang tra cứu…'}
+              {result ? EXCERPT_KIND_LABELS[result.kind] || result.kind : 'Loading…'}
             </span>
           </div>
         </div>
 
         {!result && !error && (
-          <p style={{ color: 'var(--muted)', fontSize: '0.85rem' }}>Đang tra cứu trích đoạn…</p>
+          <p style={{ color: 'var(--muted)', fontSize: '0.85rem' }}>Loading excerpt…</p>
         )}
 
         {error != null && <ChatErrorBanner error={error} retry={() => setAttempt(a => a + 1)} />}
@@ -188,12 +188,12 @@ export function EvidenceInspector({
               <div className={styles.inspectorBadges}>
                 {result.redacted && (
                   <span className={styles.badge + ' ' + styles.badgeAccent}>
-                    Redacted · Đã che thông tin riêng tư
+                    Redacted · Sensitive info masked
                   </span>
                 )}
                 {result.truncated && (
                   <span className={styles.badge}>
-                    Truncated · Tối đa 480 ký tự
+                    Truncated · Exceeds excerpt limit
                   </span>
                 )}
               </div>
@@ -212,7 +212,7 @@ export function EvidenceInspector({
               onClick={() => void onOpenStop()}
             >
               <ExternalLink size={13} aria-hidden="true" />
-              <span>Xem Stop reason trong Execution record</span>
+              <span>View Stop reason in Execution record</span>
             </button>
           )}
 
@@ -223,7 +223,7 @@ export function EvidenceInspector({
             onClick={() => void onOpenRun()}
           >
             <ExternalLink size={13} aria-hidden="true" />
-            <span>Mở record gốc của run</span>
+            <span>Open full run record</span>
           </button>
         )}
       </div>

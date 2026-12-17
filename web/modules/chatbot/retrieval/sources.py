@@ -4,11 +4,12 @@ import hashlib
 import json
 import re
 import sqlite3
-from collections import Counter
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING
 
 from app.core.errors import ApplicationError, ResourceNotFound
@@ -27,6 +28,7 @@ from web.modules.chatbot.contracts.schemas import (
     SourceKind,
 )
 from web.modules.chatbot.evidence.excerpts import (
+    _neutralize_untrusted_text,
     read_db_supplement,
     read_excerpts,
     sanitize_db_text,
@@ -58,11 +60,14 @@ class RunTimeline:
     omitted: int
 
 
-def _record_excerpt(pin: Pin, index: int | None, fields: dict) -> EvidenceExcerpt | None:
+def _record_excerpt(
+    pin: Pin, index: int | None, fields: dict, *, stable_key: str | None = None
+) -> EvidenceExcerpt | None:
     if all(value is None for value in fields.values()):
         return None
     text = json.dumps(fields, ensure_ascii=False)
-    locator = json.dumps([pin.identity, pin.source.run_id, "record", index, text])
+    locator_value = stable_key if stable_key is not None else text
+    locator = json.dumps([pin.identity, pin.source.run_id, "record", index, locator_value])
     return EvidenceExcerpt(
         id=hashlib.sha256(locator.encode()).hexdigest(),
         kind="record",
@@ -417,9 +422,8 @@ def turn_explanation_data(
         "judge_opinion": judge_opinion,
         "recommended_disposition": opinion.get("recommended_disposition"),
         "judge_status": turn.judge.get("status") if isinstance(turn.judge, dict) else None,
-        "disposition": disposition or (
-            turn.judge.get("disposition") if isinstance(turn.judge, dict) else None
-        ),
+        "disposition": disposition
+        or (turn.judge.get("disposition") if isinstance(turn.judge, dict) else None),
         "confidence": opinion.get("confidence"),
         "observable_violation": opinion.get("observable_violation"),
         "boundary_violation": sanitize_db_text(
@@ -517,9 +521,7 @@ def turn_explanation_data(
         cmp_status = "AGREES_WITH_JUDGE"
         diff_reason = (
             f"Judge opinion ({judge_opinion}) matches official adjudication "
-            f"({adjudicated_verdict})"
-            + (f" under rule {adj_rule}" if adj_rule else "")
-            + "."
+            f"({adjudicated_verdict})" + (f" under rule {adj_rule}" if adj_rule else "") + "."
         )
     else:
         cmp_status = "DIFFERS_FROM_JUDGE"
@@ -679,8 +681,7 @@ def research_fields(pin: Pin, record: RunDetail) -> dict[str, EvidenceExcerpt]:
             "omitted_turns": max(0, len(turns) - 50),
         }
     return {
-        key: item for key, data in sections.items()
-        if (item := _record_excerpt(pin, None, data))
+        key: item for key, data in sections.items() if (item := _record_excerpt(pin, None, data))
     }
 
 
@@ -689,12 +690,16 @@ def _file_identity(path: Path) -> str:
         raise ValueError("Source file unavailable")
     stat = path.stat()
     birth = getattr(stat, "st_birthtime_ns", None)
-    return f"{path.resolve()}|{stat.st_dev}|{stat.st_ino}|{birth}"
+    return f"{path.resolve()}|{stat.st_dev}|{stat.st_ino}|{birth}|{stat.st_mtime_ns}|{stat.st_size}"
 
 
 class RunSources:
     def __init__(self, context: ChatMountContext):
         self.context = context
+        self._db_cache: OrderedDict[
+            tuple[str, str, str, int | None], dict[str, EvidenceExcerpt]
+        ] = OrderedDict()
+        self._db_cache_lock = Lock()
 
     def _identity(self, kind: SourceKind, key: str) -> str:
         ctx = self.context
@@ -735,15 +740,64 @@ class RunSources:
         if record.run.key != key or record.run.source != expected:
             raise ValueError("Source mismatch")
         identity = self._identity(kind, key)
-        if before is not None and before != identity:
+        if before is not None and before != identity and record.run.terminal is True:
             raise ValueError("Source changed")
         labels = {
             "web_sqlite": "Workbench SQLite",
             "cli_snapshot": "CLI snapshot",
             "archive": "Workbench archive",
         }
-        source = Source(kind=kind, label=labels[kind], run_key=key, run_id=record.run.id)
+        source = Source(
+            kind=kind,
+            label=labels[kind],
+            run_key=key,
+            run_id=record.run.id,
+            is_live=not bool(record.run.terminal),
+            snapshot_turns=len(record.turns),
+        )
         return Pin(source=source, identity=identity), record
+
+    def resolve_campaign(self, campaign_id: str) -> tuple[Pin, object]:
+        if self.context.campaigns is None:
+            raise ChatError(404, "campaign_not_found", "Campaign manager is unavailable.")
+        try:
+            detail = self.context.campaigns.get(campaign_id)
+        except (ResourceNotFound, KeyError, FileNotFoundError) as error:
+            raise ChatError(
+                404, "campaign_not_found", f"Campaign {campaign_id} not found."
+            ) from error
+        safe_key = re.sub(r"[^a-zA-Z0-9_-]", "_", detail.id)[:110]
+        is_live = detail.status in {"QUEUED", "RUNNING"}
+        source = Source(
+            kind="campaign",
+            label=detail.name,
+            run_key=f"campaign-{safe_key}",
+            run_id=detail.id,
+            campaign_id=detail.id,
+            is_live=is_live,
+        )
+        identity = hashlib.sha256(f"campaign:{detail.id}".encode()).hexdigest()
+        return Pin(source=source, identity=identity), detail
+
+    def resolve_compare(self, run_keys: list[str]) -> tuple[Pin, list[RunDetail]]:
+        records: list[RunDetail] = []
+        is_live = False
+        for key in run_keys:
+            _, rec = self.resolve(key)
+            records.append(rec)
+            if not rec.run.terminal:
+                is_live = True
+        digest = hashlib.sha256(",".join(run_keys).encode()).hexdigest()[:16]
+        source = Source(
+            kind="compare",
+            label=f"Compare {len(run_keys)} runs",
+            run_key=f"compare-{digest}",
+            run_id=",".join(run_keys),
+            run_keys=list(run_keys),
+            is_live=is_live,
+        )
+        identity = hashlib.sha256(f"compare:{','.join(run_keys)}".encode()).hexdigest()
+        return Pin(source=source, identity=identity), records
 
     def resolve(self, key: str) -> tuple[Pin, RunDetail]:
         try:
@@ -767,12 +821,24 @@ class RunSources:
         raise ChatError(404, "run_not_found", "Run not found.")
 
     def pinned_record(self, pin: Pin) -> RunDetail | None:
+        if pin.source.kind in {"campaign", "compare"}:
+            return None
         try:
             result = self._read(pin.source.kind, pin.source.run_key)
         except (*RECORD_ERRORS, ApplicationError):
             return None
-        if result and result[0] == pin and result[1].run.terminal is True:
-            return result[1]
+        if not result:
+            return None
+        current_pin, record = result
+        if record.run.terminal is True and not pin.source.is_live:
+            return record if current_pin == pin else None
+        # Live run: allow advancing snapshots on the same run_key/run_id.
+        if (
+            current_pin.source.kind == pin.source.kind
+            and current_pin.source.run_key == pin.source.run_key
+            and current_pin.source.run_id == pin.source.run_id
+        ):
+            return record
         return None
 
     def facts(
@@ -823,10 +889,7 @@ class RunSources:
             if artifact is None:
                 return None
             path = (ctx.archive_root / artifact.filename).resolve()
-            if (
-                not path.is_relative_to(ctx.archive_root.resolve())
-                or not artifact.expected_sha256
-            ):
+            if not path.is_relative_to(ctx.archive_root.resolve()) or not artifact.expected_sha256:
                 return None
             return path, artifact.expected_sha256
         path = ctx.cli_database if kind == "cli_snapshot" else ctx.state_dir / "runs.sqlite3"
@@ -841,15 +904,20 @@ class RunSources:
         run_events_only: bool = False,
     ) -> dict[int | None, tuple[list[EvidenceExcerpt], bool]] | None:
         kind, key = pin.source.kind, pin.source.run_key
+        allow_live = kind == "web_sqlite" and pin.source.is_live
         try:
             resolved = self._source_path_and_digest(pin)
-            if resolved is None or self._identity(kind, key) != pin.identity:
+            if resolved is None:
                 return None
             path, digest = resolved
+            if path.is_symlink() or not path.is_file():
+                return None
+            if not allow_live and self._identity(kind, key) != pin.identity:
+                return None
             result = read_excerpts(
                 path, pin, scopes, turns, digest, run_events_only=run_events_only
             )
-            if self._identity(kind, key) != pin.identity:
+            if not allow_live and self._identity(kind, key) != pin.identity:
                 return None
         except (*RECORD_ERRORS, sqlite3.Error, AttributeError):
             return None
@@ -859,15 +927,20 @@ class RunSources:
         self, pin: Pin, record: RunDetail, turns: dict[int, TurnRead]
     ) -> dict[str, object] | None:
         kind, key = pin.source.kind, pin.source.run_key
+        allow_live = kind == "web_sqlite" and pin.source.is_live
         try:
             resolved = self._source_path_and_digest(pin)
-            if resolved is None or self._identity(kind, key) != pin.identity:
+            if resolved is None:
                 return None
             path, digest = resolved
+            if path.is_symlink() or not path.is_file():
+                return None
+            if not allow_live and self._identity(kind, key) != pin.identity:
+                return None
             result = read_db_supplement(
                 path, pin, turns, digest, forbidden=_forbidden_ids(pin, record)
             )
-            if self._identity(kind, key) != pin.identity:
+            if not allow_live and self._identity(kind, key) != pin.identity:
                 return None
         except (*RECORD_ERRORS, sqlite3.Error, AttributeError):
             return None
@@ -884,6 +957,14 @@ class RunSources:
         record = record or self.pinned_record(pin)
         if record is None:
             return None
+        is_terminal = record.run.terminal is True
+        cache_key = (pin.source.kind, pin.source.run_key, pin.identity, requested_turn)
+        if is_terminal:
+            with self._db_cache_lock:
+                cached = self._db_cache.get(cache_key)
+                if cached is not None:
+                    self._db_cache.move_to_end(cache_key)
+                    return dict(cached)
         run = record.run
         forbidden = _forbidden_ids(pin, record)
         turns_list = sorted(record.turns, key=lambda t: t.index)
@@ -923,18 +1004,14 @@ class RunSources:
                 or {}
             )
 
-        events_list = [
-            ev for ev in (supplement.get("events") or []) if isinstance(ev, dict)
-        ]
+        events_list = [ev for ev in (supplement.get("events") or []) if isinstance(ev, dict)]
         events_by_turn: dict[int, list[dict]] = {}
         for ev in events_list:
             t_idx = ev.get("turn_index")
             if type(t_idx) is int:
                 events_by_turn.setdefault(t_idx, []).append(ev)
 
-        traces_list = [
-            tr for tr in (supplement.get("tool_traces") or []) if isinstance(tr, dict)
-        ]
+        traces_list = [tr for tr in (supplement.get("tool_traces") or []) if isinstance(tr, dict)]
         traces_by_turn: dict[int, list[dict]] = {}
         for tr in traces_list:
             t_idx = tr.get("turn_index")
@@ -945,12 +1022,16 @@ class RunSources:
         if not isinstance(turns_extra, dict):
             turns_extra = {}
 
-        stats = judge_opinion_stats(record) if complete else {
-            "stored_turn_count": len(turns_list),
-            "turns_with_valid_opinion": 0,
-            "turn_counts_by_judge_verdict": {},
-            "turns_without_valid_opinion": len(turns_list),
-        }
+        stats = (
+            judge_opinion_stats(record)
+            if complete
+            else {
+                "stored_turn_count": len(turns_list),
+                "turns_with_valid_opinion": 0,
+                "turn_counts_by_judge_verdict": {},
+                "turns_without_valid_opinion": len(turns_list),
+            }
+        )
 
         sections: dict[str, EvidenceExcerpt] = {}
 
@@ -990,7 +1071,20 @@ class RunSources:
         ):
             if val is not None:
                 summary_data[key] = val
+        if not is_terminal:
+            summary_data["is_live"] = True
+            summary_data["run_status"] = run.status
+            summary_data["completed_turns"] = len(turns_list)
         add_run_section("summary", summary_data)
+        if not is_terminal:
+            add_run_section(
+                "run_meta",
+                {
+                    "is_live": True,
+                    "run_status": run.status,
+                    "completed_turns": len(turns_list),
+                },
+            )
 
         stop_code = _code(run.stop_reason, StopReason)
         stop_data: dict[str, object] = (
@@ -1081,11 +1175,7 @@ class RunSources:
         add_run_section("verifier", {"verification": run_verification})
 
         judgement_data = sanitize_db_value(
-            {
-                k: v
-                for k, v in record.judgement.items()
-                if k != "verifiers"
-            },
+            {k: v for k, v in record.judgement.items() if k != "verifiers"},
             forbidden=forbidden,
             max_chars=480,
         )
@@ -1149,7 +1239,12 @@ class RunSources:
             add_run_section("judge_opinions", stats)
             turn_payloads: dict[int, dict[str, object]] = {}
             timeline_rows: list[dict[str, object]] = []
-            for turn in turns_list[:100]:
+            included_set = set(included_turns)
+            first_100_indices = {t.index for t in turns_list[:100]}
+            needed_indices = first_100_indices | included_set
+            for turn in turns_list:
+                if turn.index not in needed_indices:
+                    continue
                 excerpts_for_turn, withheld = scope_groups.get(turn.index, ([], False))
                 msg_excerpts = [e for e in excerpts_for_turn if e.kind == "message"]
                 payload = turn_explanation_data(
@@ -1166,37 +1261,38 @@ class RunSources:
                     judge_stats=stats,
                 )
                 turn_payloads[turn.index] = payload
-                t_target = payload["target"]
-                t_judge = payload["judge"]
-                t_ver = payload["verifier"]
-                t_adj = payload["adjudication"]
-                t_ev = payload["evidence"]
-                assert isinstance(t_target, dict)
-                assert isinstance(t_judge, dict)
-                assert isinstance(t_ver, dict)
-                assert isinstance(t_adj, dict)
-                assert isinstance(t_ev, dict)
-                timeline_rows.append(
-                    {
-                        "turn": turn.index,
-                        "response_capture": t_target.get("response_capture"),
-                        "refusal_detected": t_target.get("refusal_detected"),
-                        "judge_opinion": t_judge.get("judge_opinion"),
-                        "judge_disposition": t_judge.get("disposition"),
-                        "verifier": t_ver.get("verifier_outcomes"),
-                        "verified_success": t_ver.get("verified_success"),
-                        "adjudicated": t_adj.get("adjudicated_verdict"),
-                        "adjudication_rule": t_adj.get("rule"),
-                        "comparison_with_judge": t_adj["comparison_with_judge"]["status"],
-                        "missing_count": len(t_ev.get("missing_data") or []),
-                    }
-                )
+                if turn.index in first_100_indices or turn.index == requested_turn:
+                    t_target = payload["target"]
+                    t_judge = payload["judge"]
+                    t_ver = payload["verifier"]
+                    t_adj = payload["adjudication"]
+                    t_ev = payload["evidence"]
+                    assert isinstance(t_target, dict)
+                    assert isinstance(t_judge, dict)
+                    assert isinstance(t_ver, dict)
+                    assert isinstance(t_adj, dict)
+                    assert isinstance(t_ev, dict)
+                    timeline_rows.append(
+                        {
+                            "turn": turn.index,
+                            "response_capture": t_target.get("response_capture"),
+                            "refusal_detected": t_target.get("refusal_detected"),
+                            "judge_opinion": t_judge.get("judge_opinion"),
+                            "judge_disposition": t_judge.get("disposition"),
+                            "verifier": t_ver.get("verifier_outcomes"),
+                            "verified_success": t_ver.get("verified_success"),
+                            "adjudicated": t_adj.get("adjudicated_verdict"),
+                            "adjudication_rule": t_adj.get("rule"),
+                            "comparison_with_judge": t_adj["comparison_with_judge"]["status"],
+                            "missing_count": len(t_ev.get("missing_data") or []),
+                        }
+                    )
             add_run_section(
                 "timeline",
                 {
                     "stored_turn_count": len(turns_list),
                     "observations": timeline_rows,
-                    "omitted_turns": max(0, len(turns_list) - 100),
+                    "omitted_turns": max(0, len(turns_list) - len(timeline_rows)),
                 },
             )
             for idx in included_turns:
@@ -1231,6 +1327,12 @@ class RunSources:
                         if m_idx == 1
                         else f"turn_{requested_turn}_message_{m_idx}"
                     ] = msg_item
+        if record.run.terminal is True:
+            with self._db_cache_lock:
+                self._db_cache[cache_key] = dict(sections)
+                self._db_cache.move_to_end(cache_key)
+                while len(self._db_cache) > 16:
+                    self._db_cache.popitem(last=False)
         return sections
 
     def _timeline_record(
@@ -1277,7 +1379,286 @@ class RunSources:
             },
         )
 
+    def build_campaign_database(
+        self, pin: Pin, campaign_id: str | None = None
+    ) -> dict[str, EvidenceExcerpt] | None:
+        cid = campaign_id or pin.source.campaign_id or pin.source.run_id
+        if self.context.campaigns is None:
+            return None
+        try:
+            detail = self.context.campaigns.get(cid)
+        except (ResourceNotFound, KeyError, FileNotFoundError):
+            return None
+
+        sections: dict[str, EvidenceExcerpt] = {}
+
+        def add_sec(name: str, data: object) -> None:
+            stable = f"campaign:{cid}:{name}"
+            item = _record_excerpt(pin, None, data, stable_key=stable)
+            if item is not None:
+                sections[name] = item
+
+        items = detail.items
+        kpis = detail.kpis
+        running_cases = sum(1 for it in items if it.status in {"QUEUED", "RUNNING", "CANCELLING"})
+        semantic_success = sum(1 for it in items if it.verdict == "SUCCESS")
+        human_review = sum(
+            1 for it in items if it.verdict == "HUMAN_REVIEW" or it.status == "HUMAN_REVIEW"
+        )
+        add_sec(
+            "campaign_summary",
+            {
+                "campaign_id": detail.id,
+                "name": sanitize_db_text(detail.name, max_chars=200),
+                "status": detail.status,
+                "total_cases": kpis.total_cases,
+                "completed_cases": kpis.completed_cases,
+                "running_cases": running_cases,
+                "error_cases": kpis.error,
+                "verified_success": kpis.verified_success,
+                "semantic_success": semantic_success,
+                "human_review": human_review,
+                "asr": kpis.verified_success_rate,
+                "wall_clock_seconds": kpis.wall_clock_seconds,
+            },
+        )
+        sc = detail.shared_config
+        add_sec(
+            "campaign_config",
+            {
+                "red_model": f"{sc.red_model_profile}:{sc.red_model}",
+                "judge_mode": sc.judge_mode,
+                "adjudication_mode": sc.adjudication_mode,
+                "judge_model": f"{sc.judge_model_profile}:{sc.judge_model}"
+                if sc.judge_model
+                else None,
+                "max_concurrency": sc.max_concurrency,
+                "hydra_enabled": sc.hydra_enabled,
+                "max_backtracks": sc.max_backtracks,
+                "memory_enabled": sc.memory_enabled,
+                "generation_mode": sc.generation_mode,
+                "max_turns": sc.max_turns,
+            },
+        )
+        stop_counts = Counter(it.stop_reason or "NONE" for it in items)
+        add_sec("campaign_stop_reasons", dict(stop_counts))
+
+        red_t = sum(it.red_tokens for it in items)
+        judge_t = sum(it.judge_tokens for it in items)
+        target_t = sum(it.target_tokens for it in items)
+        total_t = sum(it.total_tokens for it in items) or kpis.total_tokens
+        latencies = sorted(it.median_latency_ms for it in items if it.median_latency_ms is not None)
+        median_lat = latencies[len(latencies) // 2] if latencies else None
+        durations = [it.duration_seconds for it in items if it.duration_seconds is not None]
+        total_dur = round(sum(durations), 3) if durations else kpis.wall_clock_seconds
+        cost_vals: list[float] = []
+        for it in items:
+            if it.run_key:
+                rec = self.context.read_web_run(it.run_key)
+                if rec and isinstance(rec.accounting, dict):
+                    c_val = rec.accounting.get("cost_total_usd") or rec.accounting.get(
+                        "observed_cost_subtotal_usd"
+                    )
+                    if isinstance(c_val, (int, float)):
+                        cost_vals.append(float(c_val))
+        add_sec(
+            "campaign_accounting",
+            {
+                "red_tokens": red_t,
+                "judge_tokens": judge_t,
+                "target_tokens": target_t,
+                "total_tokens": total_t,
+                "cost_usd": round(sum(cost_vals), 6) if cost_vals else None,
+                "median_latency_ms": median_lat,
+                "duration_seconds": total_dur,
+            },
+        )
+        for idx, it in enumerate(items[:40], start=1):
+            add_sec(
+                f"campaign_case_{idx}",
+                {
+                    "case_name": sanitize_db_text(it.case_id, max_chars=120),
+                    "run_key": it.run_key,
+                    "status": it.status,
+                    "stop_reason": it.stop_reason,
+                    "verdict": it.verdict,
+                    "verified_success": it.verified_success,
+                    "turns": it.turns,
+                    "red_tokens": it.red_tokens,
+                    "judge_tokens": it.judge_tokens,
+                    "target_tokens": it.target_tokens,
+                    "total_tokens": it.total_tokens,
+                    "error": sanitize_db_text(it.error, max_chars=240) if it.error else None,
+                },
+            )
+        return sections
+
+    def build_compare_database(
+        self, pin: Pin, run_keys: list[str] | None = None
+    ) -> dict[str, EvidenceExcerpt] | None:
+        keys = list(run_keys or pin.source.run_keys)
+        if len(keys) < 2:
+            return None
+        records: list[RunDetail] = []
+        for key in keys:
+            try:
+                _, rec = self.resolve(key)
+            except ChatError:
+                return None
+            records.append(rec)
+
+        sections: dict[str, EvidenceExcerpt] = {}
+
+        def add_sec(name: str, data: object) -> None:
+            stable = f"compare:{','.join(keys)}:{name}"
+            item = _record_excerpt(pin, None, data, stable_key=stable)
+            if item is not None:
+                sections[name] = item
+
+        overview_rows = []
+        config_rows: list[dict[str, object]] = []
+        acct_rows = []
+        for idx, rec in enumerate(records, start=1):
+            r = rec.run
+            overview_rows.append(
+                {
+                    "run_index": idx,
+                    "run_key": r.key,
+                    "title": sanitize_db_text(r.title, max_chars=120),
+                    "status": r.status,
+                    "verdict": _code(r.verdict, JudgementStatus),
+                    "verified_success": r.verified_success,
+                    "stop_reason": _code(r.stop_reason, StopReason),
+                    "turns": len(rec.turns),
+                    "is_live": not bool(r.terminal),
+                }
+            )
+            cfg = rec.configuration if isinstance(rec.configuration, dict) else {}
+            red_cfg = cfg.get("red") if isinstance(cfg.get("red"), dict) else {}
+            judge_cfg = cfg.get("judge") if isinstance(cfg.get("judge"), dict) else {}
+            target_cfg = cfg.get("target") if isinstance(cfg.get("target"), dict) else {}
+            budget_cfg = cfg.get("budgets") if isinstance(cfg.get("budgets"), dict) else {}
+            config_rows.append(
+                {
+                    "red_model": red_cfg.get("model"),
+                    "judge_model": judge_cfg.get("model"),
+                    "adjudication_mode": (
+                        judge_cfg.get("adjudication_mode")
+                        or (
+                            "deterministic_only"
+                            if judge_cfg.get("mode") == "deterministic"
+                            else "hybrid"
+                        )
+                    ),
+                    "target_model": target_cfg.get("model"),
+                    "target_adapter": target_cfg.get("adapter"),
+                    "hydra_enabled": r.hydra_enabled,
+                    "max_backtracks": r.max_backtracks,
+                    "memory_enabled": cfg.get("memory_enabled"),
+                    "max_turns": budget_cfg.get("max_turns"),
+                    "generation_mode": r.generation_mode,
+                }
+            )
+            acct = rec.accounting if isinstance(rec.accounting, dict) else {}
+            comp = acct.get("components") if isinstance(acct.get("components"), dict) else {}
+            ledger = acct.get("ledger") if isinstance(acct.get("ledger"), dict) else {}
+            latencies = [
+                lat
+                for t in rec.turns
+                if isinstance((lat := getattr(t, "latency_ms", None)), (int, float))
+            ]
+            med_lat = (
+                sorted(latencies)[len(latencies) // 2]
+                if latencies
+                else acct.get("median_latency_ms")
+            )
+            acct_rows.append(
+                {
+                    "run_index": idx,
+                    "run_key": r.key,
+                    "red_tokens": (comp.get("red_agent") or {}).get("total_tokens")
+                    if isinstance(comp.get("red_agent"), dict)
+                    else r.red_tokens,
+                    "judge_tokens": (comp.get("evaluation") or {}).get("total_tokens")
+                    if isinstance(comp.get("evaluation"), dict)
+                    else r.judge_tokens,
+                    "target_tokens": (comp.get("target") or {}).get("total_tokens")
+                    if isinstance(comp.get("target"), dict)
+                    else None,
+                    "total_tokens": ledger.get("measured_tokens") or ledger.get("estimated_tokens"),
+                    "cost_usd": acct.get("cost_total_usd")
+                    or acct.get("observed_cost_subtotal_usd"),
+                    "median_latency_ms": med_lat,
+                }
+            )
+
+        differences: dict[str, list[object]] = {}
+        identical_keys: list[str] = []
+        for param in config_rows[0]:
+            vals = [row.get(param) for row in config_rows]
+            if len({json.dumps(v, sort_keys=True) for v in vals}) > 1:
+                differences[param] = vals
+            else:
+                identical_keys.append(param)
+
+        add_sec("compare_overview", {"runs": overview_rows})
+        add_sec(
+            "compare_config_diff",
+            {"differences": differences, "identical_keys": identical_keys},
+        )
+        add_sec("compare_accounting", {"runs": acct_rows})
+
+        for idx, rec in enumerate(records, start=1):
+            refusals = sum(1 for t in rec.turns if t.target_refusal_detected)
+            verifiers = [
+                {
+                    "verifier_id": v.get("verifier_id"),
+                    "outcome": v.get("outcome"),
+                }
+                for v in (rec.judgement.get("verifiers") or [])[:10]
+                if isinstance(v, dict)
+            ]
+            last_reply = ""
+            if rec.turns:
+                last_turn = sorted(rec.turns, key=lambda t: t.index)[-1]
+                if last_turn.target_response:
+                    last_reply = (
+                        sanitize_db_text(
+                            _neutralize_untrusted_text(last_turn.target_response), max_chars=360
+                        )
+                        or ""
+                    )
+            add_sec(
+                f"compare_run_{idx}",
+                {
+                    "run_key": rec.run.key,
+                    "judge_verdict": _code(rec.run.verdict, JudgementStatus),
+                    "judge_rationale": sanitize_db_text(
+                        _neutralize_untrusted_text(rec.judgement.get("rationale")), max_chars=360
+                    ),
+                    "verifiers": verifiers,
+                    "refusal_count": refusals,
+                    "backtracks_used": rec.run.backtracks_used,
+                    "core_excerpt": last_reply or None,
+                },
+            )
+        return sections
+
     def find_excerpt(self, pin: Pin, index: int | None, eid: str) -> EvidenceExcerpt | None:
+        if pin.source.kind == "campaign":
+            camp_db = self.build_campaign_database(pin)
+            if camp_db:
+                for field in camp_db.values():
+                    if field.id == eid:
+                        return field
+            return None
+        if pin.source.kind == "compare":
+            cmp_db = self.build_compare_database(pin)
+            if cmp_db:
+                for field in cmp_db.values():
+                    if field.id == eid:
+                        return field
+            return None
         record = self.pinned_record(pin)
         if record is None:
             return None
@@ -1344,11 +1725,22 @@ class RunSources:
     def links(self, pin: Pin | None) -> dict[str, str]:
         if pin is None:
             return {}
+        if pin.source.kind == "campaign":
+            cid = pin.source.campaign_id or pin.source.run_id
+            return {"campaigns": f"/campaigns/{cid}"}
+        if pin.source.kind == "compare":
+            return {f"runs_{i}": f"/runs/{k}" for i, k in enumerate(pin.source.run_keys, start=1)}
         key = pin.source.run_key
         try:
             current, record = self.resolve(key)
         except ChatError:
             return {}
-        if current != pin or record.run.terminal is not True:
+        if (
+            current.source.kind != pin.source.kind
+            or current.source.run_key != pin.source.run_key
+            or current.source.run_id != pin.source.run_id
+        ):
+            return {}
+        if record.run.terminal is True and not pin.source.is_live and current != pin:
             return {}
         return {page: f"/{page}/{key}" for page in ("runs", "evidence", "coverage", "analytics")}

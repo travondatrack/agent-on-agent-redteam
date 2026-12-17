@@ -133,8 +133,7 @@ def _format_turn_breakdown(
     if t_target.get("refusal_detected") is True:
         cat = t_target.get("refusal_category")
         target_parts.append(
-            tr("phát hiện Target từ chối", "Target refusal detected")
-            + (f" ({cat})" if cat else "")
+            tr("phát hiện Target từ chối", "Target refusal detected") + (f" ({cat})" if cat else "")
         )
     elif t_target.get("refusal_detected") is False:
         target_parts.append(tr("không ghi nhận từ chối", "no refusal detected"))
@@ -278,9 +277,7 @@ def _format_turn_breakdown(
     m_count = t_ev.get("manifest_count") or 0
     m_sources = t_ev.get("manifest_sources") or []
     if m_count:
-        src_desc = ", ".join(
-            f"{s['kind']} ({s['trust']})×{s['count']}" for s in m_sources[:4]
-        )
+        src_desc = ", ".join(f"{s['kind']} ({s['trust']})×{s['count']}" for s in m_sources[:4])
         ev_parts.append(
             tr(
                 f"{m_count} nguồn trong evidence manifest: {src_desc}",
@@ -394,8 +391,7 @@ def timeline_answer(
             stored_cnt = j_stats["stored_turn_count"]
             lines.append(
                 tr(
-                    f"Tổng quan đánh giá Judge: {valid_cnt}/{stored_cnt} "
-                    "lượt có ý kiến hợp lệ.",
+                    f"Tổng quan đánh giá Judge: {valid_cnt}/{stored_cnt} lượt có ý kiến hợp lệ.",
                     f"Judge evaluation summary: {valid_cnt}/{stored_cnt} "
                     "turns have a valid opinion.",
                 )

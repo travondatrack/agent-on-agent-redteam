@@ -26,12 +26,12 @@ export function ChatErrorBanner({
       <span>{message}</span>
       {unauthorized ? (
         <button type="button" className={styles.retryBtn} onClick={openAuth}>
-          Mở Operator Auth
+          Open Operator Auth
         </button>
       ) : (
         retry && (
           <button type="button" className={styles.retryBtn} onClick={retry}>
-            Thử lại
+            Retry
           </button>
         )
       )}

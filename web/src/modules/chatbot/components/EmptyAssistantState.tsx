@@ -4,10 +4,10 @@ import { ChatErrorBanner } from './ChatErrorBanner'
 import styles from '../styles/chatbot.module.css'
 
 const SUGGESTED_PROMPTS = [
-  'Tóm tắt lịch sử run',
-  'Giải thích kết quả Judge và verifier',
-  'So sánh các lượt tương tác',
-  'Giải thích lý do run kết thúc',
+  'Summarize run history',
+  'Explain Judge and verifier outcomes',
+  'Compare interaction turns',
+  'Explain why the run stopped',
 ]
 
 type EmptyAssistantStateProps = {
@@ -39,7 +39,7 @@ export function EmptyAssistantState({
             <button
               type="button"
               className={styles.iconBtn}
-              aria-label="Mở danh sách hội thoại"
+              aria-label="Open conversation list"
               aria-controls="chatbot-sidebar"
               aria-expanded={false}
               onClick={onToggleSidebar}
@@ -57,15 +57,15 @@ export function EmptyAssistantState({
 
         <div className={styles.headerRight}>
           <label className={styles.langRow}>
-            <span>Ngôn ngữ</span>
+            <span>Language</span>
             <select
               className={styles.langSelect}
-              aria-label="Ngôn ngữ phiên mới"
+              aria-label="Session language"
               value={language}
               onChange={e => onChangeLanguage(e.target.value as Language)}
             >
-              <option value="vi">Tiếng Việt</option>
               <option value="en">English</option>
+              <option value="vi">Vietnamese</option>
             </select>
           </label>
         </div>
@@ -79,8 +79,8 @@ export function EmptyAssistantState({
 
           <h2 className={styles.emptyTitle}>AEGIS Research Assistant</h2>
           <p className={styles.emptyDesc}>
-            Trợ lý nghiên cứu đọc dữ liệu run đã kết thúc theo quyền chỉ đọc, đối chiếu Judge,
-            verifier, adjudication, timeline và mở trích đoạn bằng chứng được kiểm chứng nguồn.
+            Read-only research assistant for analyzing runs, live executions, campaigns, and
+            cross-run comparisons with grounded Judge, verifier, and evidence citations.
           </p>
 
           {error != null && (
@@ -98,10 +98,10 @@ export function EmptyAssistantState({
             >
               <span className={styles.actionCardTitle}>
                 <MessageSquarePlus size={18} aria-hidden="true" />
-                <span>Tạo hội thoại trợ giúp</span>
+                <span>New Help Chat</span>
               </span>
               <span className={styles.actionCardDesc}>
-                Hỏi về cách vận hành AEGIS Workbench, chỉ số coverage, accounting hoặc trao đổi tự do theo cấu hình.
+                Ask about AEGIS v2 architecture, Workbench workflows, coverage, or accounting.
               </span>
             </button>
 
@@ -113,15 +113,15 @@ export function EmptyAssistantState({
             >
               <span className={styles.actionCardTitle}>
                 <Activity size={18} aria-hidden="true" />
-                <span>Phân tích một run đã hoàn thành</span>
+                <span>Analyze Run / Campaign / Compare</span>
               </span>
               <span className={styles.actionCardDesc}>
-                Ghim một run đã kết thúc để tra cứu transcript, lý do dừng, Judge/verifier và trích đoạn có citation.
+                Pin a completed or live run, a campaign, or compare 2–5 runs with verified citations.
               </span>
             </button>
           </div>
 
-          <div className={styles.promptChips} aria-label="Câu hỏi gợi ý">
+          <div className={styles.promptChips} aria-label="Suggested prompts">
             {SUGGESTED_PROMPTS.map(prompt => (
               <button
                 key={prompt}

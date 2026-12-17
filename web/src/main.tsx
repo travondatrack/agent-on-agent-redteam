@@ -109,7 +109,11 @@ function Shell() {
         ? ['/api-providers', 'Models & Providers', Shield] as const
         : location.pathname.startsWith('/help')
           ? ['/settings', 'Settings', Settings] as const
-          : undefined)
+          : location.pathname.startsWith('/profiles')
+            ? ['/profiles', 'Profiles', Settings] as const
+            : location.pathname.startsWith('/chat')
+              ? ['/chat', 'Chat', MessageSquare] as const
+              : undefined)
   useEffect(() => {
     document.documentElement.dataset.theme = theme
     persist('aegis-theme', theme)

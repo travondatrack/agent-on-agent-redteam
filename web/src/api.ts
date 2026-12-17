@@ -17,6 +17,8 @@ export type Run = {
   backtracks_used?: number | null
   max_backtracks?: number | null
 }
+export type AdjudicationMode = 'hybrid' | 'deterministic_only' | 'llm_only'
+
 export type WebRunStartRequest = {
   objective: string
   run_name?: string | null
@@ -27,9 +29,10 @@ export type WebRunStartRequest = {
   target_url?: string | null
   target_model?: string | null
   red_provider: 'research' | 'mock'
-  red_model_profile: 'deepseek' | 'openai' | 'trusted-local' | 'mock'
+  red_model_profile: 'deepseek' | 'openai' | 'trusted-local' | 'ollama' | 'mock'
   red_model: string
   judge_mode: 'deterministic' | 'llm'
+  adjudication_mode?: AdjudicationMode
   judge_model?: string | null
   max_turns: number
   max_tokens: number
@@ -57,6 +60,24 @@ export type WebRunLiveRead = {
   backtracks_used?: number | null
   max_backtracks?: number | null
   turns: Turn[]
+}
+export type OllamaStatus = {
+  base_url: string
+  default_model: string
+  connected: boolean
+  models: string[]
+  error?: string | null
+}
+export type ChatbotSettings = {
+  enabled: boolean
+  llm_enabled: boolean
+  reports_enabled: boolean
+  provider: 'auto' | 'deepseek' | 'ollama'
+  model: string
+  active_provider?: string | null
+  active_model?: string | null
+  provider_ready?: boolean
+  reason?: string | null
 }
 export type Ratio = { numerator: number; denominator: number; value: number | null }
 export type ArchiveArtifact = {
@@ -174,7 +195,7 @@ export type Profile = {
 }
 export type Model = {
   provider: string; model: string; credential_status: 'configured' | 'missing' | 'unusable' | 'not_required'
-  connection_status: 'unverified' | 'unavailable' | 'fixture'; supports_json_schema: boolean; supports_seed: boolean | null
+  connection_status: 'unverified' | 'unavailable' | 'fixture' | 'ready'; supports_json_schema: boolean; supports_seed: boolean | null
   metadata_only?: boolean
   timeout_seconds: number; max_retries: number
   context_window_tokens: number | null; default_output_token_limit: number | null
@@ -351,9 +372,10 @@ export class WorkbenchError extends Error {
 
 export type CampaignSharedConfig = {
   red_provider: 'research' | 'mock'
-  red_model_profile: 'deepseek' | 'openai' | 'trusted-local' | 'mock'
+  red_model_profile: 'deepseek' | 'openai' | 'trusted-local' | 'ollama' | 'mock'
   red_model: string
   judge_mode: 'deterministic' | 'llm'
+  adjudication_mode?: AdjudicationMode
   judge_model?: string | null
   max_turns: number
   max_tokens: number
@@ -448,7 +470,8 @@ export async function request<T>(path: string, method = 'GET', body?: unknown, s
   operatorToken?: string, responseFormat: 'json' | 'blob' = 'json'): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
   if (method !== 'GET') headers['X-Aegis-Workbench'] = '1'
-  if (operatorToken) headers.Authorization = 'Bearer ' + operatorToken
+  const effectiveToken = operatorToken ?? (method !== 'GET' ? getOperatorToken() : '')
+  if (effectiveToken) headers.Authorization = 'Bearer ' + effectiveToken
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   const url = path.startsWith('/api/') ? path : api + path
   const response = await fetch(url, { method, headers, signal, body: body === undefined ? undefined : JSON.stringify(body) })

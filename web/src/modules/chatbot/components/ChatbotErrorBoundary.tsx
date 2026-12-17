@@ -17,7 +17,7 @@ export class ChatbotErrorBoundary extends Component<Props, State> {
   state: State = { hasError: false, message: '' }
 
   static getDerivedStateFromError(error: Error): State {
-    return { hasError: true, message: error.message || 'Lỗi hiển thị module Chatbot.' }
+    return { hasError: true, message: error.message || 'Chatbot display error.' }
   }
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
@@ -34,16 +34,16 @@ export class ChatbotErrorBoundary extends Component<Props, State> {
     return (
       <div className={styles.errorBanner} role="alert">
         <div>
-          <strong>Module Hội thoại gặp sự cố hiển thị.</strong> Các tính năng khác của AEGIS Workbench vẫn hoạt động bình thường.
+          <strong>Chatbot encountered a rendering error.</strong> Other AEGIS Workbench features remain unaffected.
           {this.state.message && <div style={{ marginTop: 4 }}>{this.state.message}</div>}
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
           <button type="button" className={styles.retryBtn} onClick={this.reset}>
-            Thử lại
+            Retry
           </button>
           {!this.props.compact && (
             <Link to="/runs" className={styles.retryBtn}>
-              Về Runs
+              Back to Runs
             </Link>
           )}
         </div>

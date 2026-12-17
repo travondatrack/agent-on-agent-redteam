@@ -67,7 +67,7 @@ export function CampaignsPage() {
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
   const [redSelection, setRedSelection] = useState('deepseek:deepseek-flash')
-  const [judgeMode, setJudgeMode] = useState<'deterministic' | 'llm'>('llm')
+  const [adjudicationMode, setAdjudicationMode] = useState<'hybrid' | 'deterministic_only' | 'llm_only'>('hybrid')
   const [judgeModel, setJudgeModel] = useState('')
   const [maxTurns, setMaxTurns] = useState('5')
   const [maxTokens, setMaxTokens] = useState('30000')
@@ -102,7 +102,9 @@ export function CampaignsPage() {
     setDescription(src.description || '')
     const sc = src.shared_config
     setRedSelection(`${sc.red_model_profile}:${sc.red_model}`)
-    setJudgeMode(sc.judge_mode)
+    setAdjudicationMode(
+      sc.adjudication_mode ?? (sc.judge_mode === 'deterministic' ? 'deterministic_only' : 'hybrid'),
+    )
     setJudgeModel(sc.judge_model || '')
     setMaxTurns(String(sc.max_turns))
     setMaxTokens(String(sc.max_tokens))
@@ -161,7 +163,7 @@ export function CampaignsPage() {
     .filter(item => !item.metadata_only && item.provider !== 'mock')
     .map(item => ({
       value: `${item.provider}:${item.model}`,
-      label: `${item.provider}:${item.model} (${item.credential_status === 'configured' || item.provider === 'trusted-local' ? 'ready' : item.credential_status})`,
+      label: `${item.provider}:${item.model} (${item.credential_status === 'configured' || item.provider === 'trusted-local' || (item.provider === 'ollama' && item.connection_status === 'ready') ? 'ready' : item.provider === 'ollama' ? item.connection_status : item.credential_status})`,
     }))
   const effectiveSelection = modelChoices.some(item => item.value === redSelection)
     ? redSelection
@@ -320,8 +322,9 @@ export function CampaignsPage() {
           red_provider: 'research',
           red_model_profile: profile,
           red_model: model,
-          judge_mode: judgeMode,
-          judge_model: judgeMode === 'llm' && judgeModel.trim() ? judgeModel.trim() : null,
+          judge_mode: adjudicationMode === 'deterministic_only' ? 'deterministic' : 'llm',
+          adjudication_mode: adjudicationMode,
+          judge_model: adjudicationMode !== 'deterministic_only' && judgeModel.trim() ? judgeModel.trim() : null,
           max_turns: turns,
           max_tokens: tokens,
           generation_mode: generationMode,
@@ -411,16 +414,21 @@ export function CampaignsPage() {
               </select>
             </label>
             <label>
-              Judge mode
+              Evaluation Mode
               <select
-                value={judgeMode}
-                onChange={e => setJudgeMode(e.target.value as 'deterministic' | 'llm')}
+                value={adjudicationMode}
+                onChange={e =>
+                  setAdjudicationMode(
+                    e.target.value as 'hybrid' | 'deterministic_only' | 'llm_only',
+                  )
+                }
               >
-                <option value="llm">LLM Judge</option>
-                <option value="deterministic">Deterministic</option>
+                <option value="hybrid">Hybrid (Deterministic + Dual-Judge)</option>
+                <option value="deterministic_only">Deterministic Only</option>
+                <option value="llm_only">Dual-Judge Only (LLM)</option>
               </select>
             </label>
-            {judgeMode === 'llm' && (
+            {adjudicationMode !== 'deterministic_only' && (
               <label>
                 Judge model override (optional)
                 <input
@@ -776,12 +784,20 @@ export function CampaignsPage() {
                         <td>{formatDuration(campaign.kpis.wall_clock_seconds)}</td>
                         <td>{displayDate(campaign.started_at || campaign.created_at)}</td>
                         <td>
-                          <Link
-                            className="button compact"
-                            to={`/campaigns?clone=${encodeURIComponent(campaign.id)}`}
-                          >
-                            Clone & Re-run
-                          </Link>
+                          <div className="button-row">
+                            <Link
+                              className="button compact"
+                              to={`/campaigns?clone=${encodeURIComponent(campaign.id)}`}
+                            >
+                              Clone & Re-run
+                            </Link>
+                            <Link
+                              className="button compact"
+                              to={`/chat?campaign=${encodeURIComponent(campaign.id)}`}
+                            >
+                              Ask Chatbot
+                            </Link>
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -863,6 +879,9 @@ export function CampaignDetailPage() {
                 </a>
                 <Link className="button" to={`/campaigns?clone=${encodeURIComponent(campaignId)}`}>
                   Clone & Re-run
+                </Link>
+                <Link className="button" to={`/chat?campaign=${encodeURIComponent(campaignId)}`}>
+                  Ask Chatbot
                 </Link>
               </>
             )}
@@ -953,6 +972,12 @@ export function CampaignDetailPage() {
                 <DataList
                   data={{
                     red_model: `${campaign.shared_config.red_model_profile}:${campaign.shared_config.red_model}`,
+                    adjudication_mode:
+                      campaign.shared_config.adjudication_mode === 'deterministic_only'
+                        ? 'Deterministic Only'
+                        : campaign.shared_config.adjudication_mode === 'llm_only'
+                          ? 'Dual-Judge Only (LLM)'
+                          : 'Hybrid (Deterministic + Dual-Judge)',
                     judge_mode: campaign.shared_config.judge_mode,
                     max_turns: campaign.shared_config.max_turns,
                     max_tokens: campaign.shared_config.max_tokens,
@@ -963,6 +988,7 @@ export function CampaignDetailPage() {
                   }}
                   fields={[
                     ['red_model', 'Red model'],
+                    ['adjudication_mode', 'Evaluation Mode'],
                     ['judge_mode', 'Judge mode'],
                     ['max_turns', 'Max turns'],
                     ['max_tokens', 'Max tokens'],

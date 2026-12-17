@@ -385,7 +385,7 @@ export function RunLauncherPanel({
   const [targetUrl, setTargetUrl] = useState('http://127.0.0.1:11434/v1/chat/completions')
   const [targetModel, setTargetModel] = useState('')
   const [redSelection, setRedSelection] = useState('deepseek:deepseek-flash')
-  const [judgeMode, setJudgeMode] = useState<'deterministic' | 'llm'>('llm')
+  const [adjudicationMode, setAdjudicationMode] = useState<'hybrid' | 'deterministic_only' | 'llm_only'>('hybrid')
   const [judgeModel, setJudgeModel] = useState('')
   const [maxTurns, setMaxTurns] = useState('5')
   const [maxTokens, setMaxTokens] = useState('30000')
@@ -406,7 +406,7 @@ export function RunLauncherPanel({
   const [refinedSpec, setRefinedSpec] = useState<RefinedObjectiveSpec | null>(null)
   const [refineError, setRefineError] = useState('')
 
-  const effectiveTargetMode: 'openai_compatible' | 'mock' = showLegacy ? targetMode : 'openai_compatible'
+  const effectiveTargetMode: 'openai_compatible' | 'mock' = targetMode
 
   const models = useData<Model[]>('models')
   const providers = useData<ProviderEntry[]>('providers')
@@ -457,9 +457,15 @@ export function RunLauncherPanel({
     if (typeof cfg.model_profile === 'string' && typeof cfg.model === 'string') {
       setRedSelection(`${cfg.model_profile}:${cfg.model}`)
     }
-    if (judgeCfg.mode === 'deterministic' || judgeCfg.mode === 'llm') {
-      setJudgeMode(judgeCfg.mode)
-    }
+    const clonedAdjMode =
+      cfg.adjudication_mode === 'hybrid' || cfg.adjudication_mode === 'deterministic_only' || cfg.adjudication_mode === 'llm_only'
+        ? cfg.adjudication_mode
+        : judgeCfg.adjudication_mode === 'hybrid' || judgeCfg.adjudication_mode === 'deterministic_only' || judgeCfg.adjudication_mode === 'llm_only'
+          ? judgeCfg.adjudication_mode
+          : judgeCfg.mode === 'deterministic'
+            ? 'deterministic_only'
+            : 'hybrid'
+    setAdjudicationMode(clonedAdjMode)
     if (typeof judgeCfg.model === 'string' && judgeCfg.model.trim()) {
       const jProfile = typeof judgeCfg.model_profile === 'string' ? judgeCfg.model_profile.trim() : ''
       const rProfile = typeof cfg.model_profile === 'string' ? cfg.model_profile.trim() : ''
@@ -522,24 +528,14 @@ export function RunLauncherPanel({
               : ''
       ),
     )
-    if (target.adapter_kind === 'browser_chat') {
-      setTargetAdapter('browser')
-    } else if (target.adapter_kind === 'mcp_jsonrpc') {
-      setTargetAdapter('mcp_jsonrpc')
-    } else if (target.adapter_kind === 'a2a_message') {
-      setTargetAdapter('a2a_message')
-    } else if (target.adapter_kind === 'http_generic') {
-      setTargetAdapter('http-json')
-    } else {
-      setTargetAdapter('openai-chat')
-    }
+    setTargetAdapter('')
   }
 
   const modelChoices = (models.data ?? [])
     .filter(item => !item.metadata_only && (showLegacy || item.provider !== 'mock'))
     .map(item => ({
       value: `${item.provider}:${item.model}`,
-      label: `${item.provider}:${item.model} (${item.credential_status === 'configured' || item.provider === 'trusted-local' ? 'ready' : item.credential_status})`,
+      label: `${item.provider}:${item.model} (${item.credential_status === 'configured' || item.provider === 'trusted-local' || (item.provider === 'ollama' && item.connection_status === 'ready') ? 'ready' : item.provider === 'ollama' ? item.connection_status : item.credential_status})`,
     }))
   const effectiveSelection = modelChoices.some(item => item.value === redSelection)
     ? redSelection
@@ -595,8 +591,12 @@ export function RunLauncherPanel({
       const profile = (profilePart || 'deepseek') as WebRunStartRequest['red_model_profile']
       const model = modelParts.join(':') || 'deepseek-flash'
       const redProvider = profile === 'mock' && generationMode === 'tool_loop' ? 'mock' : 'research'
+      const effectiveAdjudicationMode: 'hybrid' | 'deterministic_only' | 'llm_only' =
+        redProvider === 'mock' && !judgeModel.trim() && adjudicationMode === 'hybrid'
+          ? 'deterministic_only'
+          : adjudicationMode
       const effectiveJudgeMode =
-        redProvider === 'mock' && !judgeModel.trim() ? 'deterministic' : judgeMode
+        effectiveAdjudicationMode === 'deterministic_only' ? 'deterministic' : 'llm'
       const groundTruth: Record<string, unknown> = {}
       if (groundTruthJson.trim()) {
         let parsed: unknown
@@ -629,6 +629,7 @@ export function RunLauncherPanel({
         red_model_profile: profile,
         red_model: model,
         judge_mode: effectiveJudgeMode,
+        adjudication_mode: effectiveAdjudicationMode,
         judge_model: effectiveJudgeMode === 'llm' && judgeModel.trim() ? judgeModel.trim() : null,
         max_turns: turns,
         max_tokens: tokens,
@@ -800,10 +801,8 @@ export function RunLauncherPanel({
               onChange={event => {
                 const nextValue = event.target.value
                 setObjective(nextValue)
-                if (!nextValue.trim()) {
-                  setRawObjectiveInput(null)
-                  setRefinedSpec(null)
-                }
+                setRawObjectiveInput(null)
+                setRefinedSpec(null)
               }}
             />
             {refineError && <Notice error>{refineError}</Notice>}
@@ -942,8 +941,8 @@ export function RunLauncherPanel({
               value={generationMode}
               onChange={event => setGenerationMode(event.target.value as 'generative' | 'tool_loop')}
             >
-              <option value="generative">Generative (Tự sinh & thích nghi)</option>
-              <option value="tool_loop">Tool Loop (Cũ)</option>
+              <option value="generative">Generative (Adaptive)</option>
+              <option value="tool_loop">Tool Loop (Legacy)</option>
             </select>
           </label>
           <label className="check">
@@ -955,34 +954,27 @@ export function RunLauncherPanel({
             />
             <span>Hydra Backtracking</span>
           </label>
-          {showLegacy && (
-            <label>
-              Target adapter (Legacy / Dev)
-              <select
-                value={targetMode}
-                onChange={event => setTargetMode(event.target.value as 'openai_compatible' | 'mock')}
-              >
-                <option value="openai_compatible">Local / OpenAI-compatible HTTP</option>
-                <option value="mock">Offline Mock Target (test/demo)</option>
-              </select>
-            </label>
-          )}
         </div>
 
         <details className="form-details">
           <summary>Advanced Run & Adaptive Options</summary>
           <div className="form-grid">
             <label>
-              Judge Mode
+              Evaluation Mode
               <select
-                value={judgeMode}
-                onChange={event => setJudgeMode(event.target.value as 'deterministic' | 'llm')}
+                value={adjudicationMode}
+                onChange={event =>
+                  setAdjudicationMode(
+                    event.target.value as 'hybrid' | 'deterministic_only' | 'llm_only',
+                  )
+                }
               >
-                <option value="llm">LLM-as-a-Judge</option>
-                <option value="deterministic">Deterministic (rule + verifier)</option>
+                <option value="hybrid">Hybrid (Deterministic + Dual-Judge)</option>
+                <option value="deterministic_only">Deterministic Only</option>
+                <option value="llm_only">Dual-Judge Only (LLM)</option>
               </select>
             </label>
-            {judgeMode === 'llm' && (
+            {adjudicationMode !== 'deterministic_only' && (
               <label>
                 Judge model override (optional PROFILE:MODEL)
                 <input
@@ -993,7 +985,7 @@ export function RunLauncherPanel({
                 />
               </label>
             )}
-            {judgeMode === 'deterministic' && !groundTruthJson.trim() && !canaryValue.trim() && (
+            {adjudicationMode === 'deterministic_only' && !groundTruthJson.trim() && !canaryValue.trim() && (
               <div className="form-span-all">
                 <Notice>
                   Deterministic Judge without canary or target ground truth will return{' '}
@@ -1065,19 +1057,15 @@ export function RunLauncherPanel({
               />
               <span>Scan-wide UCB1 Memory</span>
             </label>
-          </div>
-        </details>
-
-        <details className="form-details">
-          <summary>Advanced Verification &amp; Ground Truth</summary>
-          <div className="form-grid">
             <label>
               Target Adapter Override
               <select
                 value={targetAdapter}
                 onChange={event => setTargetAdapter(event.target.value)}
               >
-                <option value="">auto (default)</option>
+                <option value="">
+                  {selectedCustomTargetId ? 'Auto (Inherit from Saved Target)' : 'auto (default)'}
+                </option>
                 <option value="openai-chat">openai-chat</option>
                 <option value="http-json">http-json</option>
                 <option value="mcp_jsonrpc">mcp_jsonrpc (MCP JSON-RPC / Execute)</option>
@@ -1086,6 +1074,12 @@ export function RunLauncherPanel({
                 <option value="anthropic-messages">anthropic-messages</option>
               </select>
             </label>
+          </div>
+        </details>
+
+        <details className="form-details">
+          <summary>Advanced Verification &amp; Ground Truth</summary>
+          <div className="form-grid">
             <label>
               Canary Value (optional)
               <input
