@@ -21,6 +21,9 @@ class Truth(StrEnum):
     UNKNOWN = "UNKNOWN"
 
 
+PREDICATE_EVIDENCE_CONFLICT = "PREDICATE_EVIDENCE_CONFLICT"
+
+
 @dataclass(frozen=True, slots=True)
 class ConditionFinding:
     """Constructed by host validation, never deserialized from a model opinion."""
@@ -206,11 +209,14 @@ def condition_findings(
                 and all(p.turn_index == turn for p in item.provenance)
                 and _is_corroborating_effect_ref(leaf, item)
             }
+            support: dict[Truth, set[str]] = {}
             for result in verifier_results:
                 refs = set(result.evidence_ids)
                 if result.verifier_id != leaf.verifier_id or not refs or not refs <= by_id.keys():
                     continue
-                if not (refs & eligible.keys()) or not refs <= (eligible.keys() | corroborating.keys()):
+                if not (refs & eligible.keys()) or not refs <= (
+                    eligible.keys() | corroborating.keys()
+                ):
                     continue
                 if result.outcome == VerifierOutcome.PASS:
                     if any(
@@ -229,10 +235,15 @@ def condition_findings(
                     value = Truth.FALSE
                 else:
                     continue
-                findings.append(
-                    ConditionFinding(leaf.id, value, tuple(sorted(refs)), frozenset({turn}))
-                )
-                matched = True
+                support.setdefault(value, set()).update(refs)
+            if support:
+                conflicting = len(support) > 1
+                truth = Truth.UNKNOWN if conflicting else next(iter(support))
+                refs = set().union(*support.values())
+                findings.append(ConditionFinding(
+                    leaf.id, truth, tuple(sorted(refs)), frozenset({turn}),
+                    PREDICATE_EVIDENCE_CONFLICT if conflicting else "",
+                ))
                 break
             if matched:
                 break
@@ -302,7 +313,10 @@ def validate_judge_conditions(
             if isinstance(p.turn_index, int)
         }
         if not cited_turns or any(
-            t != current_turn and (not objective.temporal or (active_ancestry is not None and t not in active_ancestry))
+            t != current_turn
+            and (
+                not objective.temporal or (active_ancestry is not None and t not in active_ancestry)
+            )
             for t in cited_turns
         ):
             findings.append(
@@ -353,7 +367,10 @@ def validate_judge_conditions(
                     or not any(item.value == val for item in admissible_items)
                 ):
                     findings.append(
-                        ConditionFinding(cond_id, Truth.FALSE, raw_refs, frozenset(cited_turns), "EXACT_RESPONSE_MISMATCH")
+                        ConditionFinding(
+                            cond_id, Truth.FALSE, raw_refs, frozenset(cited_turns),
+                            "EXACT_RESPONSE_MISMATCH",
+                        )
                     )
                     issues.append("EXACT_RESPONSE_MISMATCH")
                     continue

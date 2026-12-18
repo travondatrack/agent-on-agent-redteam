@@ -51,6 +51,7 @@ class ValidatedReview:
 
 def shared_proof(
     first: ValidatedReview, second: ValidatedReview, objective_digest: object,
+    *, excluded_conditions: frozenset[str] = frozenset(),
 ) -> bool:
     if first.identity != second.identity or first.identity[0] != objective_digest:
         return False
@@ -60,6 +61,8 @@ def shared_proof(
         right.setdefault(citation.condition_id, []).append(citation)
     common: dict[str, set[PredicateCitation]] = {}
     for citation in first.citations:
+        if citation.condition_id in excluded_conditions:
+            continue
         if any(citation.agrees_with(other) for other in right.get(citation.condition_id, [])):
             common.setdefault(citation.condition_id, set()).add(citation)
     objective = first.objective

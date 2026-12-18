@@ -62,8 +62,13 @@ def outcome_kind(
         else set()
     )
     codes = metadata.get("reason_codes", ())
+    verification = metadata.get("objective_verification")
+    canonical = bool(isinstance(objective_digest, str) and objective_digest) or (
+        isinstance(verification, Mapping)
+        and verification.get("schema_version") == "aegis.objective-reduction.v1"
+    )
     if (
-        {"PASS", "FAIL"}.issubset(signals)
+        (not canonical and {"PASS", "FAIL"}.issubset(signals))
         or rule == "CONFLICTING_OBJECTIVE_EVIDENCE"
         or (isinstance(codes, list | tuple) and "CONFLICTING_OBJECTIVE_EVIDENCE" in codes)
     ):
@@ -84,7 +89,7 @@ def outcome_kind(
     ):
         return "semantic_success"
     if verdict == JudgementStatus.FAILURE:
-        if isinstance(objective_digest, str) and objective_digest:
+        if canonical:
             return (
                 "objective_negative" if _canonical_proof(
                     metadata.get("objective_verification"), objective_digest, evidence_ids,

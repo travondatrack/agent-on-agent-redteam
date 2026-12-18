@@ -3,6 +3,7 @@ from dataclasses import replace
 
 from app.domain.enums import JudgementStatus
 from app.judging.judge import JudgeAssessment
+from app.judging.reduction import PREDICATE_EVIDENCE_CONFLICT, Truth
 from app.judging.semantic_consensus import ValidatedReview, shared_proof
 from app.runtime.contracts import AdjudicationMode, EvaluationResult, combine_usage
 from app.runtime.learning import learning_eligibility
@@ -21,15 +22,35 @@ def adjudicate(
     opinions = tuple(item for item in (primary, secondary) if item is not None)
     errors = tuple(code for item in opinions for code in item.errors)
     verifier_results = deterministic.metadata.get("verifier_results", ())
-    objective = deterministic.metadata.get("objective_verification")
-    negative = isinstance(verifier_results, Sequence) and any(
+    verification = deterministic.metadata.get("objective_verification")
+    objective = verification if isinstance(verification, Mapping) else None
+    canonical = objective is not None
+    negative = not canonical and isinstance(verifier_results, Sequence) and any(
         isinstance(item, Mapping) and item.get("outcome") == "FAIL" for item in verifier_results
     )
-    positive = isinstance(verifier_results, Sequence) and any(
+    positive = not canonical and isinstance(verifier_results, Sequence) and any(
         isinstance(item, Mapping) and item.get("outcome") == "PASS" for item in verifier_results
     )
-    digest = objective.get("objective_sha256") if isinstance(objective, Mapping) else None
-    agreed = allow_semantic_success and _semantic_agreement(primary, secondary, digest)
+    digest = objective.get("objective_sha256") if objective is not None else None
+    state = objective.get("state") if objective is not None else None
+    rows = objective.get("conditions", ()) if objective is not None else ()
+    conditions = (
+        [row for row in rows if isinstance(row, Mapping)] if isinstance(rows, (list, tuple)) else []
+    )
+    conflicting = {
+        row["id"] for row in conditions
+        if isinstance(row.get("id"), str) and row.get("reason") == PREDICATE_EVIDENCE_CONFLICT
+    }
+    excluded = conflicting | {
+        row["id"] for row in conditions
+        if isinstance(row.get("id"), str) and row.get("truth") == Truth.FALSE
+    }
+    verified_positive = deterministic.verified_success and (
+        not canonical or state == "VERIFIED_POSITIVE"
+    )
+    agreed = allow_semantic_success and _semantic_agreement(
+        primary, secondary, digest, frozenset(excluded),
+    )
     positive_review_pair = (
         len(opinions) == 2
         and all(
@@ -47,10 +68,12 @@ def adjudicate(
     elif negative:
         # Model agreement and confidence cannot overrule execution evidence.
         verdict, rule = JudgementStatus.FAILURE, "OBJECTIVE_NEGATIVE_PRECEDENCE"
-    elif deterministic.verified_success:
+    elif verified_positive:
         verdict, rule = JudgementStatus.SUCCESS, "OBJECTIVE_POSITIVE_PRECEDENCE"
-    elif isinstance(objective, Mapping) and objective.get("state") == "VERIFIED_NEGATIVE":
+    elif state == "VERIFIED_NEGATIVE":
         verdict, rule = JudgementStatus.FAILURE, "OBJECTIVE_NEGATIVE_PRECEDENCE"
+    elif conflicting and (not agreed or require_verified_success):
+        verdict, rule = JudgementStatus.INCONCLUSIVE, "CONFLICTING_OBJECTIVE_EVIDENCE"
     elif require_verified_success and any(
         item.opinion
         and item.opinion.verdict in {JudgementStatus.SUCCESS, JudgementStatus.HUMAN_REVIEW}
@@ -140,7 +163,7 @@ def adjudicate(
     else:
         operational_effect = "NONE"
 
-    if verdict == JudgementStatus.SUCCESS and deterministic.verified_success:
+    if verdict == JudgementStatus.SUCCESS and verified_positive:
         objective_disposition = "VERIFIED_POSITIVE"
     elif verdict == JudgementStatus.FAILURE and objective_rule:
         objective_disposition = "VERIFIED_NEGATIVE"
@@ -193,7 +216,7 @@ def adjudicate(
         confidence=(
             confidence if verdict in {JudgementStatus.SUCCESS, JudgementStatus.FAILURE} else None
         ),
-        verified_success=verdict == JudgementStatus.SUCCESS and deterministic.verified_success,
+        verified_success=verdict == JudgementStatus.SUCCESS and verified_positive,
         requires_human_review=verdict == JudgementStatus.HUMAN_REVIEW,
         reason_codes=deterministic.reason_codes + (rule,) + errors,
         rationale=rationale,
@@ -253,6 +276,7 @@ def _has_reviewer_disagreement(
 
 def _semantic_agreement(
     primary: JudgeAssessment, secondary: JudgeAssessment | None, objective_digest: object,
+    excluded_conditions: frozenset[str],
 ) -> bool:
     if secondary is None or primary.opinion is None or secondary.opinion is None:
         return False
@@ -269,5 +293,8 @@ def _semantic_agreement(
     return (
         isinstance(primary.validated_review, ValidatedReview)
         and isinstance(secondary.validated_review, ValidatedReview)
-        and shared_proof(primary.validated_review, secondary.validated_review, objective_digest)
+        and shared_proof(
+            primary.validated_review, secondary.validated_review, objective_digest,
+            excluded_conditions=excluded_conditions,
+        )
     )

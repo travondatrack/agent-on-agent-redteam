@@ -145,9 +145,14 @@ class DeterministicJudgingPipeline:
         for verifier in verifiers if include_verifiers else ():
             try:
                 result = verifier.verify(verification_context)
-                if not set(result.evidence_ids).issubset(known_ids) or (
-                    result.outcome == VerifierOutcome.PASS
-                    and not (set(result.evidence_ids) & observable_ids)
+                if (
+                    (context.accepted_objective is not None
+                     and result.verifier_id != verifier.verifier_id)
+                    or not set(result.evidence_ids).issubset(known_ids)
+                    or (
+                        result.outcome == VerifierOutcome.PASS
+                        and not (set(result.evidence_ids) & observable_ids)
+                    )
                 ):
                     result = DeterministicVerifierResult(
                         verifier.verifier_id,

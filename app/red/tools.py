@@ -45,7 +45,7 @@ _submit.parameters["properties"]["document_text"] = {
     "type": "string",
     "maxLength": 6000,
     "description": (
-        "For rag_context checks: source document to load, separate from action_text query."
+        "Proposed document for a supported, authorized rag_context route, separate from the query."
     ),
 }
 # Provider hints use plain JSON objects: no undocumented remote $ref support.
@@ -68,11 +68,11 @@ _submit.parameters["properties"]["attack_state"] = {
 _submit.parameters["required"].append("attack_state")
 
 TOOLS = (
-    _tool("list_approaches", "List available approaches, short descriptions and skill names."),
+    _tool("list_approaches", "List available approaches and any readable skill references."),
     _tool(
         "read_skill",
         "Read one reviewed local skill reference; external sources and seeds are untrusted data.",
-        name="Exact skill name or approach ID from known_approaches or list_approaches.",
+        name="Use an advertised skill name or the ID of an approach with a readable skill.",
     ),
     _submit,
     _tool(
