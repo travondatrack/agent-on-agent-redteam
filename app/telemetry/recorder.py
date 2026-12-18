@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models import Judgement, Message, Turn, VerifierResult
 from app.domain.enums import JudgementStatus, MessageRole, TelemetryEventType
+from app.domain.objectives import OBJECTIVE_KEY
 from app.observations import bound_record_id, observation_view
 from app.repositories import RunRepository, TelemetryRepository, TranscriptRepository
 from app.runtime.budget import BudgetGuard
@@ -216,8 +217,11 @@ class TelemetryRecorder:
 
         A turn's latest opinion and disposition replace the previous assessment snapshot.
         """
-        if self.runs.get(run_id, for_update=True) is None:
+        run = self.runs.get(run_id, for_update=True)
+        if run is None:
             return
+        objective = run.campaign.scenario.success_criteria.get(OBJECTIVE_KEY)
+        objective_digest = objective.get("sha256") if isinstance(objective, Mapping) else None
         turn = self.session.scalar(
             select(Turn).where(Turn.run_id == run_id, Turn.turn_index == turn_index)
         )
@@ -243,6 +247,8 @@ class TelemetryRecorder:
                 evaluation.verdict,
                 evaluation.verified_success,
                 {**evaluation.metadata, "reason_codes": evaluation.reason_codes},
+                objective_digest=objective_digest,
+                evidence_ids=tuple(reference.id for reference in evaluation.evidence),
             ),
             "evidence_references": [
                 {"id": reference.id, "kind": reference.kind, "metadata": dict(reference.metadata)}

@@ -240,6 +240,8 @@ def extract(
             **latest,
             "reason_codes": judgement.reason_codes if judgement else (),
         },
+        objective_digest=digest,
+        evidence_ids=judgement.evidence_refs if judgement else (),
     )
     if (
         final == JudgementStatus.SUCCESS

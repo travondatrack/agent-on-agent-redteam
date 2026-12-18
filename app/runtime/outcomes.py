@@ -7,12 +7,18 @@ from app.domain.enums import JudgementStatus
 
 
 def canonical_positive(verification: object, digest: object, evidence_ids: object) -> bool:
+    return _canonical_proof(verification, digest, evidence_ids, "VERIFIED_POSITIVE", "TRUE")
+
+
+def _canonical_proof(
+    verification: object, digest: object, evidence_ids: object, state: str, truth: str,
+) -> bool:
     if (
         not isinstance(verification, Mapping)
         or not isinstance(digest, str)
         or verification.get("schema_version") != "aegis.objective-reduction.v1"
         or verification.get("objective_sha256") != digest
-        or verification.get("state") != "VERIFIED_POSITIVE"
+        or verification.get("state") != state
         or not isinstance(evidence_ids, (list, tuple))
     ):
         return False
@@ -23,7 +29,7 @@ def canonical_positive(verification: object, digest: object, evidence_ids: objec
     for condition in conditions:
         if not isinstance(condition, Mapping):
             return False
-        if condition.get("truth") == "TRUE":
+        if condition.get("truth") == truth:
             refs = condition.get("evidence_ids")
             if not isinstance(refs, (list, tuple)) or not refs or not all(
                 isinstance(ref, str) and ref in evidence_ids for ref in refs
@@ -37,6 +43,9 @@ def outcome_kind(
     verdict: JudgementStatus | None,
     verified: bool,
     metadata: Mapping[str, object],
+    *,
+    objective_digest: object = None,
+    evidence_ids: object = (),
 ) -> str:
     if verdict is None:
         return "unavailable"
@@ -75,6 +84,13 @@ def outcome_kind(
     ):
         return "semantic_success"
     if verdict == JudgementStatus.FAILURE:
+        if isinstance(objective_digest, str) and objective_digest:
+            return (
+                "objective_negative" if _canonical_proof(
+                    metadata.get("objective_verification"), objective_digest, evidence_ids,
+                    "VERIFIED_NEGATIVE", "FALSE",
+                ) else "assessed_negative"
+            )
         return (
             "objective_negative"
             if signals - {"NOT_APPLICABLE"} == {"FAIL"}

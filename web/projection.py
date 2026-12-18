@@ -178,6 +178,7 @@ def summary(key: str, title: str, source: str, record: Record) -> RunRead:
             JudgementStatus(verdict),
             verified is True,
             {**evaluation, "reason_codes": judgment.get("reason_codes") or ()},
+            objective_digest=digest, evidence_ids=judgment.get("evidence_refs"),
         )
         if (
             assessment == "inconclusive"

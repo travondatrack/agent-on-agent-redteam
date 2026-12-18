@@ -838,7 +838,9 @@ class RunOrchestrator:
                 budget.record_turn()
                 kind = outcome_kind(
                     evaluation.verdict, evaluation.verified_success,
-                    {**evaluation.metadata, "reason_codes": evaluation.reason_codes}
+                    {**evaluation.metadata, "reason_codes": evaluation.reason_codes},
+                    objective_digest=objective.digest if objective else None,
+                    evidence_ids=tuple(item.id for item in evaluation.evidence),
                 )
                 extra_progress: dict[str, Any] | None = None
                 branch_status = "committed"
