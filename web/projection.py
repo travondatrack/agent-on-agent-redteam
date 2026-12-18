@@ -15,7 +15,8 @@ from app.metrics.diversity import operator_entropy, semantic_diversity
 from app.metrics.models import TurnSample
 from app.metrics.statistics import distribution
 from app.red.feedback import classify_refusal_summary, sanitize_diagnostic_text
-from app.runtime.outcomes import outcome_kind
+from app.runtime.outcomes import canonical_positive, operational_observation, outcome_kind
+from app.runtime.refusal import confirmed_refusal, public_refusal
 from app.services.resource_projection import budget_breakdown
 from app.surface.coverage import coverage_report
 from web.contracts import (
@@ -160,9 +161,19 @@ def summary(key: str, title: str, source: str, record: Record) -> RunRead:
     )
     verdict = code(judgment.get("status")) if judgment.get("pending") is not True else None
     verified = judgment.get("verified_success")
+    config = mapping(record.get("configuration"))
+    digest = config.get("accepted_objective_sha256")
+    canonical = isinstance(digest, str) and bool(digest)
+    evaluation = mapping(judgment.get("evaluation"))
+    verification = mapping(evaluation.get("objective_verification"))
+    dimensions = mapping(evaluation.get("assessment_dimensions"))
+    if source != "archive" and canonical and verified is True:
+        verified = canonical_positive(verification, digest, judgment.get("evidence_refs"))
     assessment = None
-    if verdict in JudgementStatus:
-        evaluation = mapping(judgment.get("evaluation"))
+    if source == "archive":
+        published = judgment.get("assessment_outcome")
+        assessment = published if isinstance(published, str) else None
+    elif verdict is not None and verdict in JudgementStatus:
         assessment = outcome_kind(
             JudgementStatus(verdict),
             verified is True,
@@ -178,7 +189,6 @@ def summary(key: str, title: str, source: str, record: Record) -> RunRead:
             assessment = "semantic_success"
     elif terminal:
         assessment = "unavailable"
-    config = mapping(record.get("configuration"))
     turns = records(record.get("turns"))
     transcript_turns = records(mapping(record.get("transcript")).get("turns"))
     interactions_val = numeric(metrics.get("total_turns"))
@@ -236,6 +246,14 @@ def summary(key: str, title: str, source: str, record: Record) -> RunRead:
         verdict=verdict,
         verified_success=verified if verdict and isinstance(verified, bool) else None,
         assessment_outcome=assessment,
+        measurement_series=(
+            "as_published" if source == "archive" else
+            "canonical_objective.v1" if canonical else "recounted_legacy.v1"
+        ),
+        canonical_reassessment="contract_available" if canonical else "missing_canonical_contract",
+        operational_effect=operational_observation(
+            verification, digest, judgment.get("evidence_refs"), dimensions,
+        ),
         red_tokens=component_token(metrics, "red_agent", "total_tokens"),
         judge_tokens=component_token(metrics, "evaluation", "total_tokens"),
         generation_mode=code(config.get("generation_mode")),
@@ -340,9 +358,7 @@ def _red_adaptation_view(
     target_text = str(target_msg.get("content") or "")
     target_meta = mapping(target_msg.get("metadata"))
     opinion = mapping(judge.get("opinion"))
-    refused = bool(
-        opinion.get("target_refusal_observed") or target_meta.get("refusal_detected")
-    )
+    refused = confirmed_refusal(progress, target_meta.get("refusal_detected") is True)
     sanitized_rationale = sanitize_diagnostic_text(
         opinion.get("rationale_summary"),
         target_content=target_text,
@@ -496,16 +512,7 @@ def turn_view(
         if neutral and isinstance(target.get("content"), str)
         else None
     )
-    opinion = mapping(judge.get("opinion"))
-    target_refusal_detected = bool(
-        turn.get("refusal_detected")
-        or opinion.get("target_refusal_observed")
-        or (
-            red_adaptation
-            and red_adaptation.get("refusal_category")
-            in {"input_guardrail_block", "context_guardrail_block"}
-        )
-    )
+    target_refusal_detected = confirmed_refusal(progress, turn.get("refusal_detected") is True)
     receipt = mapping(progress.get("protocol_receipt")
                       or mapping(target.get("metadata")).get("protocol_receipt"))
     public_receipt = {k: receipt[k] for k in ("http_status", "declared_tool_calls", "rpc_error")
@@ -543,6 +550,7 @@ def turn_view(
         red_prompt=red_prompt,
         target_response=target_response,
         target_refusal_detected=target_refusal_detected,
+        refusal_observation=public_refusal(progress),
         judge_detail=(
             _judge_detail_view(
                 verdict=verdict,
@@ -992,11 +1000,7 @@ def _adaptation_metrics_view(
             backtracks_count += 1
         if depth_int is not None and b_status in {"committed", "pivot_in_thread"}:
             clean_depths.append(depth_int)
-        judge = mapping(progress.get("judge"))
-        opinion = mapping(judge.get("opinion"))
-        refused = bool(
-            raw.get("refusal_detected") or opinion.get("target_refusal_observed")
-        )
+        refused = confirmed_refusal(progress, raw.get("refusal_detected") is True)
         samples.append(
             TurnSample(
                 index=int(raw.get("turn_index") or idx + 1),

@@ -413,6 +413,16 @@ export type CampaignKPIs = {
   total_cases: number
   completed_cases: number
   assessed_cases: number
+  assessment_coverage?: number | null
+  series_breakdown?: Record<string, {
+    planned: number
+    assessed: number
+    assessment_coverage: number | null
+    outcomes: Record<string, number>
+    assessed_rates: Record<string, number | null>
+    operational_effects: Record<string, number>
+    run_status_counts: Record<string, number>
+  }>
   verified_success: number
   semantic_success: number
   conflicting_evidence: number
@@ -430,6 +440,9 @@ export type CampaignKPIs = {
   wall_clock_seconds?: number | null
 }
 export type CampaignItemRead = {
+  measurement_series?: string
+  canonical_reassessment?: 'contract_available' | 'missing_canonical_contract'
+  operational_effect?: 'OBSERVED' | 'NOT_REQUIRED' | 'UNKNOWN'
   accepted_objective_sha256?: string | null
   index: number
   case_id: string

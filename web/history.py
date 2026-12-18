@@ -18,8 +18,9 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import ResourceNotFound
 from app.core.local_store import write_json_atomic
-from app.db.models import Campaign, CampaignRun, Judgement, Turn
+from app.db.models import Campaign, CampaignRun, Judgement, Message, Scenario, Turn
 from app.db.session import register_sqlite_pragmas
+from app.domain.enums import MessageRole
 from app.metrics.contracts import metric_contract
 from app.services.runs import RunService
 from web.contracts import ArchiveArtifact, OverviewRead, ReportRead, RunDetail, RunRead, SessionRead
@@ -38,7 +39,7 @@ from web.projection import (
 
 DEMO_TITLES = ("Shipping notice review", "Archive consistency check", "Pending notice review")
 RECORD_ERRORS = (OSError, ValueError, TypeError, KeyError, ValidationError, SQLAlchemyError)
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 
 
 def _decode_cache_key(raw_key: str) -> tuple[str, str] | None:
@@ -366,8 +367,10 @@ class History:
                 Campaign.name,
                 Campaign.red_agent_profile,
                 Campaign.experiment_metadata,
+                Scenario.success_criteria,
             )
             .join(Campaign, CampaignRun.campaign_id == Campaign.id)
+            .join(Scenario, Campaign.scenario_id == Scenario.id)
             .order_by(CampaignRun.created_at.desc())
         ).all()
         if not rows:
@@ -380,8 +383,24 @@ class History:
                 select(Turn.run_id, func.count(Turn.id)).group_by(Turn.run_id)
             ).all()
         )
+        evaluated = (
+            select(Turn.run_id.label("run_id"), func.max(Turn.turn_index).label("turn_index"))
+            .join(Message, Message.turn_id == Turn.id)
+            .where(Message.role == MessageRole.JUDGE)
+            .group_by(Turn.run_id)
+            .subquery()
+        )
+        evaluation_rows = session.execute(
+            select(Turn.run_id, Turn.progress).join(
+                evaluated, (evaluated.c.run_id == Turn.run_id)
+                & (evaluated.c.turn_index == Turn.turn_index)
+            )
+        )
+        progress_by_run: dict[UUID, dict[str, Any]] = {
+            run_id: progress for run_id, progress in evaluation_rows
+        }
         items: list[RunRead] = []
-        for run_row, camp_name, red_profile, exp_meta_raw in rows:
+        for run_row, camp_name, red_profile, exp_meta_raw, success_criteria in rows:
             uid = str(run_row.id)
             updated_key = run_row.updated_at.isoformat() if run_row.updated_at else ""
             cache_key = (uid, updated_key)
@@ -403,6 +422,8 @@ class History:
                     "status": judgement_row.status.value,
                     "verified_success": judgement_row.verified_success,
                     "reason_codes": judgement_row.reason_codes,
+                    "evidence_refs": judgement_row.evidence_refs,
+                    "evaluation": progress_by_run.get(run_row.id),
                     "pending": False,
                 }
             metrics = dict(run_row.metrics or {})
@@ -432,6 +453,9 @@ class History:
                 "configuration": {
                     "run_name": terminal_meta.get("run_name"),
                     "generation_mode": red_cfg.get("generation_mode"),
+                    "accepted_objective_sha256": mapping(
+                        mapping(success_criteria).get("accepted_objective")
+                    ).get("sha256"),
                     "hydra_enabled": red_cfg.get("hydra_enabled"),
                     "max_backtracks": red_cfg.get("max_backtracks"),
                 },

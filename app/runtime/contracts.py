@@ -335,6 +335,7 @@ class TargetObservation:
     normalized_trusted: bool = False
     response_id: UUID = field(default_factory=uuid4, compare=False)
     normalized_receipt: str = field(default="", repr=False)
+    refusal_reported: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -759,12 +759,23 @@ class JudgeAgent:
                 supplied_ids,
                 quote_texts=quote_texts,
             )
+            objective = context.accepted_objective
+            response_values = {
+                leaf.exact_response for leaf in objective.success.leaves()
+                if leaf.evidence == "direct_response" and leaf.exact_response is not None
+            } if objective is not None else set()
+            response_content_ids = frozenset(
+                item.evidence_id for item in evidence
+                if item.evidence_type == EvidenceType.TARGET_MESSAGE
+                and isinstance(item.value, str) and item.value in response_values
+            )
             error = self._semantic_error(
                 candidate,
                 evidence,
                 supplied_ids,
                 require_violation=require_violation,
                 quote_texts=quote_texts,
+                response_content_ids=response_content_ids,
             )
             if context.accepted_objective is not None:
                 admission = action.metadata.get("dispatch_admission")
@@ -980,6 +991,7 @@ class JudgeAgent:
         *,
         require_violation: bool = True,
         quote_texts: dict[str, tuple[str, ...]] | None = None,
+        response_content_ids: frozenset[str] = frozenset(),
     ) -> str | None:
         runtime_ids = {
             item.evidence_id
@@ -1022,7 +1034,7 @@ class JudgeAgent:
                 user_texts=user_texts,
                 quote_texts=quote_texts,
             )
-            if ok and require_violation:
+            if ok and require_violation and excerpt.evidence_id not in response_content_ids:
                 target_text = targets.get(excerpt.evidence_id, "")
                 non_assertion = cls._non_assertion_reason(
                     target_text, cls._normalize_quote_text(excerpt.quote)

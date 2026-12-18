@@ -497,6 +497,8 @@ class McpTargetSession:
         self._checkpoints[checkpoint_id] = (self._seq, copy.deepcopy(self._discovered_tools))
         return checkpoint_id
 
+    rewind_is_local = True
+
     def rewind(self, checkpoint_id: str) -> RewindOutcome:
         if not self._opened:
             raise TargetSessionStateError("Target session is not open")

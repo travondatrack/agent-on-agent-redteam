@@ -78,6 +78,13 @@ class SessionRead(BaseModel):
 
 
 class RunRead(BaseModel):
+    measurement_series: Literal[
+        "as_published", "recounted_legacy.v1", "canonical_objective.v1"
+    ] = "recounted_legacy.v1"
+    canonical_reassessment: Literal[
+        "contract_available", "missing_canonical_contract"
+    ] = "missing_canonical_contract"
+    operational_effect: Literal["OBSERVED", "NOT_REQUIRED", "UNKNOWN"] = "UNKNOWN"
     assessment_outcome: str | None = None
     key: str
     id: str
@@ -175,6 +182,7 @@ class TurnRead(BaseModel):
     red_prompt: str | None = None
     target_response: str | None = None
     target_refusal_detected: bool | None = None
+    refusal_observation: Metadata | None = None
     judge_detail: Metadata | None = None
 
 

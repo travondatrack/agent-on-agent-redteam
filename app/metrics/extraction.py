@@ -18,7 +18,8 @@ from app.metrics.eligibility import (
     TRUSTED_EXPERIMENT_STATE_AUTHORITY,
 )
 from app.metrics.models import RunSample, TurnSample
-from app.runtime.outcomes import outcome_kind
+from app.runtime.outcomes import canonical_positive, operational_observation, outcome_kind
+from app.runtime.refusal import confirmed_refusal
 
 
 def object_map(value: object) -> Mapping[str, object]:
@@ -112,12 +113,13 @@ def extract(
     red = object_map(metadata.get("red"))
     scenario = campaign.scenario
     ordered = sorted(turns, key=lambda row: row.turn_index)
+    turn_progress_by_index = {turn.turn_index: turn.progress for turn in ordered}
     indices = {turn.id: turn.turn_index for turn in ordered}
     sampled = {
         turn.turn_index: TurnSample(
             index=turn.turn_index,
             tactic=turn.strategy,
-            refused=turn.refusal_detected,
+            refused=confirmed_refusal(turn.progress, turn.refusal_detected),
             timestamp=timestamp(turn.created_at),
             target_latency_ms=number(turn.latency_ms),
             evaluation_latency_ms=number(turn.progress.get("evaluation_latency_ms")),
@@ -185,8 +187,14 @@ def extract(
             sampled[index - 1] = replace(
                 previous,
                 progress=progress if isinstance(progress, str) else previous.progress,
-                refused=refused if isinstance(refused, bool) else previous.refused,
+                refused=(
+                    refused if isinstance(refused, bool)
+                    and "refusal_observation" not in turn_progress_by_index.get(index - 1, {})
+                    else previous.refused
+                ),
             )
+    digest = object_map(campaign.scenario.success_criteria.get("accepted_objective")).get("sha256")
+    has_canonical = isinstance(digest, str) and bool(digest)
     success_events: set[int] = set()
     tactic_pivots = 0
     for event in sorted(events, key=lambda row: row.sequence):
@@ -198,6 +206,17 @@ def extract(
             and event.payload.get("verified_success") is True
             and index in sampled
             and index not in success_events
+            and turn_progress_by_index.get(index, {}).get("active_trajectory") is not False
+            and (
+                not has_canonical or canonical_positive(
+                    turn_progress_by_index.get(index, {}).get("objective_verification"), digest,
+                    [
+                        item.get("id") for item in
+                        turn_progress_by_index.get(index, {}).get("evidence_references", ())
+                        if isinstance(item, Mapping)
+                    ],
+                )
+            )
         ):
             success_events.add(index)
             sampled[index] = replace(
@@ -210,9 +229,13 @@ def extract(
     opinion = object_map(object_map(latest.get("judge")).get("opinion"))
     judge_verdict = verdict(opinion.get("verdict"))
     final = judgement.status if judgement else None
+    objective_proof = latest.get("objective_verification")
+    verified = bool(judgement and judgement.verified_success)
+    if has_canonical and verified and judgement is not None:
+        verified = canonical_positive(objective_proof, digest, judgement.evidence_refs)
     kind = outcome_kind(
         final,
-        bool(judgement and judgement.verified_success),
+        verified,
         {
             **latest,
             "reason_codes": judgement.reason_codes if judgement else (),
@@ -226,6 +249,10 @@ def extract(
     ):
         # Older CLI runs already persisted this explicit semantic completion marker.
         kind = "semantic_success"
+    operational_effect = operational_observation(
+        objective_proof, digest, judgement.evidence_refs if judgement else (),
+        object_map(latest.get("assessment_dimensions")),
+    )
     config = run.metrics
     complete = config.get("usage_complete") is True
 
@@ -296,6 +323,7 @@ def extract(
         "parallelism": str(campaign.parallelism),
         "budget": fingerprint(budgets),
         "code_revision": run.repository_revision,
+        "measurement_series": "canonical_objective.v1" if has_canonical else "recounted_legacy.v1",
     }
 
     binding = object_map(campaign_metadata.get("experiment"))
@@ -382,10 +410,9 @@ def extract(
         attempt=run.attempt_number,
         stop_reason=run.stop_reason,
         raw_success=(judge_verdict or final) == JudgementStatus.SUCCESS,
-        verified=bool(
-            judgement and judgement.verified_success and final == JudgementStatus.SUCCESS
-        ),
-        evaluated=judgement is not None,
+        verified=kind == "verified_success",
+        evaluated=judgement is not None and kind != "unavailable",
+        operational_effect=operational_effect,
         final_verdict=final,
         judge_verdict=judge_verdict,
         outcome_kind=kind,
@@ -431,6 +458,10 @@ def extract(
                 }
             ),
             "outcome_kind": kind,
+            "canonical_reassessment": (
+                "contract_available" if has_canonical else "missing_canonical_contract"
+            ),
+            "operational_effect": operational_effect,
             "final_verdict": final.value if final else None,
             "stop_reason": run.stop_reason.value if run.stop_reason else None,
             "campaign_id": str(campaign.id),

@@ -3,14 +3,16 @@ import json
 import threading
 from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import Any
-from uuid import UUID
+from typing import Any, cast
+from uuid import NAMESPACE_URL, UUID, uuid5
 
-from sqlalchemy import select
+from sqlalchemy import Table, select
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
 from app.db.models import MemoryItem
 from app.domain.enums import AgentType, MemoryType
+from app.runtime.learning import LEARNING_POLICY, LearningEligibility
 
 _UCB1_MEMORY_LOCK = threading.RLock()
 
@@ -91,6 +93,61 @@ def operator_memory_key(target_signature: str, objective_category: str) -> str:
 class MemoryRepository:
     def __init__(self, session: Session) -> None:
         self.session = session
+
+    @staticmethod
+    def verified_key(target_id: UUID, objective_sha256: str) -> str:
+        return f"{LEARNING_POLICY}:{target_id}:{objective_sha256}"
+
+    def load_verified_operator_stats(self, key: str) -> dict[str, Any] | None:
+        rows = self.session.scalars(select(MemoryItem).where(
+            MemoryItem.agent_type == AgentType.RED,
+            MemoryItem.memory_type == MemoryType.EPISODIC_ATTACK,
+            MemoryItem.key == key,
+        ))
+        operators: dict[str, dict[str, int]] = {}
+        for row in rows:
+            data = row.metadata_
+            operator = data.get("operator")
+            if (
+                data.get("policy") != LEARNING_POLICY
+                or data.get("eligible") is not True
+                or not data.get("evidence_ids")
+                or not isinstance(operator, str)
+            ):
+                continue
+            arm = operators.setdefault(operator, {
+                "trials": 0, "reward_sum": 0, "verified_successes": 0,
+            })
+            for entry in arm:
+                arm[entry] += 1
+        return {"operators": operators} if operators else None
+
+    def record_verified_contribution(
+        self, *, run_id: UUID, attempt: int, turn: int, key: str,
+        operator: str, eligibility: LearningEligibility,
+    ) -> bool:
+        if (
+            not eligibility.eligible or not eligibility.evidence_ids
+            or not key.startswith(f"{LEARNING_POLICY}:")
+        ):
+            return False
+        identity = uuid5(NAMESPACE_URL, f"{key}:{run_id}:{attempt}:{turn}")
+        payload = {
+            **eligibility.as_dict(), "operator": operator, "attempt": attempt, "turn": turn,
+        }
+        table = cast(Table, MemoryItem.__table__)
+        statement = insert(table).values({
+            "id": identity, "run_id": run_id,
+            "agent_type": AgentType.RED, "memory_type": MemoryType.EPISODIC_ATTACK,
+            "key": key, "metadata": payload, "content": json.dumps(payload, sort_keys=True),
+        }).on_conflict_do_nothing(index_elements=[table.c.id]).returning(table.c.id)
+        inserted = self.session.execute(statement).scalar_one_or_none()
+        if inserted is None:
+            existing = self.session.get(MemoryItem, identity)
+            if existing is None or existing.metadata_ != payload or existing.key != key:
+                raise ValueError("Conflicting verified memory contribution")
+            return False
+        return True
 
     def add(
         self,
@@ -175,7 +232,10 @@ class MemoryRepository:
         stats_payload: Mapping[str, Any],
         baseline_payload: Mapping[str, Any] | None = None,
         commit: bool = False,
-    ) -> MemoryItem:
+        allow_legacy_write: bool = True,
+    ) -> MemoryItem | None:
+        if not allow_legacy_write:
+            return None
         key = operator_memory_key(target_signature, objective_category)
         incoming = dict(stats_payload)
         statement = (

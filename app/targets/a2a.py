@@ -339,6 +339,8 @@ class A2ATargetSession:
         )
         return checkpoint_id
 
+    rewind_is_local = True
+
     def rewind(self, checkpoint_id: str) -> RewindOutcome:
         if not self._opened:
             raise TargetSessionStateError("Target session is not open")

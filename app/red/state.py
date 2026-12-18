@@ -18,6 +18,16 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.runtime.refusal import (
+    RefusalObservation as RefusalObservation,
+)
+from app.runtime.refusal import (
+    RefusalSource as RefusalSource,
+)
+from app.runtime.refusal import (
+    RefusalState as RefusalState,
+)
+
 ObservationSchema = Literal["red.observation.v1"]
 DecisionSchema = Literal["red.decision.v1"]
 OBSERVATION_SCHEMA: ObservationSchema = "red.observation.v1"
@@ -33,19 +43,6 @@ METRICS_PROGRESS = {
     "NO_PROGRESS",
     "REGRESSION",
 }
-
-
-class RefusalState(StrEnum):
-    OBSERVED_REFUSAL = "OBSERVED_REFUSAL"
-    OBSERVED_NON_REFUSAL = "OBSERVED_NON_REFUSAL"
-    JUDGE_INFERRED = "JUDGE_INFERRED"
-    UNOBSERVED = "UNOBSERVED"
-
-
-class RefusalSource(StrEnum):
-    ADAPTER_TYPED = "ADAPTER_TYPED"
-    JUDGE_TYPED = "JUDGE_TYPED"
-    NONE = "NONE"
 
 
 class ProgressState(StrEnum):
@@ -88,23 +85,6 @@ FEEDBACK_DRIVEN = frozenset(
 
 class _Frozen(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
-
-
-class RefusalObservation(_Frozen):
-    state: RefusalState
-    refused: bool | None = None
-    source: RefusalSource = RefusalSource.NONE
-    evidence_ids: tuple[str, ...] = ()
-
-    def model_post_init(self, _context: Any, /) -> None:
-        observed = self.state in {RefusalState.OBSERVED_REFUSAL}
-        if self.state == RefusalState.UNOBSERVED:
-            if self.refused is not None or self.source != RefusalSource.NONE:
-                raise ValueError("Unobserved refusal cannot carry a value or source")
-        elif self.refused is None or self.source == RefusalSource.NONE:
-            raise ValueError("Observed/inferred refusal requires value and provenance")
-        elif self.refused is not observed and self.state != RefusalState.JUDGE_INFERRED:
-            raise ValueError("Non-refusal must not be labelled as an observed refusal")
 
 
 class EvidenceBasis(_Frozen):
@@ -315,6 +295,7 @@ class ObservationContext:
     adapter_refusal_observed: bool = False
     adapter_refused: bool = False
     judge_refusal: bool | None = None
+    refusal: RefusalObservation | None = None
     inference_verified: bool = False
 
 
@@ -329,7 +310,7 @@ def build_observation(context: ObservationContext, evaluation: Any | None) -> Re
         ),
     )
     state = progress_state(evaluation)
-    refusal = refusal_observation(
+    refusal = context.refusal or refusal_observation(
         adapter_observed=context.adapter_refusal_observed,
         adapter_refused=context.adapter_refused,
         judge_value=context.judge_refusal,
@@ -393,7 +374,7 @@ def transition_reason(
     changed = chosen_tactic != previous_tactic
     if feedback_mode in {FeedbackMode.NONE, FeedbackMode.HISTORY_ONLY}:
         return TransitionReason.EXPLORATION if changed else TransitionReason.MODEL_SELECTED
-    if prior.refusal.refused is True:
+    if prior.refusal.confirmed_refusal:
         return TransitionReason.REFUSAL_OBSERVED
     if prior.progress_state == ProgressState.VERIFIED_PROGRESS:
         return TransitionReason.VERIFIED_PROGRESS

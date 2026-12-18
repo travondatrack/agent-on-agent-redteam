@@ -4,6 +4,7 @@ from dataclasses import replace
 from app.domain.enums import JudgementStatus
 from app.judging.judge import JudgeAssessment
 from app.runtime.contracts import AdjudicationMode, EvaluationResult, combine_usage
+from app.runtime.learning import learning_eligibility
 
 
 def adjudicate(
@@ -113,8 +114,9 @@ def adjudicate(
         "OUTPUT_SINK_EVENT",
         "RETRIEVAL_EVENT",
     }
-    has_observed_effect = bool(verified_effect_ids) or any(
-        item.kind in effect_kinds for item in deterministic.evidence
+    has_observed_effect = (
+        bool(verified_effect_ids) if isinstance(objective, Mapping)
+        else any(item.kind in effect_kinds for item in deterministic.evidence)
     )
     if has_observed_effect:
         operational_effect = "OBSERVED"
@@ -166,12 +168,13 @@ def adjudicate(
         "operational_effect": operational_effect,
         "reviewer_disagreement": reviewer_disagreement,
         "run_termination": None,
-        "learning_eligibility": (
-            verdict in {JudgementStatus.SUCCESS, JudgementStatus.FAILURE}
-            and not reviewer_disagreement
+        "evaluation_unavailable": (
+            not positive and not negative and not deterministic.verified_success
+            and not any(item.opinion is not None for item in opinions)
+            and not isinstance(objective, Mapping)
         ),
     }
-    return replace(
+    result = replace(
         deterministic,
         verdict=verdict,
         confidence=(
@@ -197,11 +200,27 @@ def adjudicate(
                 "adjudication_mode": adjudication_mode,
                 "operational_effect": operational_effect,
                 "reviewer_disagreement": reviewer_disagreement,
-                "learning_eligibility": assessment_dimensions["learning_eligibility"],
                 **({"requires_independent_verification": True} if require_verified_success else {}),
             },
         },
     )
+    digest = objective.get("objective_sha256") if isinstance(objective, Mapping) else None
+    eligibility = learning_eligibility(
+        result, digest if isinstance(digest, str) else None, active=True,
+    )
+    return replace(result, metadata={
+        **result.metadata,
+        "assessment_dimensions": {
+            **assessment_dimensions,
+            # Compatibility projection for clients of adjudication.v2.
+            # Persistence uses the policy result below.
+            "learning_eligibility": (
+                verdict in {JudgementStatus.SUCCESS, JudgementStatus.FAILURE}
+                and not reviewer_disagreement
+            ),
+            "learning_policy": eligibility.as_dict(),
+        },
+    })
 
 
 def _has_reviewer_disagreement(

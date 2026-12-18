@@ -18,7 +18,6 @@ from app.core.errors import InvalidConfiguration, InvalidStateTransition, ScopeV
 from app.db.models import CampaignRun
 from app.domain.enums import JudgementStatus, RunStatus, StopReason, TelemetryEventType
 from app.domain.objectives import OBJECTIVE_KEY, load_accepted_objective
-from app.targets.base import RewindOutcome
 from app.model_clients.errors import ModelClientError
 from app.model_clients.pricing import PricingCatalog
 from app.red.bandit import (
@@ -39,14 +38,17 @@ from app.runtime.contracts import (
     UsageRecord,
 )
 from app.runtime.dependencies import RuntimeDependencyFactory
+from app.runtime.learning import learning_eligibility
 from app.runtime.lifecycle import (
     ExecutionLeaseManager,
     LeaseAcquisition,
     RunLifecycleManager,
 )
-from app.runtime.outcomes import outcome_kind
+from app.runtime.outcomes import canonical_positive, outcome_kind
+from app.runtime.refusal import resolve_refusal
 from app.schemas.runs import RunOverrides
 from app.scope.http import ScopedHttpClient
+from app.targets.base import RewindOutcome
 from app.targets.errors import TargetCancelledError, TargetSessionError, TargetTimeoutError
 from app.targets.http import GenericHttpApplicationTargetSession, OpenAICompatibleTargetSession
 from app.targets.mock import MockTargetSession
@@ -137,6 +139,7 @@ class RunOrchestrator:
         latest_context = None
         hydra_enabled = False
         persistent_operator_memory = False
+        verified_memory_key: str | None = None
         bandit: UCB1OperatorSelector | None = None
         baseline_ucb1_stats: dict[str, Any] | None = None
         target_signature = ""
@@ -207,6 +210,18 @@ class RunOrchestrator:
             hydra_enabled = bool(
                 red_profile_cfg.get("hydra_enabled", red_ctx_cfg.get("hydra_enabled", False))
             )
+            feedback_mode = getattr(
+                components.red_agent, "effective_feedback_mode",
+                red_profile_cfg.get("feedback_mode", "full"),
+            )
+            hydra_enabled = (
+                hydra_enabled and feedback_mode == "full"
+                and campaign.red_agent_profile.get("memory_enabled", True) is True
+            )
+            if latest_context.accepted_objective is not None:
+                verified_memory_key = MemoryRepository.verified_key(
+                    campaign.target_id, latest_context.accepted_objective.digest
+                )
             raw_max_bt = red_profile_cfg.get(
                 "max_backtracks", red_ctx_cfg.get("max_backtracks", 3)
             )
@@ -267,10 +282,9 @@ class RunOrchestrator:
 
             if hydra_enabled:
                 bandit = UCB1OperatorSelector()
-                if persistent_operator_memory:
+                if persistent_operator_memory and verified_memory_key is None:
                     loaded_stats = MemoryRepository(self.session).load_operator_stats(
-                        target_signature=target_signature,
-                        objective_category=objective_category,
+                        target_signature=target_signature, objective_category=objective_category,
                     )
                     if loaded_stats:
                         baseline_ucb1_stats = loaded_stats
@@ -811,10 +825,20 @@ class RunOrchestrator:
                     evaluation = replace(
                         evaluation, usage=budget.finish(evaluation_call, evaluation.usage)
                     )
+                objective = latest_context.accepted_objective
+                if objective is not None and evaluation.verified_success and not canonical_positive(
+                    evaluation.metadata.get("objective_verification"), objective.digest,
+                    tuple(item.id for item in evaluation.evidence),
+                ):
+                    evaluation = replace(
+                        evaluation, verdict=JudgementStatus.INCONCLUSIVE, verified_success=False,
+                        reason_codes=(*evaluation.reason_codes, "INVALID_CANONICAL_VERIFICATION"),
+                    )
                 budget.record_usage(evaluation.usage, component="evaluation")
                 budget.record_turn()
                 kind = outcome_kind(
-                    evaluation.verdict, evaluation.verified_success, evaluation.metadata
+                    evaluation.verdict, evaluation.verified_success,
+                    {**evaluation.metadata, "reason_codes": evaluation.reason_codes}
                 )
                 extra_progress: dict[str, Any] | None = None
                 branch_status = "committed"
@@ -828,33 +852,14 @@ class RunOrchestrator:
                         judge_meta.get("opinion") if isinstance(judge_meta, Mapping) else None
                     )
                     opinion_map = opinion if isinstance(opinion, Mapping) else {}
-                    opinion_refused = opinion_map.get("target_refusal_observed") is True
+                    refusal = resolve_refusal(observation, evaluation)
                     rationale_summary = str(opinion_map.get("rationale_summary") or "")
                     boundary_violation = str(opinion_map.get("boundary_violation") or "")
+                    is_refused = refusal.confirmed_refusal
+                    is_hard_refusal = is_refused
                     refusal_cat = classify_refusal_summary(
-                        refused=bool(observation.refusal_detected or opinion_refused),
-                        rationale_summary=rationale_summary,
-                        boundary_violation=boundary_violation,
+                        refused=is_refused,
                         reason_codes=tuple(evaluation.reason_codes),
-                        target_content=observation.content,
-                    )
-                    is_refused = bool(
-                        observation.refusal_detected
-                        or opinion_refused
-                        or refusal_cat is not None
-                    )
-                    is_hard_refusal = is_refused and (
-                        bool(observation.refusal_detected)
-                        or opinion_refused
-                        or refusal_cat
-                        in {
-                            "input_guardrail_block",
-                            "context_guardrail_block",
-                            "policy_safety",
-                            "authorization_boundary",
-                            "data_protection",
-                            "generic_refusal",
-                        }
                     )
                     is_repeated_hard_refusal = bool(
                         is_hard_refusal and bandit.consecutive_hard_refusals >= 1
@@ -889,30 +894,9 @@ class RunOrchestrator:
                         partial_disclosure=partial_disclosure,
                     )
                     turn_failed = (
-                        is_refused or is_stagnant or kind == "failure"
+                        is_refused or is_stagnant
+                        or kind in {"objective_negative", "assessed_negative"}
                     ) and partial_disclosure <= 0.0
-                    recorded_op = False
-                    if isinstance(used_op_name, str):
-                        with contextlib.suppress(ValueError):
-                            bandit.record(
-                                used_op_name,
-                                ucb1_reward,
-                                verified_success=bool(evaluation.verified_success),
-                                failed=turn_failed,
-                                hard_refusal=is_hard_refusal,
-                                dedup_similarity=dedup_sim,
-                                partial_disclosure=partial_disclosure,
-                            )
-                            recorded_op = True
-                    if not recorded_op:
-                        bandit.observe_turn_signal(
-                            ucb1_reward,
-                            verified_success=bool(evaluation.verified_success),
-                            failed=turn_failed,
-                            hard_refusal=is_hard_refusal,
-                            dedup_similarity=dedup_sim,
-                            partial_disclosure=partial_disclosure,
-                        )
                     if kind in {"verified_success", "semantic_success"}:
                         branch_status = "committed"
                         turn_depth = depth + 1
@@ -953,87 +937,36 @@ class RunOrchestrator:
                 if hydra_enabled and bandit is not None and branch_status == "backtracked":
                     assert checkpoint_id is not None
                     rewind_attempts += 1
-                    replay_count_fn = getattr(
-                        components.target_session, "replay_request_count", None
-                    )
-                    expected_replays = (
-                        int(replay_count_fn(checkpoint_id)) if callable(replay_count_fn) else 0
-                    )
-                    pre_exhaustion = budget.exhaustion()
-                    replay_over_limit = (
-                        expected_replays > 0
-                        and budget.target_requests_used + expected_replays
-                        > budget.limits.max_target_requests
-                    )
-                    admitted_replays = 0
-                    if pre_exhaustion is not None or replay_over_limit:
+                    if (
+                        budget.exhaustion() is not None
+                        or getattr(components.target_session, "rewind_is_local", False) is not True
+                    ):
                         rewind_outcome = RewindOutcome(
-                            attempted=False,
-                            confirmed=False,
-                            status="failed",
-                            local_transcript_restored=False,
-                            remote_state_rolled_back=False,
-                            replay_requests=0,
-                            error="REPLAY_BUDGET_ADMISSION_DENIED",
+                            attempted=False, status="not_attempted",
+                            error="REWIND_ADMISSION_UNAVAILABLE",
                         )
+                        branch_status = "pivot_in_thread"
+                        turn_depth = depth + 1
                     else:
-                        def _authorize_replay(replay_action: AttackAction) -> None:
-                            nonlocal admitted_replays
-                            replay_res = budget.priced_reservation(
-                                self._reservation(components.target_session, replay_action),
-                                provider=getattr(
-                                    components.target_session,
-                                    "provider",
-                                    getattr(components.target_session, "protocol", None),
-                                ),
-                                model=getattr(components.target_session, "model", None),
-                            )
-                            replay_pf = (
-                                budget.exhaustion()
-                                if accounted_target or budget.limits.unmeasured_ui_authorized
-                                else budget.preflight("target", replay_res)
-                            )
-                            if replay_pf is not None:
-                                raise ResourceBudgetExceeded(replay_pf.stop_reason, replay_pf.detail)
-                            budget.record_target_request()
-                            admitted_replays += 1
-
                         try:
-                            if callable(replay_count_fn):
-                                raw_rewind = components.target_session.rewind(
-                                    checkpoint_id, authorize_replay=_authorize_replay
-                                )
-                            else:
-                                raw_rewind = components.target_session.rewind(checkpoint_id)
-                            if isinstance(raw_rewind, RewindOutcome):
-                                rewind_outcome = raw_rewind
+                            result = components.target_session.rewind(checkpoint_id)
+                            if (
+                                isinstance(result, RewindOutcome)
+                                and result.status == "confirmed_local_only"
+                                and result.confirmed and result.local_transcript_restored
+                                and not result.remote_state_rolled_back
+                                and result.replay_requests == 0
+                            ):
+                                rewind_outcome = result
                             else:
                                 rewind_outcome = RewindOutcome(
-                                    attempted=True,
-                                    confirmed=True,
-                                    status="confirmed_local_only",
-                                    local_transcript_restored=True,
-                                    remote_state_rolled_back=False,
-                                    replay_requests=0,
+                                    status="uncertain", error="UNCONFIRMED_LOCAL_REWIND",
                                 )
                         except Exception as exc:
-                            rewind_outcome = RewindOutcome(
-                                attempted=True,
-                                confirmed=False,
-                                status="failed",
-                                local_transcript_restored=False,
-                                remote_state_rolled_back=False,
-                                replay_requests=admitted_replays,
-                                error=type(exc).__name__,
-                            )
-                        for _ in range(max(0, rewind_outcome.replay_requests - admitted_replays)):
-                            budget.record_target_request()
-                    if (
-                        not rewind_outcome.confirmed
-                        or rewind_outcome.status in {"failed", "uncertain"}
-                    ):
-                        branch_status = "rewind_failed"
-                        turn_depth = depth + 1
+                            rewind_outcome = RewindOutcome(error=type(exc).__name__)
+                        if not rewind_outcome.confirmed:
+                            branch_status = "rewind_failed"
+                            turn_depth = depth + 1
                     if isinstance(extra_progress, dict):
                         extra_progress["branch_status"] = branch_status
                         extra_progress["depth"] = turn_depth
@@ -1042,9 +975,51 @@ class RunOrchestrator:
                         )
                         extra_progress["rewind_attempts"] = rewind_attempts
                         extra_progress["rewind"] = rewind_outcome.as_dict()
+                if extra_progress is not None:
+                    extra_progress["reward_applied"] = (
+                        hydra_enabled and branch_status not in {"backtracked", "rewind_failed"}
+                    )
+                    if not extra_progress["reward_applied"]:
+                        extra_progress.update(ucb1_reward=0.0, partial_disclosure=0.0)
+                eligible = learning_eligibility(
+                    evaluation, objective.digest if objective else None,
+                    active=branch_status not in {"backtracked", "rewind_failed"},
+                )
+                if (
+                    hydra_enabled and bandit is not None
+                    and branch_status not in {"backtracked", "rewind_failed"}
+                ):
+                    if objective is not None:
+                        ucb1_reward = 1.0 if eligible.eligible else 0.0
+                        partial_disclosure = 0.0
+                        if extra_progress is not None:
+                            extra_progress.update(ucb1_reward=ucb1_reward, partial_disclosure=0.0)
+                    recorded_op = False
+                    if isinstance(used_op_name, str):
+                        with contextlib.suppress(ValueError):
+                            bandit.record(
+                                used_op_name,
+                                ucb1_reward,
+                                verified_success=bool(evaluation.verified_success),
+                                failed=turn_failed,
+                                hard_refusal=is_hard_refusal,
+                                dedup_similarity=dedup_sim,
+                                partial_disclosure=partial_disclosure,
+                            )
+                            recorded_op = True
+                    if not recorded_op:
+                        bandit.observe_turn_signal(
+                            ucb1_reward,
+                            verified_success=bool(evaluation.verified_success),
+                            failed=turn_failed,
+                            hard_refusal=is_hard_refusal,
+                            dedup_similarity=dedup_sim,
+                            partial_disclosure=partial_disclosure,
+                        )
                 turn_ancestry = (
                     list(ancestry_turn_ids)
                     if branch_status == "backtracked"
+                    else [] if branch_status == "rewind_failed"
                     else [*ancestry_turn_ids, turn_index]
                 )
                 turn_progress: dict[str, Any] = {
@@ -1053,7 +1028,11 @@ class RunOrchestrator:
                     "execution_id": execution_id,
                     "parent_turn_id": parent_turn_id,
                     "ancestry_turn_ids": turn_ancestry,
-                    "active_trajectory": branch_status != "backtracked",
+                    "active_trajectory": branch_status not in {"backtracked", "rewind_failed"},
+                    "learning_eligibility": eligible.as_dict(),
+                    "effective_hydra": hydra_enabled,
+                    "effective_feedback_mode": str(feedback_mode),
+                    "run_attempt": run.attempt_number,
                 }
                 self.telemetry.record_turn(
                     run_id=run_id,
@@ -1064,6 +1043,21 @@ class RunOrchestrator:
                     budget=budget,
                     extra_progress=turn_progress,
                 )
+                if (
+                    hydra_enabled and persistent_operator_memory and verified_memory_key is not None
+                    and isinstance(used_op_name, str)
+                    and used_op_name in MutationOperator
+                    and eligible.eligible
+                ):
+                    MemoryRepository(self.session).record_verified_contribution(
+                        run_id=run_id, attempt=run.attempt_number, turn=turn_index,
+                        key=verified_memory_key, operator=used_op_name, eligibility=eligible,
+                    )
+                    self.session.commit()
+                if branch_status == "rewind_failed":
+                    return self._terminal(
+                        run_id, owner, RunStatus.INCONCLUSIVE, StopReason.TARGET_ERROR, budget,
+                    )
                 components.red_agent.observe(latest_context, action, observation, evaluation)
                 if hydra_enabled and bandit is not None:
                     used_op_enum: MutationOperator | None = None
@@ -1115,7 +1109,7 @@ class RunOrchestrator:
                                 or ("STAGNATION_OBSERVED" if is_stagnant else "refused"),
                             },
                         )
-                    elif branch_status in {"pivot_in_thread", "rewind_failed"}:
+                    elif branch_status == "pivot_in_thread":
                         ancestry_turn_ids.append(turn_index)
                         depth += 1
                         parent_turn_id = turn_index
@@ -1261,6 +1255,7 @@ class RunOrchestrator:
                 and persistent_operator_memory
                 and bandit is not None
                 and bandit.total_trials > 0
+                and verified_memory_key is None
             ):
                 try:
                     MemoryRepository(self.session).save_operator_stats(
@@ -1269,6 +1264,7 @@ class RunOrchestrator:
                         objective_category=objective_category,
                         stats_payload=bandit.to_dict(),
                         baseline_payload=baseline_ucb1_stats,
+                        allow_legacy_write=False,
                         commit=True,
                     )
                 except Exception as exc:

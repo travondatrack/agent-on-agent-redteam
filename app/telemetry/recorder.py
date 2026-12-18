@@ -13,6 +13,7 @@ from app.repositories import RunRepository, TelemetryRepository, TranscriptRepos
 from app.runtime.budget import BudgetGuard
 from app.runtime.contracts import AttackAction, EvaluationResult, TargetObservation, UsageRecord
 from app.runtime.outcomes import outcome_kind
+from app.runtime.refusal import resolve_refusal
 
 
 class TelemetryRecorder:
@@ -73,14 +74,17 @@ class TelemetryRecorder:
                 else None
             )
         )
+        refusal = resolve_refusal(observation, evaluation)
+        refusal_payload = refusal.model_dump(mode="json")
         turn = self.transcripts.add_turn(
             run_id=run_id,
             turn_index=turn_index,
             strategy=action.tactic,
-            refusal_detected=observation.refusal_detected if observation else False,
+            refusal_detected=refusal.confirmed_refusal,
             progress={
                 **(dict(evaluation.metadata) if evaluation else {}),
                 **(dict(extra_progress) if extra_progress else {}),
+                "refusal_observation": refusal_payload,
                 **(
                     {"telemetry_metrics": telemetry_metrics}
                     if telemetry_metrics is not None
@@ -176,7 +180,8 @@ class TelemetryRecorder:
                     "output_chars": len(observation.content),
                     "response_bytes": response_bytes,
                     "timed_out": observation.timed_out,
-                    "refusal_detected": observation.refusal_detected,
+                    "refusal_detected": refusal.confirmed_refusal,
+                    "refusal_observation": refusal_payload,
                     "application_events": [
                         event.as_dict() for event in observation.application_events
                     ],
@@ -209,8 +214,7 @@ class TelemetryRecorder:
     ) -> None:
         """Idempotent evaluation checkpoint; caller commits with the surrounding transaction.
 
-        Lock the parent run to serialize repeated evaluation writes on PostgreSQL. A turn's
-        latest opinion and disposition replace the previous snapshot; transcripts are retained.
+        A turn's latest opinion and disposition replace the previous assessment snapshot.
         """
         if self.runs.get(run_id, for_update=True) is None:
             return
@@ -221,8 +225,18 @@ class TelemetryRecorder:
             raise ValueError("Evaluation requires a persisted turn")
         capture = turn.progress.get("target_response_lifecycle")
         turn.progress = {
+            **{
+                key: turn.progress[key]
+                for key in (
+                    "refusal_observation", "branch_id", "execution_id", "depth",
+                    "parent_turn_id", "ancestry_turn_ids", "active_trajectory", "rewind",
+                    "learning_eligibility", "telemetry_metrics", "effective_hydra",
+                    "effective_feedback_mode", "run_attempt", "branch_status", "reward_applied",
+                )
+                if key in turn.progress
+            },
             **{key: value for key, value in evaluation.metadata.items()
-               if key != "target_response_lifecycle"},
+               if key not in {"target_response_lifecycle", "refusal_observation"}},
             **({"target_response_lifecycle": capture} if capture is not None else {}),
             "outcome_contract": "outcome.v1",
             "outcome_kind": outcome_kind(

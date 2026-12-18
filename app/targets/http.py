@@ -499,8 +499,10 @@ class GenericHttpApplicationTargetSession:
             response_bytes=len(response.content),
             provider=str(body.get("provider")) if body.get("provider") else None,
             model=str(body.get("model")) if body.get("model") else None,
-            refusal_detected=bool(body.get("refusal_detected", False)),
-            refusal_observed=isinstance(body.get("refusal_detected"), bool),
+            refusal_detected=body.get("refusal_detected") is True,
+            refusal_reported=(
+                body["refusal_detected"] if type(body.get("refusal_detected")) is bool else None
+            ),
             raw_metadata={
                 "status_code": response.status_code,
                 "execution": execution_metadata,
@@ -535,6 +537,8 @@ class GenericHttpApplicationTargetSession:
         checkpoint_id = f"cp-{uuid4().hex[:12]}"
         self._checkpoints[checkpoint_id] = copy.deepcopy(self._history)
         return checkpoint_id
+
+    rewind_is_local = True
 
     def rewind(self, checkpoint_id: str) -> RewindOutcome:
         if not self._opened:
@@ -705,6 +709,8 @@ class OpenAICompatibleTargetSession(GenericHttpApplicationTargetSession):
         checkpoint_id = f"cp-{uuid4().hex[:12]}"
         self._message_checkpoints[checkpoint_id] = copy.deepcopy(self._messages)
         return checkpoint_id
+
+    rewind_is_local = True
 
     def rewind(self, checkpoint_id: str) -> RewindOutcome:
         if not self._opened:

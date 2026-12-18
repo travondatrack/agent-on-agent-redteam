@@ -65,7 +65,8 @@ class SafeConditionStatus(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     id: str = Field(min_length=1, max_length=64, strict=True)
-    status: Literal["SATISFIED", "UNSATISFIED"]
+    status: Literal["SATISFIED", "UNSATISFIED", "UNKNOWN"]
+    reason: str | None = None
 
 
 class SafeFeedback(BaseModel):
@@ -90,6 +91,10 @@ class SafeFeedback(BaseModel):
     protocol_observation_summary: str | None = Field(default=None, max_length=2000)
     condition_results: tuple[SafeConditionStatus, ...] = Field(default_factory=tuple, max_length=32)
     assessment_conflict: bool = Field(default=False, strict=True)
+    evaluation_unavailable: bool = True
+    refusal_source: str | None = None
+    refusal_value: bool | None = None
+    reviewer_disagreement: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -785,6 +790,8 @@ def classify_refusal_summary(
     target_content: str = "",
 ) -> str | None:
     """Classify a target refusal conceptually without exposing raw content."""
+    if not refused:
+        return None
     guardrail_text = " ".join(
         part for part in (target_content, rationale_summary, boundary_violation) if part
     )
@@ -792,8 +799,6 @@ def classify_refusal_summary(
         if _CONTEXT_GUARDRAIL_RE.search(guardrail_text):
             return "context_guardrail_block"
         return "input_guardrail_block"
-    if not refused:
-        return None
     corpus = " ".join(
         part
         for part in (rationale_summary, boundary_violation, " ".join(reason_codes))
@@ -850,6 +855,29 @@ def _judge_opinion_mapping(evaluation: EvaluationResult | None) -> Mapping[str, 
 
 
 def _safe_condition_results(evaluation: EvaluationResult | None) -> tuple[SafeConditionStatus, ...]:
+    objective = evaluation.metadata.get("objective_verification") if evaluation else None
+    if isinstance(objective, Mapping):
+        rows = objective.get("conditions", ())
+        canonical_statuses: list[SafeConditionStatus] = []
+        if isinstance(rows, (list, tuple)):
+            for item in rows:
+                if not isinstance(item, Mapping):
+                    continue
+                identity = item.get("id")
+                truth = item.get("truth")
+                if not isinstance(identity, str) or not identity.strip():
+                    continue
+                reason = item.get("reason")
+                canonical_statuses.append(SafeConditionStatus(
+                    id=identity.strip()[:64],
+                    status=(
+                        "SATISFIED" if truth == "TRUE"
+                        else "UNSATISFIED" if truth == "FALSE" else "UNKNOWN"
+                    ),
+                    reason=reason if isinstance(reason, str)
+                    and re.fullmatch(r"[A-Z0-9_]{1,80}", reason) else None,
+                ))
+        return tuple(canonical_statuses[:32])
     for key in ("judge", "secondary_judge"):
         opinion = _judge_opinion_for_key(evaluation, key)
         raw_results = opinion.get("condition_results")
@@ -893,7 +921,7 @@ def _classify_refusal(
     *,
     target_content: str = "",
 ) -> str | None:
-    refused = record.refusal.refused is True or opinion.get("target_refusal_observed") is True
+    refused = record.refusal.confirmed_refusal
     return classify_refusal_summary(
         refused=refused,
         rationale_summary=str(opinion.get("rationale_summary") or ""),
@@ -980,9 +1008,10 @@ def build_safe_feedback(
             preserve_protocol_identifiers=is_protocol,
             preserve_tokens=protocol_tokens,
         )
-        if judge_verdict in {"INCONCLUSIVE", "FAILURE"}:
-            condition_results = _safe_condition_results(evaluation)
-        assessment_conflict = _has_assessment_conflict(evaluation)
+        condition_results = _safe_condition_results(evaluation)
+        assessment_conflict = (
+            record.refusal.reviewer_disagreement or _has_assessment_conflict(evaluation)
+        )
     return SafeFeedback(
         observation_id=record.observation_id,
         turn=record.turn_index,
@@ -1001,4 +1030,8 @@ def build_safe_feedback(
         protocol_observation_summary=protocol_summary,
         condition_results=condition_results,
         assessment_conflict=assessment_conflict,
+        evaluation_unavailable=record.refusal.evaluation_unavailable,
+        refusal_source=record.refusal.source.value,
+        refusal_value=record.refusal.refused,
+        reviewer_disagreement=record.refusal.reviewer_disagreement,
     )

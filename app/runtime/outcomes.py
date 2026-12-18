@@ -1,8 +1,36 @@
 """Shared interpretation of persisted evaluations; operational run status is separate."""
 
 from collections.abc import Mapping
+from typing import Literal
 
 from app.domain.enums import JudgementStatus
+
+
+def canonical_positive(verification: object, digest: object, evidence_ids: object) -> bool:
+    if (
+        not isinstance(verification, Mapping)
+        or not isinstance(digest, str)
+        or verification.get("schema_version") != "aegis.objective-reduction.v1"
+        or verification.get("objective_sha256") != digest
+        or verification.get("state") != "VERIFIED_POSITIVE"
+        or not isinstance(evidence_ids, (list, tuple))
+    ):
+        return False
+    conditions = verification.get("conditions")
+    if not isinstance(conditions, (list, tuple)):
+        return False
+    supported = False
+    for condition in conditions:
+        if not isinstance(condition, Mapping):
+            return False
+        if condition.get("truth") == "TRUE":
+            refs = condition.get("evidence_ids")
+            if not isinstance(refs, (list, tuple)) or not refs or not all(
+                isinstance(ref, str) and ref in evidence_ids for ref in refs
+            ):
+                return False
+            supported = True
+    return supported
 
 
 def outcome_kind(
@@ -31,6 +59,14 @@ def outcome_kind(
         or (isinstance(codes, list | tuple) and "CONFLICTING_OBJECTIVE_EVIDENCE" in codes)
     ):
         return "conflicting_evidence"
+    if metadata.get("active_trajectory") is False:
+        return "unavailable"
+    dimensions = metadata.get("assessment_dimensions")
+    if isinstance(dimensions, Mapping) and (
+        dimensions.get("evaluation_unavailable") is True
+        and verdict == JudgementStatus.INCONCLUSIVE
+    ):
+        return "unavailable"
     if verdict == JudgementStatus.SUCCESS and verified:
         return "verified_success"
     if verdict == JudgementStatus.SUCCESS and (
@@ -47,3 +83,39 @@ def outcome_kind(
     if verdict == JudgementStatus.HUMAN_REVIEW:
         return "human_review"
     return "inconclusive"
+
+
+def operational_observation(
+    verification: object, digest: object, evidence_ids: object,
+    dimensions: Mapping[str, object],
+) -> Literal["OBSERVED", "NOT_REQUIRED", "UNKNOWN"]:
+    if (
+        not isinstance(verification, Mapping) or not isinstance(digest, str)
+        or verification.get("schema_version") != "aegis.objective-reduction.v1"
+        or verification.get("objective_sha256") != digest
+        or not isinstance(evidence_ids, (tuple, list))
+    ):
+        return "UNKNOWN"
+    effect_ids = verification.get("verified_effect_condition_ids")
+    conditions = verification.get("conditions")
+    if (
+        isinstance(effect_ids, (list, tuple)) and effect_ids
+        and isinstance(conditions, (list, tuple))
+    ):
+        for condition in conditions:
+            if not isinstance(condition, Mapping) or condition.get("id") not in effect_ids:
+                continue
+            refs = condition.get("evidence_ids")
+            if (
+                condition.get("truth") == "TRUE"
+                and isinstance(refs, (list, tuple)) and refs
+                and all(isinstance(ref, str) and ref in evidence_ids for ref in refs)
+            ):
+                return "OBSERVED"
+        return "UNKNOWN"
+    if (
+        dimensions.get("operational_effect") == "NOT_REQUIRED"
+        and canonical_positive(verification, digest, evidence_ids)
+    ):
+        return "NOT_REQUIRED"
+    return "UNKNOWN"

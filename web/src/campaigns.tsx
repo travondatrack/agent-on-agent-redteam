@@ -947,8 +947,10 @@ export function CampaignDetailPage() {
                       : `${(campaign.kpis.verified_success_rate * 100).toFixed(1)}%`}</strong>
                     <small>
                       {campaign.kpis.verified_success} verified / {campaign.kpis.assessed_cases} assessed
-                      {' · '}{campaign.kpis.measurement_series === 'canonical_objective.v1'
-                        ? 'Canonical objective' : 'Recounted legacy'}
+                      {' · '}{Object.keys(campaign.kpis.series_breakdown ?? {}).length > 1
+                        ? 'Multiple measurement series'
+                        : campaign.kpis.measurement_series === 'canonical_objective.v1'
+                          ? 'Canonical objective' : 'Recounted legacy'}
                     </small>
                   </div>
                   <div className="metric">
@@ -965,6 +967,10 @@ export function CampaignDetailPage() {
                 <DataList
                   data={{
                     verified_success: campaign.kpis.verified_success,
+                    assessment_coverage:
+                      campaign.kpis.assessment_coverage == null
+                        ? '—'
+                        : (campaign.kpis.assessment_coverage * 100).toFixed(1) + '%',
                     semantic_success: campaign.kpis.semantic_success,
                     conflicting_evidence: campaign.kpis.conflicting_evidence,
                     human_review: campaign.kpis.human_review,
@@ -980,6 +986,11 @@ export function CampaignDetailPage() {
                   }}
                   fields={[
                     ['verified_success', 'Verified Success'],
+                    ['assessment_coverage', 'Assessment coverage of planned cases'],
+                    ['semantic_success', 'Semantic Success'],
+                    ['conflicting_evidence', 'Conflicting Evidence'],
+                    ['human_review', 'Human Review'],
+                    ['evaluation_unavailable', 'Evaluation Unavailable'],
                     ['failure', 'Failure'],
                     ['inconclusive', 'Inconclusive'],
                     ['budget_exhausted', 'Budget Exhausted'],

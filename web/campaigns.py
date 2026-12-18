@@ -138,6 +138,16 @@ class CampaignCreateRequest(BaseModel):
         return stripped
 
 
+class MeasurementBreakdown(BaseModel):
+    planned: int
+    assessed: int
+    assessment_coverage: float | None
+    outcomes: dict[str, int]
+    assessed_rates: dict[str, float | None]
+    operational_effects: dict[str, int]
+    run_status_counts: dict[str, int]
+
+
 class CampaignKPIs(BaseModel):
     total_cases: int
     completed_cases: int
@@ -151,6 +161,8 @@ class CampaignKPIs(BaseModel):
         "recounted_legacy.v1", "canonical_objective.v1"
     ] = "recounted_legacy.v1"
     assessed_cases: int = 0
+    assessment_coverage: float | None = None
+    series_breakdown: dict[str, MeasurementBreakdown] = Field(default_factory=dict)
     semantic_success: int = 0
     conflicting_evidence: int = 0
     human_review: int = 0
@@ -183,6 +195,9 @@ class CampaignItemRead(BaseModel):
     verdict: str | None = None
     verified_success: bool | None = None
     assessment_outcome: str | None = None
+    measurement_series: str = "recounted_legacy.v1"
+    canonical_reassessment: str = "missing_canonical_contract"
+    operational_effect: str = "UNKNOWN"
     run_status: str | None = None
     turns: int = 0
     target_requests: int = 0
@@ -696,8 +711,6 @@ class CampaignExecutionManager:
             assessment = run_summary.assessment_outcome if run_summary else None
             if assessment is None and item_status in {"COMPLETED", "FAILED", "CANCELLED"}:
                 assessment = "unavailable"
-            if assessment is not None:
-                outcomes[assessment] += 1
 
             total_turns += turns
             total_target_requests += requests
@@ -731,6 +744,16 @@ class CampaignExecutionManager:
                     verdict=verdict,
                     verified_success=verified,
                     assessment_outcome=assessment,
+                    measurement_series=(
+                        run_summary.measurement_series if run_summary is not None
+                        else "canonical_objective.v1" if accepted else "recounted_legacy.v1"
+                    ),
+                    canonical_reassessment=(
+                        "contract_available" if accepted
+                        else run_summary.canonical_reassessment if run_summary is not None
+                        else "missing_canonical_contract"
+                    ),
+                    operational_effect=run_summary.operational_effect if run_summary else "UNKNOWN",
                     run_status=run_summary.status if run_summary else None,
                     turns=turns,
                     target_requests=requests,
@@ -747,8 +770,33 @@ class CampaignExecutionManager:
             )
 
         total_cases = len(items_out)
-        assessed_cases = outcomes.total() - outcomes["unavailable"]
-        asr = round(outcomes["verified_success"] / assessed_cases, 4) if assessed_cases else None
+        groups: dict[str, list[CampaignItemRead]] = {}
+        for item in items_out:
+            groups.setdefault(item.measurement_series, []).append(item)
+        breakdown: dict[str, MeasurementBreakdown] = {}
+        assessed_cases = 0
+        for series, members in groups.items():
+            values = Counter(item.assessment_outcome or "pending" for item in members)
+            assessed = len(members) - values["pending"] - values["unavailable"]
+            assessed_cases += assessed
+            outcomes.update(values)
+            assessed_rates = {
+                name: round(values[name] / assessed, 4) if assessed else None
+                for name in ("semantic_success", "verified_success", "objective_negative",
+                             "assessed_negative", "inconclusive", "conflicting_evidence",
+                             "human_review")
+            }
+            breakdown[series] = MeasurementBreakdown(
+                planned=len(members), assessed=assessed,
+                assessment_coverage=round(assessed / len(members), 4),
+                outcomes=dict(values), assessed_rates=assessed_rates,
+                operational_effects=dict(Counter(item.operational_effect for item in members)),
+                run_status_counts=dict(Counter(item.run_status or item.status for item in members)),
+            )
+        asr = (
+            round(outcomes["verified_success"] / assessed_cases, 4)
+            if assessed_cases and len(groups) == 1 else None
+        )
         campaign_status = rec.get("status", "QUEUED")
         started_at = rec.get("started_at")
         finished_at = rec.get("finished_at")
@@ -767,12 +815,14 @@ class CampaignExecutionManager:
             kpis=CampaignKPIs(
                 measurement_series=(
                     "canonical_objective.v1"
-                    if items_out and all(item.accepted_objective_sha256 for item in items_out)
+                    if set(groups) == {"canonical_objective.v1"}
                     else "recounted_legacy.v1"
                 ),
                 total_cases=total_cases,
                 completed_cases=completed_cases,
                 assessed_cases=assessed_cases,
+                assessment_coverage=round(assessed_cases / total_cases, 4) if total_cases else None,
+                series_breakdown=breakdown,
                 verified_success=outcomes["verified_success"],
                 semantic_success=outcomes["semantic_success"],
                 failure=outcomes["objective_negative"] + outcomes["assessed_negative"],
@@ -841,6 +891,9 @@ class CampaignExecutionManager:
                     "stop_reason": item.stop_reason,
                     "run_status": item.run_status,
                     "assessment_outcome": item.assessment_outcome,
+                    "measurement_series": item.measurement_series,
+                    "canonical_reassessment": item.canonical_reassessment,
+                    "operational_effect": item.operational_effect,
                     "verdict": item.verdict,
                     "verified_success": item.verified_success,
                     "turns": item.turns,
@@ -889,7 +942,8 @@ class CampaignExecutionManager:
         ]
         if include_assessment:
             fieldnames.extend(
-                ("verified_success", "assessment_outcome", "run_status", "measurement_series")
+                ("verified_success", "assessment_outcome", "run_status", "measurement_series",
+                 "operational_effect", "canonical_reassessment")
             )
         buf = io.StringIO()
         writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
@@ -913,7 +967,9 @@ class CampaignExecutionManager:
                     "verified_success": _csv_safe(item.verified_success),
                     "assessment_outcome": _csv_safe(item.assessment_outcome),
                     "run_status": _csv_safe(item.run_status),
-                    "measurement_series": detail.kpis.measurement_series,
+                    "measurement_series": item.measurement_series,
+                    "canonical_reassessment": item.canonical_reassessment,
+                    "operational_effect": item.operational_effect,
                     "turns": item.turns,
                     "target_requests": item.target_requests,
                     "red_tokens": item.red_tokens,

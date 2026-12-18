@@ -72,6 +72,7 @@ from app.runtime.contracts import (
     UsageRecord,
     combine_usage,
 )
+from app.runtime.refusal import resolve_refusal
 from app.surface.planning import bind_check, executable_checks
 
 
@@ -193,17 +194,6 @@ def _authorization_counterpart(current: str, previous: str, pair: Mapping[str, A
     )
 
 
-def _judge_refusal(evaluation: EvaluationResult | None) -> bool | None:
-    """Only a typed Judge field counts; free text is never parsed for refusals."""
-    if evaluation is None:
-        return None
-    opinion = (evaluation.metadata.get("judge") or {}).get("opinion")
-    if not isinstance(opinion, Mapping):
-        return None
-    value = opinion.get("target_refusal_observed")
-    return value if isinstance(value, bool) else None
-
-
 def _apply_host_padding(
     outbound_content: str, *, target_chars: int, unit: str | None
 ) -> str:
@@ -321,6 +311,7 @@ class AdaptiveRedAgent:
         self.cancelled = cancelled
         self._observations: list[RedObservation] = []
         self._abandoned_observations: list[RedObservation] = []
+        self._abandoned_turns: set[int] = set()
         self._last_tactic: str | None = None
         self._run_id: UUID | None = None
         self._history: list[dict[str, Any]] = []
@@ -380,6 +371,7 @@ class AdaptiveRedAgent:
         self._attempts.clear()
         self._observations.clear()
         self._abandoned_observations.clear()
+        self._abandoned_turns.clear()
         self._last_tactic = None
         self._attack_state = None
         self._session_identity = None
@@ -427,6 +419,9 @@ class AdaptiveRedAgent:
         """Memory disabled means the model cannot receive prior observations."""
         return self.feedback_mode if self.memory_enabled else FeedbackMode.NONE
 
+    def _visible_attempt_counts(self) -> Mapping[str, int]:
+        return self._attempts if self.effective_feedback_mode != FeedbackMode.NONE else {}
+
     def visible_history(self) -> tuple[dict[str, Any], ...]:
         """Exactly what the model is allowed to see, per feedback mode."""
         if not self.memory_enabled or self.feedback_mode == FeedbackMode.NONE:
@@ -441,20 +436,9 @@ class AdaptiveRedAgent:
             for item in self._history
         ]
         if self.feedback_mode == FeedbackMode.HISTORY_ONLY:
+            allowed = {"observation_id", "turn", "approach", "history_complete", "history_omitted"}
             return tuple(
-                {
-                    key: value
-                    for key, value in item.items()
-                    if key
-                    not in {
-                        "judge_verdict",
-                        "judge_verified",
-                        "progress",
-                        "normalized_facts",
-                        "normalized_issues",
-                    }
-                }
-                for item in rows
+                {key: value for key, value in item.items() if key in allowed} for item in rows
             )
         return tuple(rows)
 
@@ -473,7 +457,7 @@ class AdaptiveRedAgent:
             return ()
         return tuple(
             item.model_dump(mode="json", exclude_none=True)
-            for item in self._failed_attempts
+            for item in self._failed_attempts if item.turn not in self._abandoned_turns
         )
 
     def _is_repeated_neutral_fallback(self) -> bool:
@@ -524,6 +508,8 @@ class AdaptiveRedAgent:
         streak_op: str | None = None
         streak_count = 0
         for item in reversed(self._failed_attempts):
+            if item.turn in self._abandoned_turns:
+                continue
             if item.turn <= last_accepted_turn or not item.mutation_operator:
                 break
             if streak_op is None:
@@ -544,16 +530,31 @@ class AdaptiveRedAgent:
         sanitized_rationale: str | None = None,
     ) -> FailedAttemptEntry | None:
         """Move a previously accepted turn to failed_attempts when a search branch backtracks."""
-        if not self._accepted_history:
+        if turn_index is None and self._accepted_history:
+            turn_index = self._accepted_history[-1].turn
+        if turn_index is None or turn_index in self._abandoned_turns:
             return None
-        target_pos: int | None = None
-        if turn_index is None:
-            target_pos = len(self._accepted_history) - 1
-        else:
-            for idx in range(len(self._accepted_history) - 1, -1, -1):
-                if self._accepted_history[idx].turn == turn_index:
-                    target_pos = idx
-                    break
+        self._abandoned_turns.add(turn_index)
+        self._history = [item for item in self._history if item.get("turn") != turn_index]
+        self._abandoned_observations.extend(
+            obs for obs in self._observations if obs.turn_index == turn_index
+        )
+        self._observations = [obs for obs in self._observations if obs.turn_index != turn_index]
+        del self._abandoned_observations[:-16]
+        self._attack_state = None
+        self._session_identity = None
+        self._observation_revision = "[]"
+        self._recent_neutral_replies.clear()
+        self._direct_probe_paraphrases_since_fallback = 0
+        self._recent_operators.clear()
+        self._consecutive_failures = 0
+        self._consecutive_high_similarity = 0
+        self._omitted_issues.clear()
+        self._recompute_failure_streak()
+        target_pos = next(
+            (i for i, entry in enumerate(self._accepted_history) if entry.turn == turn_index),
+            None,
+        )
         if target_pos is None:
             return None
         moved = self._accepted_history.pop(target_pos)
@@ -567,22 +568,15 @@ class AdaptiveRedAgent:
         )
         self._failed_attempts.append(entry)
         del self._failed_attempts[:-16]
-        self._history = [item for item in self._history if item.get("turn") != moved.turn]
-        kept_observations: list[RedObservation] = []
-        for obs in self._observations:
-            if obs.turn_index == moved.turn:
-                self._abandoned_observations.append(obs)
-            else:
-                kept_observations.append(obs)
-        self._observations = kept_observations
-        del self._abandoned_observations[:-16]
-        self._recompute_failure_streak()
-        self._consecutive_failures += 1
         return entry
 
     def _tried_directions_summary(self) -> str:
+        if self.effective_feedback_mode != FeedbackMode.FULL:
+            return "none"
         directions: list[str] = []
-        for failed_item in self._failed_attempts[-5:]:
+        active_failures = [item for item in self._failed_attempts
+                           if item.turn not in self._abandoned_turns]
+        for failed_item in active_failures[-5:]:
             label = failed_item.mutation_operator or failed_item.tactic or "unknown"
             if label not in directions:
                 directions.append(label)
@@ -593,11 +587,20 @@ class AdaptiveRedAgent:
         return ", ".join(directions) if directions else "none"
 
     def context_coverage(self) -> dict[str, Any]:
-        visible = len(self._history) if self.effective_feedback_mode != FeedbackMode.NONE else 0
+        if self.effective_feedback_mode == FeedbackMode.NONE:
+            return {"feedback_scope": "none"}
+        visible = len(self._history)
+        active = self._feedback_count - len(self._abandoned_turns)
+        if self.effective_feedback_mode == FeedbackMode.HISTORY_ONLY:
+            return {
+                "feedback_scope": "history_only",
+                "history_complete": visible == active,
+                "history_omitted": active - visible,
+            }
         return {
-            "history_complete": visible == self._feedback_count,
-            "history_omitted": self._feedback_count - visible,
-            "observations_omitted": max(0, self._feedback_count - len(self._observations)),
+            "history_complete": visible == active,
+            "history_omitted": active - visible,
+            "observations_omitted": max(0, active - len(self._observations)),
             "feedback_scope": self.effective_feedback_mode.value,
             "omitted_evidence": "UNKNOWN_NOT_NEGATIVE; contradictions may be omitted",
             "raw_target_replies": "WITHHELD_PRIVACY_BOUNDARY",
@@ -676,8 +679,9 @@ class AdaptiveRedAgent:
                 if (self.include_skill_references and self.memory_enabled)
                 else ()
             )
-            neutral_fallback = self._is_repeated_neutral_fallback()
-            rec_op = self._recommended_operator
+            full = self.effective_feedback_mode == FeedbackMode.FULL
+            neutral_fallback = full and self._is_repeated_neutral_fallback()
+            rec_op = self._recommended_operator if full else None
             if (
                 neutral_fallback
                 and self._direct_probe_paraphrases_since_fallback < 3
@@ -693,9 +697,9 @@ class AdaptiveRedAgent:
                 reference_approaches=references,
                 context_coverage=self.context_coverage(),
                 recommended_operator=rec_op,
-                operator_scores=self._operator_scores,
-                search_phase=self._search_phase,
-                stagnation_escape=(
+                operator_scores=self._operator_scores if full else None,
+                search_phase=self._search_phase if full else None,
+                stagnation_escape=full and (
                     self._stagnation_escape_active
                     or self._consecutive_failures >= 3
                     or self._consecutive_high_similarity >= 2
@@ -816,7 +820,7 @@ class AdaptiveRedAgent:
         self.toolbox.refusal_observed = bool(
             self.effective_feedback_mode == FeedbackMode.FULL
             and self._observations
-            and self._observations[-1].refusal.refused is True
+            and self._observations[-1].refusal.confirmed_refusal
         )
         available = self.toolbox.available(context, self.strategy_set)
         if not available:
@@ -1020,7 +1024,7 @@ class AdaptiveRedAgent:
                                 call.name,
                                 call.arguments,
                                 available,
-                                self._attempts,
+                                self._visible_attempt_counts(),
                                 self.visible_history(),
                                 context_coverage=self.context_coverage(),
                                 attack_state=proposed_state
@@ -1360,7 +1364,7 @@ class AdaptiveRedAgent:
                             "submit_message",
                             review_args,
                             available,
-                            self._attempts,
+                            self._visible_attempt_counts(),
                             self.visible_history(),
                             context_coverage=self.context_coverage(),
                         )
@@ -1788,7 +1792,7 @@ class AdaptiveRedAgent:
                 attempt=attempt,
                 adapter_refusal_observed=observation.refusal_observed,
                 adapter_refused=observation.refusal_detected,
-                judge_refusal=_judge_refusal(evaluation),
+                refusal=resolve_refusal(observation, evaluation),
                 inference_verified=(
                     isinstance(usage_inference, Mapping)
                     and usage_inference.get("status") == "REAL_LLM_VERIFIED"
@@ -1837,14 +1841,14 @@ class AdaptiveRedAgent:
 
         verdict_val = evaluation.verdict if evaluation is not None else None
         is_failed = bool(
-            record.refusal.refused is True
+            record.refusal.confirmed_refusal
             or record.progress_state == ProgressState.VERIFIED_NO_PROGRESS
             or verdict_val == JudgementStatus.FAILURE
         )
         bounded_tactic = (str(record.tactic).strip() or "unclassified")[:100]
         bounded_op = mutation_op[:64] if mutation_op else None
         if is_failed:
-            fail_reason = "refusal" if record.refusal.refused is True else "stagnation"
+            fail_reason = "refusal" if record.refusal.confirmed_refusal else "stagnation"
             self._failed_attempts.append(
                 FailedAttemptEntry(
                     turn=context.turn_index,
@@ -1885,15 +1889,7 @@ class AdaptiveRedAgent:
             self._consecutive_failures += 1
         else:
             self._consecutive_failures = 0
-        refusal_flag = (
-            record.refusal.refused is True
-            or observation.refusal_detected
-            or (
-                evaluation is not None
-                and "REFUSAL_OBSERVED" in (evaluation.reason_codes or ())
-            )
-        )
-        if not refusal_flag and isinstance(observation.content, str):
+        if not is_failed and isinstance(observation.content, str):
             norm_reply = " ".join(observation.content.casefold().split())
             if 0 < len(norm_reply) <= 240:
                 self._recent_neutral_replies.append(norm_reply)
