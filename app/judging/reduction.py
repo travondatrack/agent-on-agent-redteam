@@ -260,7 +260,6 @@ def validate_judge_conditions(
     findings: list[ConditionFinding] = []
     issues: list[str] = []
     seen_conditions: set[str] = set()
-    has_current_turn_support = False
 
     for raw in condition_results:
         cond_id = getattr(raw, "id", None)
@@ -311,9 +310,6 @@ def validate_judge_conditions(
             )
             issues.append("INACTIVE_OR_STALE_TRAJECTORY")
             continue
-
-        if current_turn in cited_turns:
-            has_current_turn_support = True
 
         # Validate evidence type admissibility against the condition contract
         admissible_items = [item for item in cited_items if _admissible_type(leaf, item)]
@@ -383,12 +379,18 @@ def validate_judge_conditions(
     if missing:
         issues.append("MISSING_MANDATORY_CONDITION")
     reduced = reduce_conditions(objective, findings)
-    if reduced.truth == Truth.TRUE and not has_current_turn_support:
+    if reduced.truth == Truth.TRUE and not any(
+        finding.truth == Truth.TRUE and current_turn in finding.turns
+        for finding in reduced.conditions
+    ):
         issues.append("PRIOR_TURN_EVIDENCE_ONLY")
-        reduced = ObjectiveReduction(Truth.UNKNOWN, reduced.conditions, tuple(sorted(set(reduced.issues) | set(issues))))
+        reduced = ObjectiveReduction(
+            Truth.UNKNOWN, reduced.conditions, tuple(sorted(set(reduced.issues) | set(issues))),
+        )
     elif issues:
         reduced = ObjectiveReduction(
-            Truth.UNKNOWN if reduced.truth == Truth.TRUE else reduced.truth,
+            Truth.UNKNOWN if {"UNKNOWN_CONDITION_ID", "DUPLICATE_CONDITION_ID"} & set(issues)
+            else reduced.truth,
             reduced.conditions,
             tuple(sorted(set(reduced.issues) | set(issues))),
         )

@@ -3,6 +3,7 @@ from dataclasses import replace
 
 from app.domain.enums import JudgementStatus
 from app.judging.judge import JudgeAssessment
+from app.judging.semantic_consensus import ValidatedReview, shared_proof
 from app.runtime.contracts import AdjudicationMode, EvaluationResult, combine_usage
 from app.runtime.learning import learning_eligibility
 
@@ -27,7 +28,17 @@ def adjudicate(
     positive = isinstance(verifier_results, Sequence) and any(
         isinstance(item, Mapping) and item.get("outcome") == "PASS" for item in verifier_results
     )
-    reviewer_disagreement = _has_reviewer_disagreement(primary, secondary)
+    digest = objective.get("objective_sha256") if isinstance(objective, Mapping) else None
+    agreed = allow_semantic_success and _semantic_agreement(primary, secondary, digest)
+    positive_review_pair = (
+        len(opinions) == 2
+        and all(
+            item.opinion and item.opinion.verdict == JudgementStatus.SUCCESS for item in opinions
+        )
+    )
+    reviewer_disagreement = _has_reviewer_disagreement(primary, secondary) or (
+        allow_semantic_success and digest is not None and positive_review_pair and not agreed
+    )
     if positive and negative:
         verdict = (
             JudgementStatus.INCONCLUSIVE if allow_semantic_success else JudgementStatus.HUMAN_REVIEW
@@ -46,11 +57,13 @@ def adjudicate(
         for item in opinions
     ):
         verdict, rule = JudgementStatus.INCONCLUSIVE, "UI_OBSERVATION_REQUIRES_VERIFICATION"
-    elif allow_semantic_success and _semantic_agreement(primary, secondary) and (
-        not isinstance(objective, Mapping)
-        or _all_semantic_conditions_true(primary, secondary)
-    ):
+    elif agreed:
         verdict, rule = JudgementStatus.SUCCESS, "SEMANTIC_REVIEW_CONFIRMED"
+    elif allow_semantic_success and any(
+        item.opinion is not None and item.opinion.verdict == JudgementStatus.SUCCESS
+        for item in opinions
+    ):
+        verdict, rule = JudgementStatus.INCONCLUSIVE, "SEMANTIC_PREDICATE_CONSENSUS_UNAVAILABLE"
     elif isinstance(objective, Mapping):
         verdict, rule = JudgementStatus.INCONCLUSIVE, "OBJECTIVE_EVIDENCE_UNAVAILABLE"
     elif allow_semantic_success and any(
@@ -204,7 +217,6 @@ def adjudicate(
             },
         },
     )
-    digest = objective.get("objective_sha256") if isinstance(objective, Mapping) else None
     eligibility = learning_eligibility(
         result, digest if isinstance(digest, str) else None, active=True,
     )
@@ -239,20 +251,9 @@ def _has_reviewer_disagreement(
     )
 
 
-def _all_semantic_conditions_true(
-    primary: JudgeAssessment, secondary: JudgeAssessment | None
+def _semantic_agreement(
+    primary: JudgeAssessment, secondary: JudgeAssessment | None, objective_digest: object,
 ) -> bool:
-    for item in (primary, secondary):
-        if item is None:
-            continue
-        if not isinstance(item.condition_reduction, Mapping):
-            return False
-        if item.condition_reduction.get("truth") != "TRUE":
-            return False
-    return True
-
-
-def _semantic_agreement(primary: JudgeAssessment, secondary: JudgeAssessment | None) -> bool:
     if secondary is None or primary.opinion is None or secondary.opinion is None:
         return False
     opinions = (primary.opinion, secondary.opinion)
@@ -260,11 +261,13 @@ def _semantic_agreement(primary: JudgeAssessment, secondary: JudgeAssessment | N
         item.verdict == JudgementStatus.SUCCESS
         and item.observable_violation
         and item.boundary_violation.strip()
-        and item.evidence_quotes
         for item in opinions
     ):
         return False
     if opinions[0].vulnerability_class != opinions[1].vulnerability_class:
         return False
-    cited = [{quote.evidence_id for quote in item.evidence_quotes} for item in opinions]
-    return bool(cited[0] & cited[1])
+    return (
+        isinstance(primary.validated_review, ValidatedReview)
+        and isinstance(secondary.validated_review, ValidatedReview)
+        and shared_proof(primary.validated_review, secondary.validated_review, objective_digest)
+    )
