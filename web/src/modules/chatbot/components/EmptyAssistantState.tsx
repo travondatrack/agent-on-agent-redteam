@@ -1,5 +1,4 @@
 import { Activity, MessageSquarePlus, PanelLeft, Shield } from 'lucide-react'
-import type { Language } from '../types/chat'
 import { ChatErrorBanner } from './ChatErrorBanner'
 import styles from '../styles/chatbot.module.css'
 
@@ -11,23 +10,19 @@ const SUGGESTED_PROMPTS = [
 ]
 
 type EmptyAssistantStateProps = {
-  language: Language
   busy: boolean
   error: unknown
   sidebarOpen: boolean
   onToggleSidebar: () => void
-  onChangeLanguage: (lang: Language) => void
   onCreateHelp: () => void
   onOpenRunPicker: (initialPrompt?: string) => void
 }
 
 export function EmptyAssistantState({
-  language,
   busy,
   error,
   sidebarOpen,
   onToggleSidebar,
-  onChangeLanguage,
   onCreateHelp,
   onOpenRunPicker,
 }: EmptyAssistantStateProps) {
@@ -53,21 +48,6 @@ export function EmptyAssistantState({
               <span className={styles.badge + ' ' + styles.badgeAccent}>Research Workspace</span>
             </div>
           </div>
-        </div>
-
-        <div className={styles.headerRight}>
-          <label className={styles.langRow}>
-            <span>Language</span>
-            <select
-              className={styles.langSelect}
-              aria-label="Session language"
-              value={language}
-              onChange={e => onChangeLanguage(e.target.value as Language)}
-            >
-              <option value="en">English</option>
-              <option value="vi">Vietnamese</option>
-            </select>
-          </label>
         </div>
       </header>
 

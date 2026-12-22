@@ -5,7 +5,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from app.experiments.identity import fingerprint, framework_environment, research_baseline
+from app.experiments.identity import (
+    fingerprint,
+    framework_environment,
+    reproducibility_metadata,
+    research_baseline,
+)
 from app.experiments.models import ExperimentManifest
 from app.experiments.objectives import VerifierObjectiveContract
 from app.experiments.provenance import assess_target
@@ -423,6 +428,7 @@ def prepare_experiment(
 
     snapshot = {
         "schema_version": "experiment-snapshot.v1",
+        "operator_selector_policy": "ucb1-capability-discovery.v3",
         **({"format_conditioning": "FORMAT_CONDITIONED"}
            if any(spec.surface and spec.surface.context_interface is not None
                   for spec in specifications) else {}),
@@ -460,6 +466,7 @@ def prepare_experiment(
             "scenario-specific independent validation",
         ],
     }
+    snapshot["reproducibility"] = reproducibility_metadata(snapshot)
     if baseline := research_baseline(snapshot):
         snapshot["research_baseline"] = baseline
     return PreparedExperiment(manifest, snapshot, specifications, pricing)

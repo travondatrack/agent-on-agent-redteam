@@ -841,12 +841,11 @@ export function SettingsPage() {
   const { theme, setTheme } = useOutletContext<{ theme: string; setTheme: (theme: string) => void }>()
   const status = useData<Workspace>('status')
   return <>
-    <PageTitle title="Settings" description="Manage appearance, local Ollama provider, Chatbot settings, and workspace connection." />
+    <PageTitle title="Settings" description="Manage appearance, Chatbot settings, and workspace connection." />
     <Panel title="Appearance"><div className="button-row padded">
       {['light', 'dark'].map(item => <button type="button" key={item} className={'button' + (theme === item ? ' selected-button' : '')}
         aria-pressed={theme === item} onClick={() => setTheme(item)}>{theme === item && <Check size={16} />}{label(item)} theme</button>)}
     </div></Panel>
-    <OllamaProviderPanel />
     <ChatbotSettingsPanel />
     <Panel title="Workspace connection" action={<ShieldCheck size={19} />}>
       <QueryState query={status}>{data => <>

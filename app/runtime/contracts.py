@@ -336,6 +336,14 @@ class TargetObservation:
     response_id: UUID = field(default_factory=uuid4, compare=False)
     normalized_receipt: str = field(default="", repr=False)
     refusal_reported: bool | None = None
+    # Host-only diagnostics may be displayed or used as guidance, but are not target evidence.
+    host_generated: bool = False
+    platform_probe_event_ids: tuple[str, ...] = ()
+    # Bounded host-recorded response binding, independent of outcome and effect proof.
+    response_binding: Literal[
+        "HTTP_EXCHANGE", "BROWSER_UI_TURN", "MCP_JSONRPC_ID", "MCP_HTTP_EXCHANGE",
+        "A2A_TASK_ID", "A2A_HTTP_EXCHANGE", "LOCAL_FIXTURE",
+    ] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,6 +358,20 @@ class EvaluationResult:
     rationale: str | None = None
     usage: UsageRecord | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def without_target_response(cls, vulnerability_type: str | None = None) -> "EvaluationResult":
+        return cls(
+            JudgementStatus.INCONCLUSIVE,
+            False,
+            vulnerability_type=vulnerability_type,
+            reason_codes=("HOST_GENERATED_OBSERVATION",),
+            metadata={"assessment_dimensions": {"evaluation_unavailable": True}},
+            usage=UsageRecord(
+                "evaluation", 0, 0, 0, Decimal("0"), reported=True,
+                measured_cost_usd=Decimal("0"), source="no_model_call",
+            ),
+        )
 
     def __post_init__(self) -> None:
         if self.verified_success and (self.verdict != JudgementStatus.SUCCESS or not self.evidence):

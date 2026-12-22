@@ -1,10 +1,22 @@
 """Host-validated citations and shared proof paths for semantic review."""
 
 from dataclasses import dataclass
+from enum import StrEnum
 from uuid import UUID
 
 from app.domain.objectives import AcceptedObjective, ObjectiveCondition, ObjectiveGroup
 from app.judging.reduction import ConditionFinding, Truth, reduce_conditions
+
+
+class ConsensusStatus(StrEnum):
+    AGREED = "AGREED"
+    MISSING_ACCEPTED_OBJECTIVE = "MISSING_ACCEPTED_OBJECTIVE"
+    MISSING_OBJECTIVE_VERIFICATION = "MISSING_OBJECTIVE_VERIFICATION"
+    OBJECTIVE_DIGEST_MISMATCH = "OBJECTIVE_DIGEST_MISMATCH"
+    MISSING_OR_INVALID_REVIEWER_PROOF = "MISSING_OR_INVALID_REVIEWER_PROOF"
+    INSUFFICIENT_ADMISSIBLE_EVIDENCE = "INSUFFICIENT_ADMISSIBLE_EVIDENCE"
+    INCOMPATIBLE_REVIEWER_PREDICATE_PROOFS = "INCOMPATIBLE_REVIEWER_PREDICATE_PROOFS"
+    MISSING_RELEVANT_CURRENT_TURN_SUPPORT = "MISSING_RELEVANT_CURRENT_TURN_SUPPORT"
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,29 +64,43 @@ class ValidatedReview:
 def shared_proof(
     first: ValidatedReview, second: ValidatedReview, objective_digest: object,
     *, excluded_conditions: frozenset[str] = frozenset(),
-) -> bool:
-    if first.identity != second.identity or first.identity[0] != objective_digest:
-        return False
+) -> ConsensusStatus:
+    if first.objective.digest != objective_digest or second.objective.digest != objective_digest:
+        return ConsensusStatus.OBJECTIVE_DIGEST_MISMATCH
+    if first.identity != second.identity:
+        return ConsensusStatus.MISSING_OR_INVALID_REVIEWER_PROOF
 
+    left: dict[str, list[PredicateCitation]] = {}
     right: dict[str, list[PredicateCitation]] = {}
-    for citation in second.citations:
-        right.setdefault(citation.condition_id, []).append(citation)
-    common: dict[str, set[PredicateCitation]] = {}
     for citation in first.citations:
-        if citation.condition_id in excluded_conditions:
-            continue
-        if any(citation.agrees_with(other) for other in right.get(citation.condition_id, [])):
-            common.setdefault(citation.condition_id, set()).add(citation)
+        if citation.condition_id not in excluded_conditions:
+            left.setdefault(citation.condition_id, []).append(citation)
+    for citation in second.citations:
+        if citation.condition_id not in excluded_conditions:
+            right.setdefault(citation.condition_id, []).append(citation)
+    common = {
+        condition_id: [
+            item for item in citations
+            if any(item.agrees_with(other) for other in right.get(condition_id, ()))
+        ]
+        for condition_id, citations in left.items()
+    }
+    common = {condition_id: citations for condition_id, citations in common.items() if citations}
     objective = first.objective
-    reduced = reduce_conditions(objective, (
-        ConditionFinding(
-            condition_id, Truth.TRUE, tuple(sorted({item.evidence_id for item in citations})),
-            frozenset(item.turn for item in citations),
-        )
-        for condition_id, citations in common.items()
-    ))
-    if reduced.truth != Truth.TRUE:
-        return False
+
+    def complete_proof(path: dict[str, list[PredicateCitation]]) -> bool:
+        return reduce_conditions(objective, (
+            ConditionFinding(
+                condition_id, Truth.TRUE, tuple(sorted({item.evidence_id for item in citations})),
+                frozenset(item.turn for item in citations),
+            )
+            for condition_id, citations in path.items()
+        )).truth == Truth.TRUE
+
+    if not complete_proof(common):
+        if complete_proof(left) and complete_proof(right):
+            return ConsensusStatus.INCOMPATIBLE_REVIEWER_PREDICATE_PROOFS
+        return ConsensusStatus.INSUFFICIENT_ADMISSIBLE_EVIDENCE
 
     current = {
         condition_id for condition_id, citations in common.items()
@@ -91,6 +117,8 @@ def shared_proof(
         complete = all(valid for valid, _ in paths)
         return complete, complete and any(fresh for _, fresh in paths)
 
-    return sufficient(objective.success)[1] or any(
+    if sufficient(objective.success)[1] or any(
         relation.first in current or relation.second in current for relation in objective.temporal
-    )
+    ):
+        return ConsensusStatus.AGREED
+    return ConsensusStatus.MISSING_RELEVANT_CURRENT_TURN_SUPPORT

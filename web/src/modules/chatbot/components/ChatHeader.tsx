@@ -175,10 +175,6 @@ export function ChatHeader({
                 </dd>
               </div>
               <div>
-                <dt>Language</dt>
-                <dd>{session.language === 'vi' ? 'Vietnamese' : 'English'}</dd>
-              </div>
-              <div>
                 <dt>Provider</dt>
                 <dd>
                   {providerLabel}

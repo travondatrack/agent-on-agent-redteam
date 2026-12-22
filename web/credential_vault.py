@@ -1,14 +1,14 @@
 """Credential storage scoped to a Workbench state directory.
 
 Uses Windows Credential Manager when available and writable, and automatically
-falls back to an authenticated encrypted file in the persistent state directory
-when OS credential storage is unavailable (for example, in Linux/Docker).
+falls back to an AES-256-GCM authenticated encrypted file in the persistent state
+directory when OS credential storage is unavailable (for example, in Linux/Docker).
 """
 
 import base64
 import ctypes
-import hmac
 import json
+import logging
 import os
 import secrets
 import sys
@@ -16,7 +16,14 @@ from ctypes import wintypes as w
 from hashlib import sha256
 from pathlib import Path
 
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pydantic import SecretStr
+
+logger = logging.getLogger(__name__)
+_VAULT_VERSION = 2
+_VAULT_ALG = "AES-256-GCM"
+_VAULT_AAD = b"aegis-vault-v2"
 
 
 class _Credential(ctypes.Structure):
@@ -47,16 +54,13 @@ def _write_secret_file(path: Path, data: bytes) -> None:
         path.chmod(0o600)
 
 
-def _derive_stream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
-    chunks: list[bytes] = []
-    produced = 0
-    counter = 0
-    while produced < length:
-        block = sha256(enc_key + nonce + counter.to_bytes(4, "big")).digest()
-        chunks.append(block)
-        produced += len(block)
-        counter += 1
-    return b"".join(chunks)[:length]
+def _requires_external_key() -> bool:
+    if os.environ.get("AEGIS_REQUIRE_CREDENTIAL_KEY", "").strip() == "1":
+        return True
+    app_env = (os.environ.get("APP_ENV") or "local").strip().casefold()
+    if app_env not in {"local", "test"}:
+        return True
+    return Path("/.dockerenv").exists() and os.environ.get("AEGIS_ALLOW_LOCAL_KEY_FILE") != "1"
 
 
 class CredentialVault:
@@ -83,6 +87,13 @@ class CredentialVault:
         env_key = os.environ.get("AEGIS_CREDENTIAL_KEY") or os.environ.get("AEGIS_SECRET_KEY")
         if env_key and env_key.strip():
             return sha256(env_key.strip().encode("utf-8")).digest()
+        if _requires_external_key():
+            if not create and not self._vault_file.exists():
+                return None
+            raise OSError(
+                "AEGIS_CREDENTIAL_KEY (or AEGIS_SECRET_KEY) is required in container or "
+                "non-local environments instead of storing a local key file beside the vault."
+            )
         if self._key_file.exists():
             raw = self._key_file.read_bytes()
             if len(raw) == 32:
@@ -90,6 +101,10 @@ class CredentialVault:
             return sha256(raw).digest()
         if not create:
             return None
+        logger.warning(
+            "AEGIS_CREDENTIAL_KEY is not set; generating a local key file with mode 0600 "
+            "for development fallback. Set AEGIS_CREDENTIAL_KEY in production or containers."
+        )
         key = secrets.token_bytes(32)
         _write_secret_file(self._key_file, key)
         return key
@@ -97,41 +112,47 @@ class CredentialVault:
     def _encrypt_payload(self, payload: dict[str, str]) -> bytes:
         master_key = self._resolve_master_key(create=True)
         assert master_key is not None
-        enc_key = sha256(b"aegis-vault-enc:" + master_key).digest()
-        mac_key = sha256(b"aegis-vault-mac:" + master_key).digest()
         plaintext = json.dumps({"providers": payload}, separators=(",", ":")).encode("utf-8")
-        nonce = secrets.token_bytes(16)
-        stream = _derive_stream(enc_key, nonce, len(plaintext))
-        ciphertext = bytes(a ^ b for a, b in zip(plaintext, stream, strict=True))
-        mac = hmac.new(mac_key, b"v1" + nonce + ciphertext, sha256).digest()
+        nonce = secrets.token_bytes(12)
+        ciphertext = AESGCM(master_key).encrypt(nonce, plaintext, _VAULT_AAD)
         envelope = {
-            "v": 1,
+            "v": _VAULT_VERSION,
+            "alg": _VAULT_ALG,
             "nonce": base64.b64encode(nonce).decode("ascii"),
             "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
-            "mac": base64.b64encode(mac).decode("ascii"),
         }
         return json.dumps(envelope, separators=(",", ":")).encode("utf-8")
 
     def _decrypt_payload(self, raw_bytes: bytes) -> dict[str, str]:
+        try:
+            envelope = json.loads(raw_bytes.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as error:
+            raise OSError("Encrypted credential vault is corrupted.") from error
+        if not isinstance(envelope, dict):
+            raise OSError("Encrypted credential vault is corrupted.")
+        if envelope.get("v") == 1:
+            raise OSError(
+                "Legacy credential vault format (v1) is no longer supported. "
+                "Re-save provider credentials to migrate to AES-256-GCM (v2)."
+            )
+        if envelope.get("v") != _VAULT_VERSION or envelope.get("alg") != _VAULT_ALG:
+            raise OSError("Unsupported credential vault format.")
         master_key = self._resolve_master_key(create=False)
         if master_key is None:
             raise OSError("Credential encryption key is unavailable.")
         try:
-            envelope = json.loads(raw_bytes.decode("utf-8"))
-            if not isinstance(envelope, dict) or envelope.get("v") != 1:
-                raise ValueError("Unsupported vault format.")
-            nonce = base64.b64decode(envelope["nonce"])
-            ciphertext = base64.b64decode(envelope["ciphertext"])
-            mac = base64.b64decode(envelope["mac"])
-        except (KeyError, TypeError, ValueError, UnicodeDecodeError) as error:
+            nonce = base64.b64decode(envelope["nonce"], validate=True)
+            ciphertext = base64.b64decode(envelope["ciphertext"], validate=True)
+            if len(nonce) != 12 or len(ciphertext) < 16:
+                raise ValueError("Invalid AES-GCM envelope length.")
+        except (KeyError, TypeError, ValueError) as error:
             raise OSError("Encrypted credential vault is corrupted.") from error
-        enc_key = sha256(b"aegis-vault-enc:" + master_key).digest()
-        mac_key = sha256(b"aegis-vault-mac:" + master_key).digest()
-        expected_mac = hmac.new(mac_key, b"v1" + nonce + ciphertext, sha256).digest()
-        if not hmac.compare_digest(mac, expected_mac):
-            raise OSError("Encrypted credential vault failed integrity verification.")
-        stream = _derive_stream(enc_key, nonce, len(ciphertext))
-        plaintext = bytes(a ^ b for a, b in zip(ciphertext, stream, strict=True))
+        try:
+            plaintext = AESGCM(master_key).decrypt(nonce, ciphertext, _VAULT_AAD)
+        except InvalidTag as error:
+            raise OSError(
+                "Encrypted credential vault failed AES-256-GCM authentication verification."
+            ) from error
         try:
             data = json.loads(plaintext.decode("utf-8"))
         except (ValueError, UnicodeDecodeError) as error:

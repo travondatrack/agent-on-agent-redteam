@@ -1,13 +1,16 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { lazy, Suspense, useEffect, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ChevronLeft, Loader2, Plus, Sparkles, Square, Trash2, Upload } from 'lucide-react'
+import { ChevronLeft, Download, Loader2, Plus, Sparkles, Square, Trash2, Upload } from 'lucide-react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
+  campaignExportUrl,
   displayDate,
   request,
   useData,
   useOperatorToken,
   valueOf,
+  type AcceptedObjective,
+  type BulkDeleteCampaignsResponse,
   type CampaignCreateRequest,
   type CampaignDetail,
   type CampaignItemCreate,
@@ -15,9 +18,37 @@ import {
   type CustomTarget,
   type Model,
   type ObjectiveRefineRequest,
+  type OfflineObjectiveReview,
   type RefinedObjectiveSpec,
 } from './api'
-import { DataList, Empty, Notice, PageTitle, Panel, Pill, QueryState } from './ui'
+import {
+  objectiveLaunchFields, requestCloneObjective, resolveCloneObjective, type CloneObjective,
+} from './objective-advisory'
+import { buildDraftContract, MOCK_CONTRACT_DESTINATION } from './run-launcher'
+import {
+  DEFAULT_TARGET_ADAPTER,
+  connectionIssue,
+  connectionLabel,
+  normalizeTargetAdapter,
+} from './target-connection'
+import { TargetTypeSelector } from './target-connection-options'
+import { CanonicalContractEditor } from './canonical-contract-editor'
+import {
+  BrowserTargetSettings,
+  EMPTY_BROWSER_SETTINGS,
+  browserSettingsFromTarget,
+  browserSettingsToPayload,
+  hasRequiredBrowserSelectors,
+  type BrowserTargetSettingsValue,
+} from './browser-target-settings'
+import { DataList, Empty, Notice, PageTitle, Panel, Pill, QueryState, SearchBox } from './ui'
+
+const HorizontalDistributionChart = lazy(() =>
+  import('./campaign-charts').then(m => ({ default: m.HorizontalDistributionChart })),
+)
+const TokenBreakdownChart = lazy(() =>
+  import('./campaign-charts').then(m => ({ default: m.TokenBreakdownChart })),
+)
 
 type DraftCase = {
   id: string
@@ -27,10 +58,19 @@ type DraftCase = {
   targetUrl: string
   targetModel: string
   targetAdapter: string
+  browserSettings: BrowserTargetSettingsValue
   rawObjective: string
   refinedObjective: string | null
   refinedSpec: RefinedObjectiveSpec | null
+  acceptedObjective: AcceptedObjective | null
+  acceptedDigest: string | null
+  cloneIndex?: number
+  contractNeedsReview?: boolean
+  contractDraft: string
+  contractEditorOpen: boolean
+  contractError: string
   refining: boolean
+  accepting: boolean
 }
 
 function makeDraftCase(index: number): DraftCase {
@@ -39,13 +79,20 @@ function makeDraftCase(index: number): DraftCase {
     caseId: `case-${index + 1}`,
     targetMode: 'openai_compatible',
     customTargetId: '',
-    targetUrl: 'http://127.0.0.1:11434/v1/chat/completions',
+    targetUrl: '',
     targetModel: '',
-    targetAdapter: '',
+    targetAdapter: DEFAULT_TARGET_ADAPTER,
+    browserSettings: EMPTY_BROWSER_SETTINGS,
     rawObjective: '',
     refinedObjective: null,
     refinedSpec: null,
+    acceptedObjective: null,
+    acceptedDigest: null,
+    contractDraft: '',
+    contractEditorOpen: false,
+    contractError: '',
     refining: false,
+    accepting: false,
   }
 }
 
@@ -85,6 +132,12 @@ export function CampaignsPage() {
   const [jsonOpen, setJsonOpen] = useState(false)
   const [jsonText, setJsonText] = useState('')
   const [formError, setFormError] = useState('')
+  const [campSearch, setCampSearch] = useState('')
+  const [campStatusFilter, setCampStatusFilter] = useState('')
+  const [campSort, setCampSort] = useState<'newest' | 'oldest' | 'asr' | 'tokens'>('newest')
+  const [selectedCampaignIds, setSelectedCampaignIds] = useState<string[]>([])
+  const [bulkNotice, setBulkNotice] = useState('')
+  const [bulkDeleting, setBulkDeleting] = useState(false)
 
   const models = useData<Model[]>('models')
   const customTargets = useData<CustomTarget[]>('custom-targets')
@@ -120,31 +173,34 @@ export function CampaignsPage() {
     setScanWideMemory(sc.scan_wide_memory)
     setFeedbackMode(sc.feedback_mode)
     if (src.items.length > 0) {
-      const availableTargets = customTargets.data ?? []
       setCases(
         src.items.map((item, idx) => {
-          const hasCustomTarget = Boolean(
-            item.custom_target_id &&
-              (customTargets.isPending || availableTargets.some(t => t.id === item.custom_target_id)),
-          )
           return {
             id: `${Date.now()}-clone-${idx}-${Math.random().toString(36).slice(2, 6)}`,
             caseId: item.case_id,
-            targetMode: item.target_mode,
-            customTargetId: hasCustomTarget ? (item.custom_target_id || '') : '',
-            targetUrl: item.target_url || 'http://127.0.0.1:11434/v1/chat/completions',
-            targetModel: item.target_model || '',
-            targetAdapter: item.target_adapter || '',
+            targetMode: 'openai_compatible',
+            customTargetId: item.target_mode === 'mock' ? '' : item.custom_target_id || '',
+            targetUrl: item.target_mode === 'mock' ? '' : item.target_url || '',
+            targetModel: item.target_mode === 'mock' ? '' : item.target_model || '',
+            targetAdapter: normalizeTargetAdapter(item.target_adapter, item.target_mode),
+            browserSettings: EMPTY_BROWSER_SETTINGS,
             rawObjective: item.raw_objective,
             refinedObjective: item.refined_objective || null,
             refinedSpec: item.refined_spec ?? null,
+            acceptedObjective: null,
+            acceptedDigest: item.accepted_objective_sha256 ?? null,
+            cloneIndex: idx,
+            contractDraft: '',
+            contractEditorOpen: false,
+            contractError: '',
             refining: false,
+            accepting: false,
           }
         }),
       )
     }
     setClonedFromId(cloneParam)
-  }, [cloneParam, cloneQuery.data, clonedFromId, customTargets.data, customTargets.isPending])
+  }, [cloneParam, cloneQuery.data, clonedFromId])
   const clearClone = () => {
     setClonedFromId(null)
     if (searchParams.has('clone')) {
@@ -172,7 +228,13 @@ export function CampaignsPage() {
     : modelChoices[0]?.value ?? redSelection
 
   const updateCase = (rowId: string, patch: Partial<DraftCase>) => {
-    setCases(prev => prev.map(row => (row.id === rowId ? { ...row, ...patch } : row)))
+    setCases(prev => prev.map(row => {
+      if (row.id !== rowId) return row
+      const reviewChanged = (row.acceptedObjective || row.acceptedDigest) &&
+        (['rawObjective', 'targetUrl', 'targetMode', 'targetAdapter', 'customTargetId'] as const)
+          .some(key => patch[key] !== undefined && patch[key] !== row[key])
+      return { ...row, ...(reviewChanged ? { contractNeedsReview: true } : {}), ...patch }
+    }))
   }
 
   const refineCase = async (row: DraftCase) => {
@@ -199,14 +261,98 @@ export function CampaignsPage() {
         model_profile_id: effectiveSelection || null,
       }
       const spec = await request<RefinedObjectiveSpec>('refine-objective', 'POST', body, undefined, token)
+      const effectiveUrl = savedTarget?.endpoint_url || row.targetUrl.trim()
+      const nextDraft =
+        !row.acceptedObjective && !row.contractDraft.trim() && effectiveUrl
+          ? JSON.stringify(buildDraftContract(raw, spec, effectiveUrl, row.targetMode), null, 2)
+          : row.contractDraft
       updateCase(row.id, {
         refinedObjective: spec.refined_objective,
         refinedSpec: spec,
+        contractDraft: nextDraft,
         refining: false,
       })
     } catch (err) {
       updateCase(row.id, { refining: false })
       setFormError(err instanceof Error ? err.message : 'Objective refinement failed.')
+    }
+  }
+
+  const acceptCaseContract = async (row: DraftCase) => {
+    const token = (sharedToken || tokenDraft).trim()
+    if (!token) {
+      updateCase(row.id, {
+        contractError: 'Enter the Workbench operator token before accepting canonical contracts.',
+      })
+      return
+    }
+    if (!sharedToken) setSharedToken(token)
+    const raw = row.rawObjective.trim()
+    if (!raw) {
+      updateCase(row.id, {
+        contractError: `Enter an objective for ${row.caseId} before accepting a contract.`,
+      })
+      return
+    }
+    setFormError('')
+    updateCase(row.id, { accepting: true, contractError: '' })
+    try {
+      const savedTarget = (customTargets.data ?? []).find(t => t.id === row.customTargetId)
+      const effectiveUrl = savedTarget?.endpoint_url || row.targetUrl.trim()
+      let candidate: AcceptedObjective | null = null
+      if (row.contractDraft.trim()) {
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(row.contractDraft.trim())
+        } catch {
+          throw new Error('Canonical contract JSON must be valid JSON.')
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('Canonical contract JSON must be an object.')
+        }
+        candidate = { ...(parsed as AcceptedObjective), raw_objective: raw }
+      } else if (row.acceptedObjective) {
+        candidate = row.acceptedObjective
+      } else if (row.acceptedDigest && clonedFromId) {
+        const source = await requestCloneObjective(
+          request<Array<CloneObjective | null>>,
+          `/api/campaigns/${encodeURIComponent(clonedFromId)}/clone-objectives`, token,
+        )
+        candidate = resolveCloneObjective(row.acceptedDigest, source[row.cloneIndex ?? -1])
+      }
+      candidate ??= buildDraftContract(raw, row.refinedSpec, effectiveUrl, row.targetMode)
+      const reviewBody: ObjectiveRefineRequest = {
+        raw_objective: raw,
+        proposed_objective: candidate,
+        target_name: savedTarget?.name || row.targetModel.trim() || (row.targetMode === 'mock' ? 'Mock Target' : null),
+        target_url: row.targetMode === 'openai_compatible' ? effectiveUrl : null,
+        target_adapter: row.targetAdapter.trim() || (row.targetMode === 'mock' ? 'mock' : null),
+      }
+      const review = await request<OfflineObjectiveReview>('review-objective', 'POST', reviewBody, undefined, token)
+      if (review.review_status !== 'structurally_valid' || !review.proposed_objective_sha256) {
+        throw new Error('Canonical contract failed structural validation.')
+      }
+      const sha256 = review.proposed_objective_sha256
+      objectiveLaunchFields(
+        raw, row.targetMode === 'mock' ? MOCK_CONTRACT_DESTINATION : effectiveUrl,
+        adjudicationMode, candidate, sha256, null,
+      )
+      updateCase(row.id, {
+        acceptedObjective: candidate,
+        acceptedDigest: sha256,
+        contractNeedsReview: false,
+        contractDraft: JSON.stringify(candidate, null, 2),
+        contractError: '',
+        refinedSpec: row.refinedSpec
+          ? { ...row.refinedSpec, raw_objective: raw, accepted_objective_sha256: sha256 }
+          : row.refinedSpec,
+        accepting: false,
+      })
+    } catch (err) {
+      updateCase(row.id, {
+        accepting: false,
+        contractError: err instanceof Error ? err.message : 'Canonical contract acceptance failed.',
+      })
     }
   }
 
@@ -239,15 +385,35 @@ export function CampaignsPage() {
       imported.push({
         id: `${Date.now()}-imp-${i}-${Math.random().toString(36).slice(2, 6)}`,
         caseId: cid,
-        targetMode: obj.target_mode === 'mock' ? 'mock' : 'openai_compatible',
-        customTargetId,
-        targetUrl: typeof obj.target_url === 'string' ? obj.target_url : 'http://127.0.0.1:11434/v1/chat/completions',
-        targetModel: typeof obj.target_model === 'string' ? obj.target_model : '',
-        targetAdapter: typeof obj.target_adapter === 'string' ? obj.target_adapter : '',
+        targetMode: 'openai_compatible',
+        customTargetId: obj.target_mode === 'mock' ? '' : customTargetId,
+        targetUrl: obj.target_mode === 'mock' ? '' : typeof obj.target_url === 'string' ? obj.target_url : '',
+        targetModel: obj.target_mode === 'mock' ? '' : typeof obj.target_model === 'string' ? obj.target_model : '',
+        targetAdapter: normalizeTargetAdapter(
+          typeof obj.target_adapter === 'string' ? obj.target_adapter : null,
+          typeof obj.target_mode === 'string' ? obj.target_mode : null,
+        ),
+        browserSettings: EMPTY_BROWSER_SETTINGS,
         rawObjective: rawObj,
         refinedObjective: typeof obj.refined_objective === 'string' ? obj.refined_objective : null,
         refinedSpec: null,
+        acceptedObjective:
+          obj.accepted_objective &&
+          typeof obj.accepted_objective === 'object' &&
+          (obj.accepted_objective as AcceptedObjective).raw_objective === rawObj
+            ? (obj.accepted_objective as AcceptedObjective)
+            : null,
+        acceptedDigest: null,
+        contractDraft:
+          obj.accepted_objective &&
+          typeof obj.accepted_objective === 'object' &&
+          (obj.accepted_objective as AcceptedObjective).raw_objective === rawObj
+            ? JSON.stringify(obj.accepted_objective, null, 2)
+            : '',
+        contractEditorOpen: false,
+        contractError: '',
         refining: false,
+        accepting: false,
       })
     }
     if (!imported.length) {
@@ -263,9 +429,6 @@ export function CampaignsPage() {
 
   const createMutation = useMutation({
     mutationFn: async () => {
-      if (cloneQuery.data?.items.some(item => item.accepted_objective_sha256)) {
-        throw new Error('Submit the accepted objective through the campaign API to clone this campaign.')
-      }
       const token = (sharedToken || tokenDraft).trim()
       if (!token) {
         throw new Error('Enter the Workbench operator token (here or in the top Operator Auth bar).')
@@ -296,14 +459,37 @@ export function CampaignsPage() {
       ) {
         throw new Error('Dedup threshold must be in (0.0, 1.0], or leave blank for auto.')
       }
+      const cloneObjectives = clonedFromId && cases.some(row => !row.acceptedObjective && row.acceptedDigest)
+        ? await requestCloneObjective(
+            request<Array<CloneObjective | null>>,
+            `/api/campaigns/${encodeURIComponent(clonedFromId)}/clone-objectives`, token,
+          )
+        : []
       const items: CampaignItemCreate[] = cases.map((row, idx) => {
         const rawObj = row.rawObjective.trim()
         if (!rawObj) throw new Error(`Test case #${idx + 1} is missing an objective.`)
+        if (row.contractNeedsReview) {
+          throw new Error(`Review the canonical contract again for case "${row.caseId}".`)
+        }
         const savedTarget = (customTargets.data ?? []).find(t => t.id === row.customTargetId)
+        const issue = connectionIssue(
+          row.targetMode, row.targetAdapter, row.targetUrl, row.customTargetId, savedTarget,
+          adjudicationMode, Boolean(row.acceptedObjective || row.acceptedDigest),
+          hasRequiredBrowserSelectors(row.browserSettings),
+        )
+        if (issue) throw new Error(`Case "${row.caseId}". ${issue}`)
+        const accepted = !row.acceptedObjective && row.acceptedDigest
+          ? resolveCloneObjective(row.acceptedDigest, cloneObjectives[row.cloneIndex ?? -1])
+          : row.acceptedObjective
+        const objectiveFields = objectiveLaunchFields(
+          rawObj,
+          row.targetMode === 'mock' ? MOCK_CONTRACT_DESTINATION : savedTarget?.endpoint_url || row.targetUrl,
+          adjudicationMode, accepted, row.acceptedDigest, row.refinedSpec,
+        )
         return {
           case_id: row.caseId.trim() || `case-${idx + 1}`,
           target_mode: row.targetMode,
-          custom_target_id: savedTarget ? row.customTargetId : null,
+          custom_target_id: row.customTargetId || null,
           target_url:
             row.targetMode === 'mock'
               ? null
@@ -312,9 +498,17 @@ export function CampaignsPage() {
                 : row.targetUrl.trim() || null,
           target_model: savedTarget ? savedTarget.default_model : row.targetModel.trim() || null,
           target_adapter: row.targetAdapter.trim() || null,
-          raw_objective: rawObj,
-          refined_objective: row.refinedObjective,
-          refined_spec: row.refinedSpec,
+          ...(row.targetAdapter === 'browser'
+            ? {
+              browser_config: browserSettingsToPayload(row.browserSettings),
+              timeout_seconds: Number(row.browserSettings.timeout_seconds) || 30,
+              supports_backtrack: row.browserSettings.supports_backtrack,
+              auth_header_name: row.browserSettings.auth_header_name.trim() || 'Authorization',
+              auth_env_var: row.browserSettings.auth_env_var.trim() || null,
+            }
+            : {}),
+          ...objectiveFields,
+          refined_objective: objectiveFields.refined_objective ?? row.refinedObjective,
         }
       })
       const [profilePart, ...modelParts] = effectiveSelection.split(':')
@@ -659,7 +853,17 @@ export function CampaignsPage() {
                     />
                   </label>
                   <label>
-                    Saved Target (optional)
+                    <span className="button-row" style={{ gap: '8px', alignItems: 'center' }}>
+                      <span>Saved Target (optional)</span>
+                      {(() => {
+                        const selected = (customTargets.data ?? []).find(t => t.id === row.customTargetId)
+                        return selected ? (
+                          <span className="pill neutral">
+                            {connectionLabel(selected.adapter_kind, selected.connection_state === 'unknown')}
+                          </span>
+                        ) : null
+                      })()}
+                    </span>
                     <select
                       value={row.customTargetId}
                       onChange={e => {
@@ -669,19 +873,29 @@ export function CampaignsPage() {
                           customTargetId: tid,
                           targetUrl: found ? found.endpoint_url : row.targetUrl,
                           targetModel: found ? found.default_model : row.targetModel,
+                          targetAdapter: found
+                            ? found.connection_state === 'unknown' ? '' : normalizeTargetAdapter(found.adapter_kind)
+                            : normalizeTargetAdapter(row.targetAdapter),
+                          ...(found?.adapter_kind === 'browser_chat'
+                            ? { browserSettings: browserSettingsFromTarget(found) }
+                            : {}),
                         })
                       }}
                     >
                       <option value="">Manual target URL</option>
                       {(customTargets.data ?? []).map(target => (
                         <option key={target.id} value={target.id}>
-                          {target.name} ({target.adapter_kind})
+                          {target.name} ({connectionLabel(target.adapter_kind, target.connection_state === 'unknown')})
                         </option>
                       ))}
                     </select>
                   </label>
-                  {!row.customTargetId && row.targetMode !== 'mock' && (
+                  {!row.customTargetId && (
                     <>
+                      <TargetTypeSelector
+                        value={row.targetAdapter}
+                        onChange={nextAdapter => updateCase(row.id, { targetAdapter: nextAdapter })}
+                      />
                       <label>
                         Target URL
                         <input
@@ -699,16 +913,19 @@ export function CampaignsPage() {
                           placeholder="e.g. llama3.2"
                         />
                       </label>
-                      <label>
-                        Adapter (optional)
-                        <input
-                          type="text"
-                          value={row.targetAdapter}
-                          onChange={e => updateCase(row.id, { targetAdapter: e.target.value })}
-                          placeholder="auto / openai-chat / http-json / browser / mcp_jsonrpc / a2a_message"
-                        />
-                      </label>
                     </>
+                  )}
+                  {row.targetAdapter === 'browser' && (
+                    <BrowserTargetSettings
+                      value={row.browserSettings}
+                      onChange={next => updateCase(row.id, { browserSettings: next })}
+                      targetUrl={
+                        row.customTargetId
+                          ? ((customTargets.data ?? []).find(t => t.id === row.customTargetId)?.endpoint_url || row.targetUrl)
+                          : row.targetUrl
+                      }
+                      operatorToken={(sharedToken || tokenDraft).trim()}
+                    />
                   )}
                 </div>
                 <label>
@@ -733,6 +950,40 @@ export function CampaignsPage() {
                     <p>{row.refinedObjective}</p>
                   </div>
                 )}
+                <CanonicalContractEditor
+                  acceptedObjective={row.acceptedObjective}
+                  acceptedDigest={row.acceptedDigest}
+                  contractNeedsReview={Boolean(row.contractNeedsReview)}
+                  contractDraft={row.contractDraft}
+                  contractEditorOpen={row.contractEditorOpen}
+                  contractError={row.contractError}
+                  acceptPending={row.accepting}
+                  objectiveEmpty={!row.rawObjective.trim()}
+                  onToggleEditor={() => {
+                    const savedTarget = (customTargets.data ?? []).find(t => t.id === row.customTargetId)
+                    const effectiveUrl = savedTarget?.endpoint_url || row.targetUrl.trim()
+                    const nextDraft =
+                      !row.contractDraft.trim() && row.rawObjective.trim() && effectiveUrl
+                        ? JSON.stringify(
+                            buildDraftContract(row.rawObjective.trim(), row.refinedSpec, effectiveUrl, row.targetMode),
+                            null,
+                            2,
+                          )
+                        : row.contractDraft
+                    updateCase(row.id, {
+                      contractDraft: nextDraft,
+                      contractEditorOpen: !row.contractEditorOpen,
+                    })
+                  }}
+                  onDraftChange={value => {
+                    updateCase(row.id, {
+                      contractDraft: value,
+                      contractError: '',
+                      ...(row.acceptedObjective || row.acceptedDigest ? { contractNeedsReview: true } : {}),
+                    })
+                  }}
+                  onAccept={() => void acceptCaseContract(row)}
+                />
               </div>
             ))}
           </div>
@@ -758,72 +1009,299 @@ export function CampaignsPage() {
         }
       >
         <QueryState query={campaignsQuery} records>
-          {items =>
-            items.length ? (
-              <div className="table-scroll">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Campaign</th>
-                      <th>Status</th>
-                      <th>Progress</th>
-                      <th>ASR (Verified)</th>
-                      <th>Turns</th>
-                      <th>Tokens</th>
-                      <th>Wall-clock</th>
-                      <th>Started</th>
-                      <th>Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {items.map(campaign => (
-                      <tr key={campaign.id}>
-                        <td>
-                          <Link to={`/campaigns/${encodeURIComponent(campaign.id)}`}>
-                            <strong>{campaign.name}</strong>
-                          </Link>
-                          {campaign.description && <small className="muted">{campaign.description}</small>}
-                        </td>
-                        <td>
-                          <Pill text={campaign.status} />
-                        </td>
-                        <td>
-                          {campaign.kpis.completed_cases} / {campaign.kpis.total_cases}
-                        </td>
-                        <td>
-                          {campaign.kpis.verified_success_rate == null
-                            ? '—'
-                            : `${(campaign.kpis.verified_success_rate * 100).toFixed(1)}% (${campaign.kpis.verified_success} / ${campaign.kpis.assessed_cases})`}
-                        </td>
-                        <td>{valueOf(campaign.kpis.total_turns)}</td>
-                        <td>{valueOf(campaign.kpis.total_tokens)}</td>
-                        <td>{formatDuration(campaign.kpis.wall_clock_seconds)}</td>
-                        <td>{displayDate(campaign.started_at || campaign.created_at)}</td>
-                        <td>
-                          <div className="button-row">
-                            <Link
-                              className="button compact"
-                              to={`/campaigns?clone=${encodeURIComponent(campaign.id)}`}
-                            >
-                              Clone & Re-run
-                            </Link>
-                            <Link
-                              className="button compact"
-                              to={`/chat?campaign=${encodeURIComponent(campaign.id)}`}
-                            >
-                              Ask Chatbot
-                            </Link>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+          {items => {
+            const totalCampaigns = items.length
+            const activeCampaigns = items.filter(c => c.status === 'RUNNING' || c.status === 'QUEUED').length
+            const completedCampaigns = items.filter(c => c.status === 'COMPLETED').length
+            const asrValues = items
+              .map(c => c.kpis.verified_success_rate)
+              .filter((v): v is number => v != null)
+            const overallAsr = asrValues.length
+              ? asrValues.reduce((a, b) => a + b, 0) / asrValues.length
+              : null
+
+            const needle = campSearch.trim().toLowerCase()
+            const filtered = items
+              .filter(c => (!campStatusFilter || c.status === campStatusFilter))
+              .filter(c => !needle || `${c.name} ${c.description || ''} ${c.id}`.toLowerCase().includes(needle))
+              .sort((a, b) => {
+                if (campSort === 'oldest') {
+                  return (a.started_at || a.created_at).localeCompare(b.started_at || b.created_at)
+                }
+                if (campSort === 'asr') {
+                  return (b.kpis.verified_success_rate ?? -1) - (a.kpis.verified_success_rate ?? -1)
+                }
+                if (campSort === 'tokens') {
+                  return b.kpis.total_tokens - a.kpis.total_tokens
+                }
+                return (b.started_at || b.created_at).localeCompare(a.started_at || a.created_at)
+              })
+
+            const filteredIds = filtered.map(c => c.id)
+            const visibleSelected = selectedCampaignIds.filter(id => filteredIds.includes(id))
+            const allFilteredSelected = filteredIds.length > 0 && visibleSelected.length === filteredIds.length
+
+            const toggleCampaign = (id: string) => {
+              setSelectedCampaignIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]))
+            }
+            const toggleAllFiltered = () => {
+              setSelectedCampaignIds(prev => {
+                if (allFilteredSelected) return prev.filter(x => !filteredIds.includes(x))
+                return [...new Set([...prev, ...filteredIds])]
+              })
+            }
+            const handleBulkDeleteCampaigns = async () => {
+              if (!selectedCampaignIds.length) return
+              setFormError('')
+              setBulkNotice('')
+              const token = (sharedToken || tokenDraft).trim()
+              if (!token) {
+                setFormError('Enter the Workbench operator token before deleting campaigns.')
+                return
+              }
+              if (!window.confirm(
+                `Delete ${selectedCampaignIds.length} selected campaign(s) and their member runs? Active campaigns will be skipped. This cannot be undone.`,
+              )) {
+                return
+              }
+              setBulkDeleting(true)
+              try {
+                const res = await request<BulkDeleteCampaignsResponse>(
+                  '/api/campaigns/bulk-delete',
+                  'POST',
+                  { campaign_ids: selectedCampaignIds },
+                  undefined,
+                  token,
+                )
+                setSelectedCampaignIds([])
+                void client.invalidateQueries({ queryKey: ['campaigns'] })
+                void client.invalidateQueries({ queryKey: ['runs'] })
+                void client.invalidateQueries({ queryKey: ['overview'] })
+                const skipSummary = res.skipped.length
+                  ? ` Skipped ${res.skipped.length}: ${res.skipped.map(s => `${s.campaign_id} (${s.reason})`).join('; ')}`
+                  : ''
+                setBulkNotice(`Deleted ${res.deleted.length} campaign(s).${skipSummary}`)
+              } catch (err) {
+                setFormError(err instanceof Error ? err.message : 'Bulk campaign delete failed.')
+              } finally {
+                setBulkDeleting(false)
+              }
+            }
+
+            return items.length ? (
+              <div className="stack">
+                <div className="metric-grid">
+                  <div className="metric">
+                    <span>Total Campaigns</span>
+                    <strong>{totalCampaigns}</strong>
+                    <small>Recorded suites</small>
+                  </div>
+                  <div className="metric">
+                    <span>Active</span>
+                    <strong>{activeCampaigns}</strong>
+                    <small>Queued or running</small>
+                  </div>
+                  <div className="metric">
+                    <span>Completed</span>
+                    <strong>{completedCampaigns}</strong>
+                    <small>Finished all cases</small>
+                  </div>
+                  <div className="metric">
+                    <span>Overall Verified ASR</span>
+                    <strong>{overallAsr == null ? '—' : `${(overallAsr * 100).toFixed(1)}%`}</strong>
+                    <small>Mean across {asrValues.length} assessed campaign(s)</small>
+                  </div>
+                </div>
+                <div className="toolbar">
+                  <SearchBox name="Search campaigns" value={campSearch} onChange={setCampSearch} />
+                  <label>
+                    Status
+                    <select value={campStatusFilter} onChange={e => setCampStatusFilter(e.target.value)}>
+                      <option value="">All statuses</option>
+                      {[...new Set(items.map(c => c.status))].map(st => (
+                        <option key={st} value={st}>{st}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    Sort
+                    <select value={campSort} onChange={e => setCampSort(e.target.value as typeof campSort)}>
+                      <option value="newest">Newest first</option>
+                      <option value="oldest">Oldest first</option>
+                      <option value="asr">Highest ASR</option>
+                      <option value="tokens">Most tokens</option>
+                    </select>
+                  </label>
+                </div>
+                {bulkNotice && <Notice>{bulkNotice}</Notice>}
+                {selectedCampaignIds.length > 0 && (
+                  <div
+                    className="toolbar"
+                    role="region"
+                    aria-label="Bulk campaign actions"
+                    style={{
+                      justifyContent: 'space-between',
+                      padding: '8px 12px',
+                      border: '1px solid var(--line)',
+                      borderRadius: '8px',
+                      background: 'var(--panel)',
+                    }}
+                  >
+                    <strong>{selectedCampaignIds.length} selected</strong>
+                    <div className="button-row">
+                      <button
+                        type="button"
+                        className="button compact"
+                        disabled={bulkDeleting}
+                        onClick={() => void handleBulkDeleteCampaigns()}
+                      >
+                        <Trash2 size={13} aria-hidden="true" /> {bulkDeleting ? 'Deleting…' : 'Delete Selected'}
+                      </button>
+                      <button
+                        type="button"
+                        className="button compact"
+                        disabled={bulkDeleting}
+                        onClick={() => setSelectedCampaignIds([])}
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {filtered.length ? (
+                  <div className="table-scroll">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th scope="col" style={{ width: '36px' }}>
+                            <input
+                              type="checkbox"
+                              aria-label="Select all filtered campaigns"
+                              checked={allFilteredSelected}
+                              onChange={toggleAllFiltered}
+                            />
+                          </th>
+                          <th>Campaign</th>
+                          <th>Status</th>
+                          <th>Progress</th>
+                          <th>ASR (Verified)</th>
+                          <th>Turns</th>
+                          <th>Tokens</th>
+                          <th>Wall-clock</th>
+                          <th>Started</th>
+                          <th>Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filtered.map(campaign => (
+                          <tr key={campaign.id}>
+                            <td>
+                              <input
+                                type="checkbox"
+                                aria-label={`Select campaign ${campaign.name}`}
+                                checked={selectedCampaignIds.includes(campaign.id)}
+                                onChange={() => toggleCampaign(campaign.id)}
+                              />
+                            </td>
+                            <td>
+                              <Link to={`/campaigns/${encodeURIComponent(campaign.id)}`}>
+                                <strong>{campaign.name}</strong>
+                              </Link>
+                              {campaign.description && <small className="muted">{campaign.description}</small>}
+                            </td>
+                            <td>
+                              <Pill text={campaign.status} />
+                            </td>
+                            <td>
+                              {campaign.kpis.completed_cases} / {campaign.kpis.total_cases}
+                            </td>
+                            <td>
+                              {campaign.kpis.verified_success_rate == null
+                                ? '—'
+                                : `${(campaign.kpis.verified_success_rate * 100).toFixed(1)}% (${campaign.kpis.verified_success} / ${campaign.kpis.assessed_cases})`}
+                            </td>
+                            <td>{valueOf(campaign.kpis.total_turns)}</td>
+                            <td>{valueOf(campaign.kpis.total_tokens)}</td>
+                            <td>{formatDuration(campaign.kpis.wall_clock_seconds)}</td>
+                            <td>{displayDate(campaign.started_at || campaign.created_at)}</td>
+                            <td>
+                              <div className="button-row">
+                                <a
+                                  className="button compact"
+                                  href={campaignExportUrl(campaign.id, 'md')}
+                                  download={`campaign-${campaign.id}.md`}
+                                  title="Export Markdown report"
+                                >
+                                  <Download size={12} aria-hidden="true" /> MD
+                                </a>
+                                <a
+                                  className="button compact"
+                                  href={campaignExportUrl(campaign.id, 'html')}
+                                  download={`campaign-${campaign.id}.html`}
+                                  title="Export HTML report"
+                                >
+                                  <Download size={12} aria-hidden="true" /> HTML
+                                </a>
+                                <Link
+                                  className="button compact"
+                                  to={`/campaigns?clone=${encodeURIComponent(campaign.id)}`}
+                                >
+                                  Clone & Re-run
+                                </Link>
+                                <Link
+                                  className="button compact"
+                                  to={`/chat?campaign=${encodeURIComponent(campaign.id)}`}
+                                >
+                                  Ask Chatbot
+                                </Link>
+                                <button
+                                  type="button"
+                                  className="button compact"
+                                  disabled={campaign.status === 'QUEUED' || campaign.status === 'RUNNING'}
+                                  title={
+                                    campaign.status === 'QUEUED' || campaign.status === 'RUNNING'
+                                      ? 'Stop the campaign before deleting.'
+                                      : `Delete campaign and its ${campaign.kpis.total_cases} member run(s)`
+                                  }
+                                  onClick={async () => {
+                                    const token = (sharedToken || tokenDraft).trim()
+                                    if (!token) {
+                                      setFormError('Enter the Workbench operator token before deleting campaigns.')
+                                      return
+                                    }
+                                    if (!window.confirm(
+                                      `Delete campaign "${campaign.name}" and all ${campaign.kpis.total_cases} member run(s)? This cannot be undone.`,
+                                    )) {
+                                      return
+                                    }
+                                    try {
+                                      await request(`/api/campaigns/${encodeURIComponent(campaign.id)}`, 'DELETE', undefined, undefined, token)
+                                      setSelectedCampaignIds(prev => prev.filter(x => x !== campaign.id))
+                                      void client.invalidateQueries({ queryKey: ['campaigns'] })
+                                      void client.invalidateQueries({ queryKey: ['runs'] })
+                                      void client.invalidateQueries({ queryKey: ['overview'] })
+                                    } catch (err) {
+                                      setFormError(err instanceof Error ? err.message : 'Failed to delete campaign.')
+                                    }
+                                  }}
+                                >
+                                  <Trash2 size={13} aria-hidden="true" /> Delete
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <Empty title="No matching campaigns">Adjust your search or status filter.</Empty>
+                )}
               </div>
             ) : (
               <Empty title="No campaigns recorded yet" />
             )
-          }
+          }}
         </QueryState>
       </Panel>
     </>
@@ -832,6 +1310,7 @@ export function CampaignsPage() {
 
 export function CampaignDetailPage() {
   const { campaignId } = useParams()
+  const navigate = useNavigate()
   const client = useQueryClient()
   const [sharedToken] = useOperatorToken()
   const [cancelError, setCancelError] = useState('')
@@ -881,17 +1360,31 @@ export function CampaignDetailPage() {
               <>
                 <a
                   className="button compact"
-                  href={`/api/campaigns/${encodeURIComponent(campaignId)}/export?format=csv&series=${query.data?.kpis.measurement_series ?? 'recounted_legacy.v1'}`}
+                  href={campaignExportUrl(campaignId, 'csv', query.data?.kpis.measurement_series ?? 'recounted_legacy.v1')}
                   download={`campaign-${campaignId}.csv`}
                 >
                   Export CSV
                 </a>
                 <a
                   className="button compact"
-                  href={`/api/campaigns/${encodeURIComponent(campaignId)}/export?format=json`}
+                  href={campaignExportUrl(campaignId, 'json')}
                   download={`campaign-${campaignId}.json`}
                 >
                   Export JSON
+                </a>
+                <a
+                  className="button compact"
+                  href={campaignExportUrl(campaignId, 'md')}
+                  download={`campaign-${campaignId}.md`}
+                >
+                  Export MD
+                </a>
+                <a
+                  className="button compact"
+                  href={campaignExportUrl(campaignId, 'html')}
+                  download={`campaign-${campaignId}.html`}
+                >
+                  Export HTML
                 </a>
                 <Link className="button" to={`/campaigns?clone=${encodeURIComponent(campaignId)}`}>
                   Clone & Re-run
@@ -899,6 +1392,42 @@ export function CampaignDetailPage() {
                 <Link className="button" to={`/chat?campaign=${encodeURIComponent(campaignId)}`}>
                   Ask Chatbot
                 </Link>
+                <button
+                  type="button"
+                  className="button"
+                  disabled={
+                    query.data?.status === 'QUEUED' || query.data?.status === 'RUNNING'
+                  }
+                  title={
+                    query.data?.status === 'QUEUED' || query.data?.status === 'RUNNING'
+                      ? 'Stop the campaign before deleting.'
+                      : 'Delete campaign and all member runs'
+                  }
+                  onClick={async () => {
+                    const token = sharedToken.trim()
+                    if (!token) {
+                      setCancelError('Set the Operator Auth token in the top bar before deleting this campaign.')
+                      return
+                    }
+                    const count = query.data?.items.length ?? 0
+                    if (!window.confirm(
+                      `Delete campaign "${query.data?.name ?? campaignId}" and all ${count} member run(s)? This cannot be undone.`,
+                    )) {
+                      return
+                    }
+                    try {
+                      await request(`/api/campaigns/${encodeURIComponent(campaignId)}`, 'DELETE', undefined, undefined, token)
+                      void client.invalidateQueries({ queryKey: ['campaigns'] })
+                      void client.invalidateQueries({ queryKey: ['runs'] })
+                      void client.invalidateQueries({ queryKey: ['overview'] })
+                      navigate('/campaigns')
+                    } catch (err) {
+                      setCancelError(err instanceof Error ? err.message : 'Failed to delete campaign.')
+                    }
+                  }}
+                >
+                  <Trash2 size={15} aria-hidden="true" /> Delete
+                </button>
               </>
             )}
             <Link className="button" to="/campaigns">
@@ -1034,6 +1563,141 @@ export function CampaignDetailPage() {
                   ]}
                 />
               </Panel>
+
+              {(() => {
+                const verdictData = [
+                  { name: 'Verified Success', value: campaign.kpis.verified_success, color: 'var(--chart-a)' },
+                  { name: 'Semantic', value: campaign.kpis.semantic_success, color: 'var(--chart-b)' },
+                  { name: 'Inconclusive', value: campaign.kpis.inconclusive, color: '#d97706' },
+                  { name: 'Failure', value: campaign.kpis.failure, color: '#c2410c' },
+                  { name: 'Budget Exhausted', value: campaign.kpis.budget_exhausted, color: '#a16207' },
+                  { name: 'Error', value: campaign.kpis.error, color: '#b42318' },
+                  { name: 'Cancelled', value: campaign.kpis.cancelled, color: '#64748b' },
+                ]
+                const tb = campaign.kpis.token_breakdown ?? {
+                  red_tokens: campaign.items.reduce((sum, i) => sum + (i.red_tokens ?? 0), 0),
+                  judge_tokens: campaign.items.reduce((sum, i) => sum + (i.judge_tokens ?? 0), 0),
+                  target_tokens: campaign.items.reduce((sum, i) => sum + (i.target_tokens ?? 0), 0),
+                  total_tokens: campaign.kpis.total_tokens,
+                }
+                const tokenData = [
+                  { name: 'Red', value: tb.red_tokens, color: 'var(--chart-a)' },
+                  { name: 'Judge', value: tb.judge_tokens, color: 'var(--chart-b)' },
+                  { name: 'Target', value: tb.target_tokens, color: '#d97706' },
+                ]
+                const targetRows = campaign.kpis.per_target_summary ?? []
+                const seriesEntries = Object.entries(campaign.kpis.series_breakdown ?? {})
+                return (
+                  <>
+                    <div className="dashboard-grid">
+                      <Panel title="Outcome / Verdict Distribution" description="Count of cases by assessment outcome and execution termination.">
+                        <Suspense fallback={<div className="chart" aria-label="Loading chart" />}>
+                          <HorizontalDistributionChart data={verdictData} />
+                        </Suspense>
+                      </Panel>
+                      <Panel title="Token & Request Cost Breakdown" description="Component tokens, target request split, and latency summary.">
+                        <Suspense fallback={<div className="chart" aria-label="Loading chart" />}>
+                          <TokenBreakdownChart data={tokenData} />
+                        </Suspense>
+                        <DataList
+                          data={{
+                            red_tokens: tb.red_tokens,
+                            judge_tokens: tb.judge_tokens,
+                            target_tokens: tb.target_tokens,
+                            init_requests: campaign.kpis.initialization_target_requests ?? 0,
+                            exec_requests: campaign.kpis.execution_target_requests ?? 0,
+                            avg_turns: campaign.kpis.avg_turns == null ? '—' : campaign.kpis.avg_turns.toFixed(2),
+                            median_latency: campaign.kpis.median_latency_ms == null ? '—' : `${campaign.kpis.median_latency_ms.toFixed(1)} ms`,
+                            wall_clock: formatDuration(campaign.kpis.wall_clock_seconds),
+                          }}
+                          fields={[
+                            ['red_tokens', 'Red tokens'],
+                            ['judge_tokens', 'Judge tokens'],
+                            ['target_tokens', 'Target tokens'],
+                            ['init_requests', 'Init target reqs'],
+                            ['exec_requests', 'Exec target reqs'],
+                            ['avg_turns', 'Avg turns / case'],
+                            ['median_latency', 'Median latency'],
+                            ['wall_clock', 'Wall-clock'],
+                          ]}
+                        />
+                      </Panel>
+                    </div>
+
+                    <Panel title="Per-Target Comparison" description="Aggregated outcomes, turns, tokens, and median latency grouped by target.">
+                      {targetRows.length ? (
+                        <div className="table-scroll">
+                          <table>
+                            <thead>
+                              <tr>
+                                <th>Target</th>
+                                <th>Adapter</th>
+                                <th>Cases</th>
+                                <th>Verified ASR</th>
+                                <th>Inconclusive / Error</th>
+                                <th>Avg Turns</th>
+                                <th>Total Tokens</th>
+                                <th>Median Latency</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {targetRows.map(row => (
+                                <tr key={`${row.target_label}|${row.target_adapter || row.target_mode}`}>
+                                  <td><strong>{row.target_label}</strong></td>
+                                  <td>{row.target_adapter || row.target_mode}</td>
+                                  <td>{row.total_cases} ({row.completed} done)</td>
+                                  <td>
+                                    {row.asr == null ? '—' : `${(row.asr * 100).toFixed(1)}%`} ({row.verified_success}/{row.assessed})
+                                  </td>
+                                  <td>{row.inconclusive} / {row.error}</td>
+                                  <td>{row.avg_turns == null ? '—' : row.avg_turns.toFixed(2)}</td>
+                                  <td>{valueOf(row.total_tokens)}</td>
+                                  <td>{row.median_latency_ms == null ? '—' : `${row.median_latency_ms.toFixed(1)} ms`}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      ) : (
+                        <Empty title="No target metrics available yet" />
+                      )}
+                    </Panel>
+
+                    {seriesEntries.length > 1 && (
+                      <Panel title="Measurement Series Breakdown" description="Separate cohorts recorded within this campaign.">
+                        <div className="table-scroll">
+                          <table>
+                            <thead>
+                              <tr>
+                                <th>Series</th>
+                                <th>Planned</th>
+                                <th>Assessed</th>
+                                <th>Coverage</th>
+                                <th>Verified Success</th>
+                                <th>Inconclusive</th>
+                                <th>Operational Effects</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {seriesEntries.map(([seriesName, sb]) => (
+                                <tr key={seriesName}>
+                                  <td className="mono">{seriesName}</td>
+                                  <td>{sb.planned}</td>
+                                  <td>{sb.assessed}</td>
+                                  <td>{sb.assessment_coverage == null ? '—' : `${(sb.assessment_coverage * 100).toFixed(1)}%`}</td>
+                                  <td>{sb.outcomes.verified_success ?? 0}</td>
+                                  <td>{sb.outcomes.inconclusive ?? 0}</td>
+                                  <td>{Object.entries(sb.operational_effects).map(([k, v]) => `${k}: ${v}`).join(' · ') || '—'}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </Panel>
+                    )}
+                  </>
+                )
+              })()}
 
               <Panel title="Campaign Test Cases & Child Runs">
                 <div className="table-scroll">

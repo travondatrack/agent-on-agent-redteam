@@ -72,6 +72,42 @@ export function OverviewPage() {
           </Panel>
           <ModeledCoveragePanel coverage={data.coverage} />
         </div>
+        {data.campaigns_summary && (
+          <Panel
+            title="Campaigns overview"
+            description="Multi-case campaign summary and latest suites."
+            action={<Link to="/campaigns" className="panel-link">All campaigns <ArrowUpRight size={15} /></Link>}
+          >
+            <div className="metric-grid" style={{ marginBottom: '12px' }}>
+              <Metric icon={<Layers size={18} />} label="Total campaigns" value={data.campaigns_summary.total_campaigns} note="Recorded campaigns" />
+              <Metric icon={<Activity size={18} />} label="Active campaigns" value={data.campaigns_summary.active_campaigns} note="Queued or running" />
+              <Metric icon={<CheckCircle2 size={18} />} label="Completed campaigns" value={data.campaigns_summary.completed_campaigns} note="Finished all cases" />
+              <Metric icon={<FlaskConical size={18} />} label="Avg verified ASR" value={data.campaigns_summary.avg_verified_asr == null ? null : Math.round(data.campaigns_summary.avg_verified_asr * 1000) / 10} note="Mean % across assessed campaigns" />
+            </div>
+            {data.campaigns_summary.recent_campaigns.length ? (
+              <div className="table-scroll">
+                <table>
+                  <thead>
+                    <tr><th>Campaign</th><th>Status</th><th>Progress</th><th>ASR</th><th>Started</th></tr>
+                  </thead>
+                  <tbody>
+                    {data.campaigns_summary.recent_campaigns.map(c => (
+                      <tr key={c.id}>
+                        <td><Link to={`/campaigns/${encodeURIComponent(c.id)}`}>{c.name}</Link></td>
+                        <td>{label(c.status)}</td>
+                        <td>{c.completed_cases} / {c.total_cases}</td>
+                        <td>{c.verified_success_rate == null ? '—' : `${(c.verified_success_rate * 100).toFixed(1)}%`}</td>
+                        <td>{displayDate(c.started_at)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <Empty title="No campaigns recorded yet" />
+            )}
+          </Panel>
+        )}
         <div className="dashboard-grid secondary-grid">
           <Panel title="Recorded run statuses" description="Run counts by recorded execution status.">
             {Object.keys(data.statuses).length ? <div className="bars padded">{Object.entries(data.statuses).map(([key, count]) =>

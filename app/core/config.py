@@ -17,10 +17,7 @@ class Settings(BaseSettings):
     app_name: str = "agent-redteam-backend"
     app_version: str = "0.2.0"
     app_env: str = "local"
-    database_url: str = Field(default="postgresql+psycopg://redteam:redteam@localhost:5432/redteam")
-    database_pool_size: int = Field(default=10, ge=1)
-    database_max_overflow: int = Field(default=20, ge=0)
-    redis_url: str = "redis://localhost:6379/0"
+    database_url: str = Field(default="sqlite:///./data/runs.sqlite3")
     log_level: str = "INFO"
     model_request_timeout_seconds: float = Field(default=30.0, gt=0)
     model_max_retries: int = Field(default=2, ge=0, le=10)
@@ -29,7 +26,6 @@ class Settings(BaseSettings):
     execution_lease_seconds: int = Field(default=120, ge=10)
     execution_heartbeat_seconds: int = Field(default=30, ge=1)
     worker_retry_delay_seconds: int = Field(default=5, ge=1)
-    broker_connect_timeout_seconds: float = Field(default=2.0, gt=0, le=10)
     scope_default_mode: ScopeMode = ScopeMode.LOCAL_ONLY
     scope_admin_allowed_unsafe_cidrs: list[str] = Field(default_factory=list)
     deepseek_api_key: SecretStr | None = None

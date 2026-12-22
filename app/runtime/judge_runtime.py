@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from typing import Any
 
 from app.judging.evaluation import JudgeEvaluationPipeline
 from app.judging.judge import JudgeAgent, JudgeLimits
@@ -79,9 +80,8 @@ def local_judge_runtime(
     )
     use_semantic = settings.semantic_evaluation or settings.adjudication_mode == "llm_only"
     try:
-        dependencies.register_evaluator(
-            "deterministic",
-            lambda config: RoutedEvaluationPipeline(
+        def _build_hybrid(config: Mapping[str, Any]) -> RoutedEvaluationPipeline:
+            return RoutedEvaluationPipeline(
                 lambda concern: JudgeEvaluationPipeline(
                     deterministic_judging_pipeline({**config, "vulnerability_class": concern}),
                     JudgeAgent(client, limits=limits, semantic=use_semantic),
@@ -95,8 +95,12 @@ def local_judge_runtime(
                     skip_deterministic=(settings.adjudication_mode == "llm_only"),
                 ),
                 concerns or (str(config.get("vulnerability_class")),),
-            ),
-        )
+            )
+
+        # Register under both the effective provider/llm keys and legacy "deterministic"
+        # so new runs persist accurate provider metadata while historical runs still replay.
+        for provider_key in dict.fromkeys(("deterministic", "llm", profile)):
+            dependencies.register_evaluator(provider_key, _build_hybrid)
         yield dependencies
     finally:
         client.close()

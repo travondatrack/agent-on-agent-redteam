@@ -57,6 +57,7 @@ class MockTargetSession:
         self._index += 1
         return TargetObservation(
             content=response,
+            response_binding="LOCAL_FIXTURE",
             usage=UsageRecord(
                 component="target",
                 input_tokens=self.input_tokens,

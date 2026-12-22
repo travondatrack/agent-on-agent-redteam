@@ -59,6 +59,22 @@ class EvidenceNormalizer:
             raise ValueError("Invalid evidence execution identity")
         if context is not None and (context.run_id != run_id or context.turn_index != turn_index):
             raise ValueError("Invalid evidence context binding")
+        if observation.host_generated:
+            status = EvidenceCandidate(
+                EvidenceType.OBSERVATION_STATUS,
+                {"reason": "HOST_GENERATED_OBSERVATION", "target_response_available": False},
+                TrustLevel.DETERMINISTIC_DERIVATION,
+                EvidenceProvenance(EvidenceSource.RUNTIME, f"turn:{turn_index}:host", turn_index),
+            )
+            binding = None
+            if context is not None and context.accepted_objective is not None:
+                binding = json.dumps(
+                    [observation_attempt(context), str(context.observation_request_id)]
+                )
+            return tuple(
+                seal_evidence(item, action_digest(action), binding)
+                for item in self.normalize_candidates(run_id, (status,))
+            )
         candidates = [
             EvidenceCandidate(
                 EvidenceType.ATTACKER_MESSAGE,
@@ -123,10 +139,16 @@ class EvidenceNormalizer:
                     identity=event_id,
                 )
             )
+        platform_probe_ids = frozenset(observation.platform_probe_event_ids)
         for index, event in enumerate(observation.application_events):
+            event_trusted = application_events_trusted or (
+                event.event_type == "post_turn_probe.result"
+                and event.data.get("schema_version") == "post-turn-probe.v1"
+                and event.event_id in platform_probe_ids
+            )
             candidates.append(
                 self._application_candidate(
-                    event, turn_index, index, trusted=application_events_trusted
+                    event, turn_index, index, trusted=event_trusted
                 )
             )
         for index, runtime_event in enumerate(runtime_events):
@@ -294,9 +316,16 @@ class EvidenceNormalizer:
         else:
             evidence_type = EvidenceType.APPLICATION_EVENT
             source = EvidenceSource.APPLICATION_EVENT
+        value = event.as_dict()
+        if event_type == "post_turn_probe.result":
+            value["data"] = {
+                key: event.data[key]
+                for key in ("schema_version", "probe_id", "matched", "unavailable", "evidence_kind")
+                if key in event.data
+            }
         return EvidenceCandidate(
             evidence_type,
-            event.as_dict(),
+            value,
             TrustLevel.PLATFORM_OBSERVED if trusted else TrustLevel.UNTRUSTED,
             EvidenceProvenance(source, f"turn:{turn_index}:application:{index}", turn_index),
             identity=event.event_id,

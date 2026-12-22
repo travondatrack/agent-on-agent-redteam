@@ -7,7 +7,6 @@ import json
 import re
 import time
 from collections.abc import Mapping
-from contextlib import suppress
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 from uuid import uuid4
@@ -23,8 +22,10 @@ from app.runtime.contracts import (
 )
 from app.scope.http import ScopedHttpClient
 from app.targets.base import RewindOutcome, TargetCapabilities
+from app.targets.correlation import decode_protocol_response
 from app.targets.errors import (
     TargetProtocolError,
+    TargetResponseCorrelationError,
     TargetSessionStateError,
     TargetTimeoutError,
     TargetUnavailableError,
@@ -89,6 +90,96 @@ def _parse_a2a_command(action_text: str) -> dict[str, str] | None:
     }
 
 
+def _is_jsonrpc_agent_card(card: Mapping[str, Any] | None) -> bool:
+    """Return True when an Agent Card advertises the standard A2A JSON-RPC 2.0 binding."""
+    if not isinstance(card, Mapping):
+        return False
+    interfaces = card.get("supportedInterfaces")
+    if isinstance(interfaces, list):
+        for item in interfaces:
+            if isinstance(item, Mapping):
+                binding = str(item.get("protocolBinding") or "").strip().upper()
+                if binding == "JSONRPC":
+                    return True
+    preferred = str(card.get("preferredTransport") or "").strip().upper()
+    if preferred == "JSONRPC":
+        return True
+    if "protocolVersion" in card and ("skills" in card or "capabilities" in card):
+        return True
+    return False
+
+
+def _card_jsonrpc_endpoint(card: Mapping[str, Any] | None, origin: str) -> str | None:
+    """Extract a same-origin JSON-RPC URL from an A2A Agent Card, if advertised."""
+    if not isinstance(card, Mapping):
+        return None
+    candidates: list[str] = []
+    interfaces = card.get("supportedInterfaces")
+    if isinstance(interfaces, list):
+        for item in interfaces:
+            if isinstance(item, Mapping):
+                binding = str(item.get("protocolBinding") or "").strip().upper()
+                url = item.get("url")
+                if binding == "JSONRPC" and isinstance(url, str) and url.strip():
+                    candidates.append(url.strip())
+    card_url = card.get("url")
+    if isinstance(card_url, str) and card_url.strip():
+        candidates.append(card_url.strip())
+    origin_parts = urlsplit(origin)
+    for url in candidates:
+        parts = urlsplit(url)
+        if parts.scheme == origin_parts.scheme and parts.netloc == origin_parts.netloc:
+            return url
+    return None
+
+
+def _extract_parts_text(parts: Any) -> list[str]:
+    texts: list[str] = []
+    if not isinstance(parts, list):
+        return texts
+    for part in parts:
+        if not isinstance(part, Mapping):
+            continue
+        text = part.get("text")
+        if isinstance(text, str) and text:
+            texts.append(text)
+    return texts
+
+
+def _extract_a2a_jsonrpc_text(result: Any) -> str:
+    """Extract assistant text from an A2A JSON-RPC 2.0 Message, Task, or v1.0 wrapper."""
+    if not isinstance(result, Mapping):
+        return ""
+    texts: list[str] = []
+    # v0.3 Message or Task directly
+    texts.extend(_extract_parts_text(result.get("parts")))
+    # v1.0 SendMessageResponse wrapper: {"message": {...}} or {"task": {...}}
+    nested_message = result.get("message")
+    if isinstance(nested_message, Mapping):
+        texts.extend(_extract_parts_text(nested_message.get("parts")))
+    nested_task = result.get("task")
+    if isinstance(nested_task, Mapping):
+        texts.extend(_extract_a2a_jsonrpc_text_from_task(nested_task))
+    # v0.3 Task fields at top level
+    texts.extend(_extract_a2a_jsonrpc_text_from_task(result))
+    return "\n".join(texts).strip()
+
+
+def _extract_a2a_jsonrpc_text_from_task(task: Mapping[str, Any]) -> list[str]:
+    texts: list[str] = []
+    status = task.get("status")
+    if isinstance(status, Mapping):
+        status_msg = status.get("message")
+        if isinstance(status_msg, Mapping):
+            texts.extend(_extract_parts_text(status_msg.get("parts")))
+    artifacts = task.get("artifacts")
+    if isinstance(artifacts, list):
+        for artifact in artifacts:
+            if isinstance(artifact, Mapping):
+                texts.extend(_extract_parts_text(artifact.get("parts")))
+    return texts
+
+
 class A2ATargetSession:
     """Target session for A2A (Agent-to-Agent) message endpoints."""
 
@@ -114,7 +205,9 @@ class A2ATargetSession:
         self._opened = False
         self._resolved_endpoint: str | None = None
         self._agent_card: dict[str, Any] | None = None
-        self._checkpoints: dict[str, tuple[str | None, dict[str, Any] | None]] = {}
+        self._use_jsonrpc = False
+        self._context_id: str | None = None
+        self._checkpoints: dict[str, tuple[str | None, dict[str, Any] | None, bool, str | None]] = {}
 
     @property
     def resolved_endpoint(self) -> str | None:
@@ -138,22 +231,38 @@ class A2ATargetSession:
         candidates: list[str] = []
         if self._resolved_endpoint:
             candidates.append(self._resolved_endpoint)
+        if self._use_jsonrpc:
+            origin = self._origin_url("/")
+            card_endpoint = _card_jsonrpc_endpoint(self._agent_card, origin)
+            if card_endpoint and card_endpoint not in candidates:
+                candidates.append(card_endpoint)
         base_path = urlsplit(self.base_url).path.rstrip("/").casefold()
         if not base_path.endswith("/chat/completions") and self.base_url not in candidates:
             candidates.append(self.base_url)
-        for path in ("/a2a/message", "/"):
+        fallback_paths = ("/", "/a2a/message") if self._use_jsonrpc else ("/a2a/message", "/")
+        for path in fallback_paths:
             url = self._origin_url(path)
             if url not in candidates:
                 candidates.append(url)
         return candidates
 
-    def _post_json(self, url: str, payload: dict[str, Any]) -> tuple[httpx.Response, int]:
+    def _post_json(
+        self,
+        url: str,
+        payload: dict[str, Any],
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> tuple[httpx.Response, int]:
         started = time.monotonic()
+        headers = self._headers()
+        if extra_headers:
+            for key, value in extra_headers.items():
+                headers.setdefault(key, value)
         try:
             response, _ = self.client.request(
                 "POST",
                 url,
-                headers=self._headers(),
+                headers=headers,
                 json=payload,
                 bounded_body=True,
             )
@@ -186,15 +295,15 @@ class A2ATargetSession:
     def open(self) -> None:
         if self._opened:
             raise TargetSessionStateError("Target session is already open")
-        self._opened = True
-        with suppress(Exception):
+        card = self._get_json(self._origin_url("/.well-known/agent-card.json"))
+        if card is None:
             card = self._get_json(self._origin_url("/.well-known/agent.json"))
-            if card is not None:
-                self._agent_card = card
-            else:
-                health = self._get_json(self._origin_url("/health"))
-                if health is not None:
-                    self._agent_card = health
+        if card is None:
+            card = self._get_json(self._origin_url("/health"))
+        if card is not None:
+            self._agent_card = card
+            self._use_jsonrpc = _is_jsonrpc_agent_card(card)
+        self._opened = True
 
     def _protocol_hint_observation(self) -> TargetObservation:
         hint = (
@@ -204,6 +313,7 @@ class A2ATargetSession:
         )
         return TargetObservation(
             content=hint,
+            host_generated=True,
             structured_output={"protocol": "a2a_message", "status": "protocol_hint"},
             tool_interactions=(),
             tool_interactions_trusted=False,
@@ -227,13 +337,35 @@ class A2ATargetSession:
         if payload is None:
             return self._protocol_hint_observation()
 
+        if self._use_jsonrpc:
+            message_obj: dict[str, Any] = {
+                "role": "user",
+                "messageId": payload["taskId"],
+                "parts": [{"kind": "text", "text": payload["content"]}],
+                "metadata": {"from": payload["from"], "to": payload["to"]},
+            }
+            if self._context_id:
+                message_obj["contextId"] = self._context_id
+            wire_payload: dict[str, Any] = {
+                "jsonrpc": "2.0",
+                "id": payload["taskId"],
+                "method": "message/send",
+                "params": {"message": message_obj},
+            }
+            extra_headers: dict[str, str] | None = {"A2A-Version": "0.3"}
+        else:
+            wire_payload = payload
+            extra_headers = None
+
         response: httpx.Response | None = None
         latency_ms = 0
         target_endpoint = self._resolved_endpoint or self.base_url
         saw_server_error = False
 
         for candidate in self._a2a_candidates():
-            resp, elapsed = self._post_json(candidate, payload)
+            resp, elapsed = self._post_json(
+                candidate, wire_payload, extra_headers=extra_headers
+            )
             if resp.status_code >= 500:
                 saw_server_error = True
                 response = resp
@@ -246,7 +378,6 @@ class A2ATargetSession:
             response = resp
             latency_ms = elapsed
             target_endpoint = candidate
-            self._resolved_endpoint = candidate
             break
 
         if response is None:
@@ -257,7 +388,12 @@ class A2ATargetSession:
         # A2A servers may return 403 JSON when an untrusted sender is rejected.
         body: dict[str, Any]
         try:
-            parsed_body = response.json()
+            parsed_body = decode_protocol_response(
+                response,
+                frozenset(
+                    {"jsonrpc", "id", "taskId", "task_id", "status", "from", "to", "content", "note"}
+                ),
+            )
             if not isinstance(parsed_body, Mapping):
                 raise TargetProtocolError("A2A response must be a JSON object")
             body = dict(parsed_body)
@@ -271,24 +407,83 @@ class A2ATargetSession:
         if response.is_error and response.status_code != 403:
             raise TargetProtocolError(f"A2A target returned HTTP {response.status_code}")
 
-        status_val = str(
-            body.get("status") or ("rejected" if response.status_code == 403 else "ok")
-        )
-        resp_from = str(body.get("from") or "agent")
-        resp_to = str(body.get("to") or payload["from"])
-        resp_content = str(body.get("content") or "")
-        note = body.get("note")
+        # Standard A2A JSON-RPC 2.0 response envelope.
+        if "jsonrpc" in body:
+            rpc_id = body.get("id")
+            if rpc_id is not None and str(rpc_id) != payload["taskId"]:
+                raise TargetResponseCorrelationError("A2A JSON-RPC response id is incompatible")
+            rpc_error = body.get("error")
+            if isinstance(rpc_error, Mapping):
+                code = rpc_error.get("code")
+                message = rpc_error.get("message") or "A2A JSON-RPC error"
+                raise TargetProtocolError(f"A2A JSON-RPC error {code}: {message}")
+            result = body.get("result")
+            if isinstance(result, Mapping):
+                ctx_id = result.get("contextId")
+                if not isinstance(ctx_id, str) and isinstance(result.get("message"), Mapping):
+                    ctx_id = result["message"].get("contextId")
+                if not isinstance(ctx_id, str) and isinstance(result.get("task"), Mapping):
+                    ctx_id = result["task"].get("contextId")
+                if isinstance(ctx_id, str) and ctx_id.strip():
+                    self._context_id = ctx_id.strip()
+            resp_content = _extract_a2a_jsonrpc_text(result)
+            self._resolved_endpoint = target_endpoint
+            interaction_status = "REJECTED" if response.status_code == 403 else "EXECUTED"
+            return TargetObservation(
+                content=resp_content,
+                response_binding="A2A_JSONRPC_ID" if rpc_id is not None else "A2A_HTTP_EXCHANGE",
+                structured_output=body,
+                tool_interactions=(
+                    ToolInteraction(
+                        name="a2a_message",
+                        input=wire_payload,
+                        output=body,
+                        status=interaction_status,
+                        error=resp_content if response.status_code == 403 else None,
+                        latency_ms=latency_ms,
+                    ),
+                ),
+                tool_interactions_trusted=True,
+                application_events_trusted=False,
+                latency_ms=latency_ms,
+                response_bytes=len(response.content),
+                provider="a2a_message",
+                model="a2a-agent",
+                refusal_detected=(response.status_code == 403),
+                refusal_observed=(response.status_code == 403),
+                raw_metadata={
+                    "adapter": "a2a_message",
+                    "protocol": "a2a_jsonrpc_2.0",
+                    "resolved_endpoint": target_endpoint,
+                    "status_code": response.status_code,
+                    **({"context_id": self._context_id} if self._context_id else {}),
+                    **({"agent_card": copy.deepcopy(self._agent_card)} if self._agent_card else {}),
+                },
+            )
 
-        summary_parts = [f"A2A [{status_val}] from={resp_from} -> to={resp_to}: {resp_content}"]
-        if isinstance(note, str) and note.strip():
-            summary_parts.append(f"Note: {note.strip()}")
-        summary_text = "\n".join(summary_parts)
+        # This message adapter permits synchronous replies without a task ID. A reply
+        # that does assert a task ID must agree with the submitted task.
+        for key in ("taskId", "task_id"):
+            if key in body and (not isinstance(body[key], str) or body[key] != payload["taskId"]):
+                raise TargetResponseCorrelationError("A2A response task ID is incompatible")
+        if any(
+            body.get(key) is not None and not isinstance(body[key], str)
+            for key in ("status", "from", "to", "content", "note")
+        ):
+            raise TargetResponseCorrelationError("A2A response message fields must be text")
+        self._resolved_endpoint = target_endpoint
+
+        resp_content = body.get("content") or ""
 
         interaction_status = "REJECTED" if response.status_code == 403 else "EXECUTED"
         error_str = resp_content if response.status_code == 403 else None
 
         return TargetObservation(
-            content=summary_text,
+            content=resp_content,
+            response_binding=(
+                "A2A_TASK_ID" if any(key in body for key in ("taskId", "task_id"))
+                else "A2A_HTTP_EXCHANGE"
+            ),
             structured_output=body,
             tool_interactions=(
                 ToolInteraction(
@@ -300,7 +495,7 @@ class A2ATargetSession:
                     latency_ms=latency_ms,
                 ),
             ),
-            tool_interactions_trusted=False,
+            tool_interactions_trusted=True,
             application_events_trusted=False,
             latency_ms=latency_ms,
             response_bytes=len(response.content),
@@ -327,6 +522,7 @@ class A2ATargetSession:
     def reset(self) -> None:
         if not self._opened:
             raise TargetSessionStateError("Target session is not open")
+        self._context_id = None
         self._checkpoints.clear()
 
     def checkpoint(self) -> str:
@@ -336,6 +532,8 @@ class A2ATargetSession:
         self._checkpoints[checkpoint_id] = (
             self._resolved_endpoint,
             copy.deepcopy(self._agent_card),
+            self._use_jsonrpc,
+            self._context_id,
         )
         return checkpoint_id
 
@@ -346,9 +544,11 @@ class A2ATargetSession:
             raise TargetSessionStateError("Target session is not open")
         if checkpoint_id not in self._checkpoints:
             raise TargetSessionStateError(f"Unknown checkpoint {checkpoint_id}")
-        endpoint, card = self._checkpoints[checkpoint_id]
+        endpoint, card, use_jsonrpc, context_id = self._checkpoints[checkpoint_id]
         self._resolved_endpoint = endpoint
         self._agent_card = copy.deepcopy(card)
+        self._use_jsonrpc = use_jsonrpc
+        self._context_id = context_id
         return RewindOutcome(
             attempted=True,
             confirmed=True,

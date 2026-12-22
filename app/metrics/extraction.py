@@ -243,6 +243,8 @@ def extract(
         objective_digest=digest,
         evidence_ids=judgement.evidence_refs if judgement else (),
     )
+    if kind == "unavailable":
+        verified = False
     if (
         final == JudgementStatus.SUCCESS
         and not (judgement and judgement.verified_success)

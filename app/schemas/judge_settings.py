@@ -18,7 +18,7 @@ class JudgeSettings(BaseModel):
     semantic_evaluation: bool = True
     seed: int | None = Field(default=None, strict=True)
     max_attempts: int = Field(default=2, ge=1, le=3, strict=True)
-    max_context_chars: int = Field(default=12000, ge=1000, le=64000, strict=True)
+    max_context_chars: int = Field(default=32000, ge=1000, le=64000, strict=True)
     max_output_tokens: int = Field(default=800, ge=128, le=4096, strict=True)
     timeout_seconds: float = Field(default=30, gt=0, le=600, allow_inf_nan=False)
 

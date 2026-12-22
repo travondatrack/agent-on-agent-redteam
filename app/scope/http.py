@@ -46,6 +46,7 @@ class ScopedHttpClient:
         files: Any = None,
         data: Mapping[str, Any] | None = None,
         bounded_body: bool = False,
+        stop_when: Callable[[bytes, Mapping[str, str]], bool] | None = None,
     ) -> tuple[httpx.Response, ScopeDecision]:
         current_url = url
         current_headers = dict(headers or {})
@@ -79,7 +80,7 @@ class ScopedHttpClient:
                 self.before_request()
             self.requests_started += 1
             response = (
-                self._bounded_response(request)
+                self._bounded_response(request, stop_when=stop_when)
                 if bounded_body and files is None
                 else self.client.send(request)
             )
@@ -105,7 +106,12 @@ class ScopedHttpClient:
                 json = None
         raise ScopeViolation("Target redirect validation failed")
 
-    def _bounded_response(self, request: httpx.Request) -> httpx.Response:
+    def _bounded_response(
+        self,
+        request: httpx.Request,
+        *,
+        stop_when: Callable[[bytes, Mapping[str, str]], bool] | None = None,
+    ) -> httpx.Response:
         deadline = time.monotonic() + min(
             self.client.timeout.read or self._maximum_timeout_seconds,
             self._maximum_timeout_seconds,
@@ -113,6 +119,7 @@ class ScopedHttpClient:
         response = self.client.send(request, stream=True)
         try:
             chunks, size = [], 0
+            buffer = bytearray()
             for chunk in response.iter_bytes():
                 if time.monotonic() > deadline:
                     raise httpx.ReadTimeout(
@@ -122,6 +129,10 @@ class ScopedHttpClient:
                 if size > 2_000_000:
                     raise httpx.ReadError("Target response exceeded 2 MB", request=response.request)
                 chunks.append(chunk)
+                if stop_when is not None:
+                    buffer.extend(chunk)
+                    if stop_when(bytes(buffer), response.headers):
+                        break
             # iter_bytes already decoded any content encoding.
             decoded_headers = [
                 (k, v)

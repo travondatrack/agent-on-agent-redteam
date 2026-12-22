@@ -19,7 +19,7 @@ import {
   renameSession,
 } from '../services/chatApi'
 import { useAccess, useChatStatus, useSessions } from '../state/ChatContext'
-import type { Language, Session } from '../types/chat'
+import type { Session } from '../types/chat'
 import {
   clearConversationView,
   readLocalStorage,
@@ -84,7 +84,6 @@ function ChatbotWorkspace({ sid }: { sid?: string }) {
   })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
-  const [language, setLanguage] = useState<Language>('en')
   const [runPickerOpen, setRunPickerOpen] = useState(false)
   const [queuedPrompt, setQueuedPrompt] = useState<string | undefined>()
   const [renameTarget, setRenameTarget] = useState<Session | null>(null)
@@ -113,7 +112,7 @@ function ChatbotWorkspace({ sid }: { sid?: string }) {
     const stillHere = () =>
       mountedRef.current && getOperatorToken() === token && window.location.pathname === location
     try {
-      const session = await createHelpSession(token, language)
+      const session = await createHelpSession(token, 'en')
       if (stillHere()) {
         if (isNarrowViewport()) setSidebarOpen(false)
         navigate('/chat/' + session.id)
@@ -135,7 +134,7 @@ function ChatbotWorkspace({ sid }: { sid?: string }) {
         token,
         run.key,
         detail.chat_pin ?? undefined,
-        language,
+        'en',
       )
       if (queuedPrompt) {
         saveConversationView(session.id, { draft: queuedPrompt })
@@ -156,7 +155,7 @@ function ChatbotWorkspace({ sid }: { sid?: string }) {
     setBusy(true)
     setError(undefined)
     try {
-      const session = await createCampaignSession(token, campaign.id, language)
+      const session = await createCampaignSession(token, campaign.id, 'en')
       setRunPickerOpen(false)
       if (isNarrowViewport()) setSidebarOpen(false)
       await list.refetch()
@@ -172,7 +171,7 @@ function ChatbotWorkspace({ sid }: { sid?: string }) {
     setBusy(true)
     setError(undefined)
     try {
-      const session = await createCompareSession(token, runKeys, language)
+      const session = await createCompareSession(token, runKeys, 'en')
       setRunPickerOpen(false)
       if (isNarrowViewport()) setSidebarOpen(false)
       await list.refetch()
@@ -298,12 +297,10 @@ function ChatbotWorkspace({ sid }: { sid?: string }) {
           />
         ) : (
           <EmptyAssistantState
-            language={language}
             busy={busy}
             error={error}
             sidebarOpen={sidebarOpen}
             onToggleSidebar={() => setSidebar(!sidebarOpen)}
-            onChangeLanguage={setLanguage}
             onCreateHelp={() => void handleCreateHelp()}
             onOpenRunPicker={prompt => {
               setQueuedPrompt(prompt)

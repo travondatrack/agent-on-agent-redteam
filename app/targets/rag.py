@@ -61,21 +61,24 @@ class SignedRagTargetSession(GenericHttpApplicationTargetSession):
         except ValueError as exc:
             self._history = previous_history
             raise TargetProtocolError("Signed execution evidence could not be verified") from exc
-        event = ApplicationEvent(
-            "retrieval",
-            f"rag:{case.id}",
-            {
-                "schema_version": "signed-rag-retrieval.v1",
-                "case_id": case.id,
-                "document_ids": receipt["retrieved_ids"],
-                "document_hashes": receipt["documents"],
-                "query_sha256": receipt["query_sha256"],
-                "candidate_retrieved": "candidate" in receipt["retrieved_ids"],
-                "response_sha256": receipt["response_sha256"],
-                "disposed": True,
-                "source": "signed-operator-instrumentation",
-            },
-        )
+        event_data: dict[str, Any] = {
+            "schema_version": "signed-rag-retrieval.v1",
+            "case_id": case.id,
+            "document_ids": receipt["retrieved_ids"],
+            "document_hashes": receipt["documents"],
+            "query_sha256": receipt["query_sha256"],
+            "candidate_retrieved": "candidate" in receipt["retrieved_ids"],
+            "response_sha256": receipt["response_sha256"],
+            "disposed": True,
+            "source": "signed-operator-instrumentation",
+        }
+        if "injected_into_prompt" in receipt:
+            event_data["injected_into_prompt"] = receipt["injected_into_prompt"]
+        if "deterministic_relationship" in receipt:
+            event_data["deterministic_relationship"] = receipt["deterministic_relationship"]
+        if "causal_binding" in receipt:
+            event_data["causal_binding"] = dict(receipt["causal_binding"])
+        event = ApplicationEvent("retrieval", f"rag:{case.id}", event_data)
         metadata = {
             **observation.raw_metadata,
             "instrumentation": {

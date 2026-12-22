@@ -59,6 +59,16 @@ class TargetSessionRegistry:
                 resolved_upload = urljoin(target.base_url, upload_ep)
                 if resolved_upload not in effective_allowed_urls:
                     effective_allowed_urls = (*effective_allowed_urls, resolved_upload)
+            adapter_name = str(target.config.get("adapter") or "").strip().casefold()
+            if adapter_name in {"a2a_message", "a2a-message", "a2a"} and target.base_url:
+                for discovery_path in (
+                    "/.well-known/agent-card.json",
+                    "/.well-known/agent.json",
+                    "/health",
+                ):
+                    resolved_discovery = urljoin(target.base_url, discovery_path)
+                    if resolved_discovery not in effective_allowed_urls:
+                        effective_allowed_urls = (*effective_allowed_urls, resolved_discovery)
         return builder(
             target=target,
             scope_policy=scope_policy,

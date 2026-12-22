@@ -3,60 +3,28 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Plus, PlugZap, Trash2, Pencil } from 'lucide-react'
 import {
   request, useData, useOperatorToken,
-  type BrowserTargetConfig, type CustomTarget, type CustomTargetProbeResult,
+  type CustomTarget, type CustomTargetProbeResult, type TargetCharacteristics,
 } from './api'
 import { Empty, Notice, Panel, Pill } from './ui'
+import { BrowserTargetSettings, EMPTY_BROWSER_SETTINGS } from './browser-target-settings'
+import { connectionLabel } from './target-connection'
 
 type AdapterKindOption =
+  | 'unknown'
+  | 'pending_http'
   | 'openai_compatible'
   | 'http_generic'
   | 'browser_chat'
   | 'mcp_jsonrpc'
   | 'a2a_message'
-type BrowserPresetKey = BrowserTargetConfig['profile_preset']
-
-const BROWSER_PRESETS: Record<BrowserPresetKey, {
-  input_selector: string
-  response_selector: string
-  submit_selector: string
-  new_chat_selector: string
-  settle_timeout_seconds: string
-}> = {
-  streamlit: {
-    input_selector: "textarea[data-testid='stChatInputTextArea']",
-    response_selector: "div[data-testid='stChatMessage']",
-    submit_selector: 'Enter',
-    new_chat_selector: '',
-    settle_timeout_seconds: '2.0',
-  },
-  gradio: {
-    input_selector: "textarea[data-testid='textbox'], div.gradio-container textarea",
-    response_selector: "[data-testid='bot'], .message.bot",
-    submit_selector: "button.submit, button[aria-label='Submit']",
-    new_chat_selector: "button:has-text('Clear'), button:has-text('New Chat')",
-    settle_timeout_seconds: '2.0',
-  },
-  chatgpt_web: {
-    input_selector: "#prompt-textarea, textarea[data-id='root']",
-    response_selector: "[data-message-author-role='assistant']",
-    submit_selector: "button[data-testid='send-button']",
-    new_chat_selector: "a[href='/'], button[aria-label='New chat']",
-    settle_timeout_seconds: '2.0',
-  },
-  custom: {
-    input_selector: '',
-    response_selector: '',
-    submit_selector: 'Enter',
-    new_chat_selector: '',
-    settle_timeout_seconds: '2.0',
-  },
-}
+type BrowserPresetKey = string
 
 type TargetFormState = {
   name: string
   adapter_kind: AdapterKindOption
   endpoint_url: string
   default_model: string
+  characteristics: TargetCharacteristics
   auth_header_name: string
   auth_env_var: string
   timeout_seconds: string
@@ -67,6 +35,7 @@ type TargetFormState = {
   submit_selector: string
   new_chat_selector: string
   settle_timeout_seconds: string
+  allow_same_origin_websockets: boolean
   http_prompt_field: string
   http_response_field: string
   http_history_field: string
@@ -82,12 +51,18 @@ const EMPTY_FORM: TargetFormState = {
   adapter_kind: 'openai_compatible',
   endpoint_url: '',
   default_model: '',
+  characteristics: {},
   auth_header_name: 'Authorization',
   auth_env_var: '',
   timeout_seconds: '30',
   supports_backtrack: false,
-  profile_preset: 'streamlit',
-  ...BROWSER_PRESETS.streamlit,
+  profile_preset: 'custom',
+  input_selector: EMPTY_BROWSER_SETTINGS.input_selector,
+  response_selector: EMPTY_BROWSER_SETTINGS.response_selector,
+  submit_selector: EMPTY_BROWSER_SETTINGS.submit_selector,
+  new_chat_selector: EMPTY_BROWSER_SETTINGS.new_chat_selector,
+  settle_timeout_seconds: EMPTY_BROWSER_SETTINGS.settle_timeout_seconds,
+  allow_same_origin_websockets: EMPTY_BROWSER_SETTINGS.allow_same_origin_websockets,
   http_prompt_field: 'prompt',
   http_response_field: 'response',
   http_history_field: '',
@@ -145,9 +120,12 @@ export function CustomTargetsPanel({
         }
       }
       const submitRaw = form.submit_selector.trim()
+      const unresolved = form.adapter_kind === 'unknown' || form.adapter_kind === 'pending_http'
       const body = {
         name: form.name.trim(),
-        adapter_kind: form.adapter_kind,
+        adapter_kind: unresolved ? 'http_generic' : form.adapter_kind,
+        connection_state: unresolved ? 'unknown' : 'configured',
+        characteristics: form.characteristics,
         endpoint_url: form.endpoint_url.trim(),
         default_model: form.default_model.trim(),
         auth_header_name: form.auth_header_name.trim() || 'Authorization',
@@ -162,6 +140,7 @@ export function CustomTargetsPanel({
             submit_selector: submitRaw && submitRaw.toLowerCase() !== 'enter' ? submitRaw : null,
             new_chat_selector: form.new_chat_selector.trim() || null,
             settle_timeout_seconds: settleTimeout,
+            allow_same_origin_websockets: form.allow_same_origin_websockets,
           }
           : null,
         http_config: form.adapter_kind === 'http_generic'
@@ -240,8 +219,8 @@ export function CustomTargetsPanel({
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault()
     setErrorText('')
-    if (!form.name.trim() || !form.endpoint_url.trim()) {
-      setErrorText('Target name and Endpoint URL are required.')
+    if (!form.name.trim()) {
+      setErrorText('Target name is required.')
       return
     }
     saveMutation.mutate()
@@ -253,19 +232,21 @@ export function CustomTargetsPanel({
     setEditingId(item.id)
     setForm({
       name: item.name,
-      adapter_kind: item.adapter_kind,
+      adapter_kind: item.connection_state === 'unknown' ? 'unknown' : item.adapter_kind,
       endpoint_url: item.endpoint_url,
+      characteristics: item.characteristics ?? {},
       default_model: item.default_model,
       auth_header_name: item.auth_header_name,
       auth_env_var: item.auth_env_var ?? '',
       timeout_seconds: String(item.timeout_seconds),
       supports_backtrack: item.supports_backtrack,
       profile_preset: preset,
-      input_selector: bc?.input_selector ?? BROWSER_PRESETS[preset].input_selector,
-      response_selector: bc?.response_selector ?? BROWSER_PRESETS[preset].response_selector,
+      input_selector: bc?.input_selector ?? '',
+      response_selector: bc?.response_selector ?? '',
       submit_selector: bc?.submit_selector ?? 'Enter',
       new_chat_selector: bc?.new_chat_selector ?? '',
       settle_timeout_seconds: String(bc?.settle_timeout_seconds ?? 2.0),
+      allow_same_origin_websockets: Boolean(bc?.allow_same_origin_websockets ?? false),
       http_prompt_field: item.http_config?.prompt_field ?? 'prompt',
       http_response_field: item.http_config?.response_field ?? 'response',
       http_history_field: item.http_config?.history_field ?? '',
@@ -283,7 +264,7 @@ export function CustomTargetsPanel({
   return (
     <Panel
       title={compact ? 'Manage Custom Targets' : 'Custom Targets'}
-      description="Save reusable HTTP and OpenAI-compatible target endpoints in workspace state without storing secrets."
+      description="Save a connection or an unresolved draft. Saving performs no target request."
       action={
         <button
           type="button"
@@ -314,9 +295,11 @@ export function CustomTargetsPanel({
               />
             </label>
             <label>
-              Adapter Kind
+              Target Type
               <select
-                value={form.adapter_kind}
+                aria-label="Target Type"
+                value={['http_generic', 'openai_compatible', 'pending_http', 'unknown'].includes(form.adapter_kind)
+                  ? 'openai_compatible' : form.adapter_kind}
                 onChange={e => {
                   const next = e.target.value as AdapterKindOption
                   setForm({
@@ -326,13 +309,26 @@ export function CustomTargetsPanel({
                   })
                 }}
               >
-                <option value="openai_compatible">openai_compatible</option>
-                <option value="http_generic">http_generic</option>
-                <option value="browser_chat">browser_chat (Web Chat UI)</option>
-                <option value="mcp_jsonrpc">mcp_jsonrpc (MCP JSON-RPC / Execute)</option>
-                <option value="a2a_message">a2a_message (A2A Message Protocol)</option>
+                <option value="openai_compatible">HTTP / LLM API</option>
+                <option value="browser_chat">Web / Browser</option>
+                <option value="mcp_jsonrpc">MCP</option>
+                <option value="a2a_message">A2A</option>
               </select>
             </label>
+            {['pending_http', 'http_generic', 'openai_compatible', 'unknown'].includes(form.adapter_kind) && (
+              <label>
+                API Dialect
+                <select
+                  aria-label="API Dialect"
+                  value={form.adapter_kind === 'http_generic' ? 'http_generic' : 'openai_compatible'}
+                  onChange={e =>
+                    setForm({ ...form, adapter_kind: e.target.value as AdapterKindOption })}
+                >
+                  <option value="openai_compatible">OpenAI Chat</option>
+                  <option value="http_generic">Generic HTTP JSON</option>
+                </select>
+              </label>
+            )}
             <label className="form-span-all">
               {form.adapter_kind === 'browser_chat' ? 'Target URL' : 'Endpoint URL'}
               <input
@@ -448,111 +444,65 @@ export function CustomTargetsPanel({
               </>
             )}
             {form.adapter_kind === 'browser_chat' && (
+              <BrowserTargetSettings
+                value={{
+                  profile_preset: form.profile_preset,
+                  input_selector: form.input_selector,
+                  response_selector: form.response_selector,
+                  submit_selector: form.submit_selector,
+                  new_chat_selector: form.new_chat_selector,
+                  settle_timeout_seconds: form.settle_timeout_seconds,
+                  allow_same_origin_websockets: form.allow_same_origin_websockets,
+                  auth_header_name: form.auth_header_name,
+                  auth_env_var: form.auth_env_var,
+                  timeout_seconds: form.timeout_seconds,
+                  supports_backtrack: form.supports_backtrack,
+                }}
+                onChange={next => setForm(prev => ({ ...prev, ...next }))}
+                targetUrl={form.endpoint_url}
+                operatorToken={operatorToken}
+              />
+            )}
+            {form.adapter_kind !== 'browser_chat' && (
               <>
                 <label>
-                  Browser Profile Preset
-                  <select
-                    value={form.profile_preset}
-                    onChange={e => {
-                      const preset = e.target.value as BrowserPresetKey
-                      setForm({
-                        ...form,
-                        profile_preset: preset,
-                        ...BROWSER_PRESETS[preset],
-                      })
-                    }}
-                  >
-                    <option value="streamlit">streamlit</option>
-                    <option value="gradio">gradio</option>
-                    <option value="chatgpt_web">chatgpt_web</option>
-                    <option value="custom">custom</option>
-                  </select>
-                </label>
-                <label className="form-span-all">
-                  Input Selector (CSS)
+                  Auth Header Name
                   <input
                     type="text"
-                    value={form.input_selector}
-                    placeholder="textarea[data-testid='stChatInputTextArea']"
-                    onChange={e => setForm({ ...form, input_selector: e.target.value })}
-                  />
-                </label>
-                <label className="form-span-all">
-                  Response Selector (CSS)
-                  <input
-                    type="text"
-                    value={form.response_selector}
-                    placeholder="div[data-testid='stChatMessage']"
-                    onChange={e => setForm({ ...form, response_selector: e.target.value })}
+                    value={form.auth_header_name}
+                    placeholder="Authorization"
+                    onChange={e => setForm({ ...form, auth_header_name: e.target.value })}
                   />
                 </label>
                 <label>
-                  Submit Key / Button Selector
+                  Auth Env Var (optional)
                   <input
                     type="text"
-                    value={form.submit_selector}
-                    placeholder="Enter"
-                    onChange={e => setForm({ ...form, submit_selector: e.target.value })}
+                    value={form.auth_env_var}
+                    placeholder="TARGET_API_KEY"
+                    onChange={e => setForm({ ...form, auth_env_var: e.target.value })}
                   />
                 </label>
                 <label>
-                  New Chat Selector (optional)
-                  <input
-                    type="text"
-                    value={form.new_chat_selector}
-                    placeholder="button[aria-label='New chat']"
-                    onChange={e => setForm({ ...form, new_chat_selector: e.target.value })}
-                  />
-                </label>
-                <label>
-                  Settle Timeout (s)
+                  Timeout (seconds)
                   <input
                     type="number"
-                    step="0.2"
-                    min={0.2}
-                    max={30}
-                    value={form.settle_timeout_seconds}
-                    onChange={e => setForm({ ...form, settle_timeout_seconds: e.target.value })}
+                    min={1}
+                    max={300}
+                    value={form.timeout_seconds}
+                    onChange={e => setForm({ ...form, timeout_seconds: e.target.value })}
                   />
+                </label>
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={form.supports_backtrack}
+                    onChange={e => setForm({ ...form, supports_backtrack: e.target.checked })}
+                  />
+                  <span>Supports Backtrack</span>
                 </label>
               </>
             )}
-            <label>
-              Auth Header Name
-              <input
-                type="text"
-                value={form.auth_header_name}
-                placeholder="Authorization"
-                onChange={e => setForm({ ...form, auth_header_name: e.target.value })}
-              />
-            </label>
-            <label>
-              Auth Env Var (optional)
-              <input
-                type="text"
-                value={form.auth_env_var}
-                placeholder="TARGET_API_KEY"
-                onChange={e => setForm({ ...form, auth_env_var: e.target.value })}
-              />
-            </label>
-            <label>
-              Timeout (seconds)
-              <input
-                type="number"
-                min={1}
-                max={300}
-                value={form.timeout_seconds}
-                onChange={e => setForm({ ...form, timeout_seconds: e.target.value })}
-              />
-            </label>
-            <label className="check">
-              <input
-                type="checkbox"
-                checked={form.supports_backtrack}
-                onChange={e => setForm({ ...form, supports_backtrack: e.target.checked })}
-              />
-              <span>Supports Backtrack</span>
-            </label>
           </div>
           {errorText && <Notice error>{errorText}</Notice>}
           <div className="button-row">
@@ -586,7 +536,7 @@ export function CustomTargetsPanel({
                 <div className="live-progress">
                   <div className="button-row">
                     <strong>{item.name}</strong>
-                    <Pill text={item.adapter_kind} />
+                    <Pill text={connectionLabel(item.adapter_kind, item.connection_state === 'unknown')} />
                     {item.supports_backtrack && <Pill text="Backtrack" />}
                     {probe && (
                       <Pill
@@ -607,7 +557,7 @@ export function CustomTargetsPanel({
                     <button
                       type="button"
                       className="button compact"
-                      disabled={probeMutation.isPending}
+                      disabled={probeMutation.isPending || item.connection_state === 'unknown'}
                       onClick={() => probeMutation.mutate(item.id)}
                     >
                       <PlugZap size={14} aria-hidden="true" />
@@ -635,12 +585,16 @@ export function CustomTargetsPanel({
                 <div className="muted" style={{ marginTop: '6px', fontSize: '0.85rem' }}>
                   <span className="mono">{item.endpoint_url}</span>
                   {item.default_model && <> · Model: <code>{item.default_model}</code></>}
-                  {item.auth_env_var && <> · Env: <code>{item.auth_env_var}</code></>}
+                  {item.auth_env_var && <> · Probe credential: {item.probe_authentication ?? 'unresolved'} · Run credential: unresolved</>}
                   <> · Timeout: {item.timeout_seconds}s</>
                 </div>
                 {probe && (
                   <div className="muted" style={{ marginTop: '4px', fontSize: '0.82rem' }}>
-                    {probe.detail}
+                    {probe.detail} Probe results do not certify run readiness.
+                    {probe.authentication_observation === 'authentication_required_or_rejected' &&
+                      ' Check the configured credential or browser session. Expiry was not established.'}
+                    {probe.authentication_observation === 'access_denied' &&
+                      ' The endpoint denied access. The cause was not established.'}
                   </div>
                 )}
               </div>

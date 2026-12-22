@@ -1,8 +1,7 @@
 from sqlalchemy import JSON
-from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase
 
-json_type = JSON().with_variant(JSONB, "postgresql")
+json_type = JSON()
 
 
 class Base(DeclarativeBase):

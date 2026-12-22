@@ -16,11 +16,12 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.core.errors import ResourceNotFound
+from app.core.errors import InvalidConfiguration, ResourceNotFound
 from app.core.local_store import write_json_atomic
 from app.db.models import Campaign, CampaignRun, Judgement, Message, Scenario, Turn
 from app.db.session import register_sqlite_pragmas
 from app.domain.enums import MessageRole
+from app.domain.objectives import OBJECTIVE_KEY, AcceptedObjective, load_accepted_objective
 from app.metrics.contracts import metric_contract
 from app.services.runs import RunService
 from web.contracts import ArchiveArtifact, OverviewRead, ReportRead, RunDetail, RunRead, SessionRead
@@ -249,6 +250,17 @@ class History:
             return None
 
     @staticmethod
+    def clone_objective(service: RunService, uid: UUID) -> AcceptedObjective | None:
+        campaign = service.get_model(uid).campaign
+        if (campaign.experiment_metadata or {}).get("experiment") is not None:
+            raise InvalidConfiguration("Private objective is unavailable for this record.")
+        packet = campaign.scenario.success_criteria.get(OBJECTIVE_KEY)
+        try:
+            return load_accepted_objective(packet) if packet is not None else None
+        except ValueError as exc:
+            raise InvalidConfiguration("Private objective is unavailable for this record.") from exc
+
+    @staticmethod
     def local_record(service: RunService, uid: UUID, include_turns: bool) -> dict:
         run = service.get(uid).model_dump(mode="json")
         campaign = service.get_model(uid).campaign
@@ -273,6 +285,7 @@ class History:
                 "model": campaign.red_agent_profile.get("model"),
                 "model_profile": campaign.red_agent_profile.get("model_profile"),
                 "generation_mode": red_config.get("generation_mode"),
+                "has_accepted_objective": OBJECTIVE_KEY in campaign.scenario.success_criteria,
                 "accepted_objective_sha256": mapping(
                     campaign.scenario.success_criteria.get("accepted_objective")
                 ).get("sha256"),
@@ -624,6 +637,7 @@ class History:
         extra_runs: list[RunRead] | None = None,
         detail_resolver: Any = None,
         extra_experiment_ids: set[str] | None = None,
+        campaigns_summary: Any = None,
     ) -> OverviewRead:
         runs, warnings = self.catalog()
         if extra_runs:
@@ -764,4 +778,5 @@ class History:
                     unknown_handling="unavailable status remains a separate count",
                 )
             },
+            campaigns_summary=campaigns_summary,
         )

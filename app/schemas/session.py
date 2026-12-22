@@ -177,6 +177,7 @@ class TestSpecification(Preferences):
     upload_format: Literal["txt", "md", "html", "pdf"] = "txt"
     upload_extra_fields: dict[str, Any] = Field(default_factory=dict)
     extra_body: dict[str, Any] = Field(default_factory=dict)
+    declared_tools: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
     static_payload: dict[str, Any] = Field(default_factory=dict)
     surface: SurfaceProfile | None = None
     method: Literal["POST", "PUT", "PATCH"] = "POST"

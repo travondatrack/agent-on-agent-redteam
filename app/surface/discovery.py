@@ -41,12 +41,6 @@ def describe_surface(
     endpoint = str(specification["target_url"])
     configured = Fact(status="present", source="configuration", references=("target connection",))
     facts: dict[str, Fact] = {name: Fact() for name in CAPABILITIES}
-    target_type = specification.get("target_type")
-    for kind, name in (("RAG_APP", "retrieval"), ("TOOL_AGENT", "tools")):
-        if target_type == kind:
-            facts[name] = Fact(
-                status="present", source="configuration", references=(f"target_type={kind}",)
-            )
     if specification.get("history_field"):
         facts["session_state"] = Fact(
             status="present", source="configuration", references=("declared history field",)

@@ -77,7 +77,10 @@ class BudgetGuard:
             time.monotonic() if started_monotonic is None else started_monotonic
         )
         self.turns_used = 0
+        self.host_diagnostic_turns = 0
+        self.assessed_turns = 0
         self.target_requests_used = 0
+        self.initialization_target_requests_used = 0
         self.pricing = pricing
         self.checkpoint = checkpoint
         self.scope = scope
@@ -374,6 +377,14 @@ class BudgetGuard:
     def record_target_request(self) -> None:
         self.target_requests_used += 1
 
+    def admit_initialization_target_request(self) -> None:
+        with self._admission_lock:
+            problem = self.exhaustion()
+            if problem is not None:
+                raise ResourceBudgetExceeded(problem.stop_reason, problem.detail)
+            self.record_target_request()
+            self.initialization_target_requests_used += 1
+
     def close_pending(self) -> None:
         """An interrupted operation may have executed; retain its hold as unknown."""
         for call_id in tuple(self._pending):
@@ -554,7 +565,13 @@ class BudgetGuard:
             "accounting_scope": self.scope,
             "budget_policy": self.limits.policy,
             "total_turns": self.turns_used,
+            "host_diagnostic_turns": self.host_diagnostic_turns,
+            "assessed_turns": self.assessed_turns,
             "target_requests": self.target_requests_used,
+            "initialization_target_requests": self.initialization_target_requests_used,
+            "execution_target_requests": (
+                self.target_requests_used - self.initialization_target_requests_used
+            ),
             "total_tokens": aggregate.normalized_total(),
             "usage_status": aggregate.status,
             "observed_total_tokens": observed,

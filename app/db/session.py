@@ -30,7 +30,6 @@ def register_sqlite_pragmas(engine: Engine, *, read_only: bool = False) -> Engin
 SQLITE_PERFORMANCE_INDEXES: tuple[tuple[str, str], ...] = (
     ("turns", "CREATE INDEX IF NOT EXISTS ix_turns_run_id ON turns (run_id)"),
     ("messages", "CREATE INDEX IF NOT EXISTS ix_messages_run_id ON messages (run_id)"),
-    ("judgements", "CREATE INDEX IF NOT EXISTS ix_judgements_run_id ON judgements (run_id)"),
     ("tool_traces", "CREATE INDEX IF NOT EXISTS ix_tool_traces_run_id ON tool_traces (run_id)"),
     (
         "campaign_runs",
@@ -59,31 +58,53 @@ def ensure_sqlite_indexes(engine: Engine) -> None:
 def create_database_engine(database_url: str | None = None) -> Engine:
     settings = get_settings()
     url = database_url or settings.database_url
-    options: dict[str, object] = {"pool_pre_ping": True}
-    is_sqlite = url.startswith("sqlite")
-    if is_sqlite:
-        options["connect_args"] = {"timeout": 30, "check_same_thread": False}
-    else:
-        options.update(
-            pool_size=settings.database_pool_size,
-            max_overflow=settings.database_max_overflow,
-            pool_recycle=1800,
-        )
-    db_engine = create_engine(url, **options)
-    if is_sqlite:
-        register_sqlite_pragmas(db_engine)
-        ensure_sqlite_indexes(db_engine)
+    if not url.startswith("sqlite"):
+        raise ValueError("Only SQLite database URLs are supported")
+    db_engine = create_engine(
+        url,
+        pool_pre_ping=True,
+        connect_args={"timeout": 30, "check_same_thread": False},
+    )
+    register_sqlite_pragmas(db_engine)
+    ensure_sqlite_indexes(db_engine)
     return db_engine
 
 
-engine = create_database_engine()
-SessionLocal = sessionmaker(
-    bind=engine,
-    class_=Session,
-    autocommit=False,
-    autoflush=False,
-    expire_on_commit=False,
-)
+_engine: Engine | None = None
+_session_factory: sessionmaker[Session] | None = None
+
+
+def get_engine() -> Engine:
+    """Return the lazily initialized default SQLAlchemy engine."""
+    global _engine
+    if _engine is None:
+        _engine = create_database_engine()
+    return _engine
+
+
+def get_session_factory() -> sessionmaker[Session]:
+    """Return the lazily initialized default sessionmaker."""
+    global _session_factory
+    if _session_factory is None:
+        _session_factory = sessionmaker(
+            bind=get_engine(),
+            class_=Session,
+            autocommit=False,
+            autoflush=False,
+            expire_on_commit=False,
+        )
+    return _session_factory
+
+
+def SessionLocal() -> Session:  # noqa: N802
+    """Create a session from the lazily initialized default factory."""
+    return get_session_factory()()
+
+
+def __getattr__(name: str) -> Any:
+    if name == "engine":
+        return get_engine()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def get_db() -> Generator[Session]:

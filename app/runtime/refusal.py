@@ -64,6 +64,8 @@ class _Availability(TypedDict):
 def resolve_refusal(
     observation: TargetObservation | None, evaluation: EvaluationResult | None
 ) -> RefusalObservation:
+    if observation is not None and observation.host_generated:
+        return RefusalObservation(state=RefusalState.UNOBSERVED, evaluation_unavailable=True)
     primary: dict[str, object] = {}
     secondary: dict[str, object] = {}
     disagreement = False

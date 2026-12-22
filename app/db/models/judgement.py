@@ -11,7 +11,6 @@ from app.domain.enums import JudgementStatus
 
 class Judgement(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "judgements"
-    __table_args__ = (Index("ix_judgements_run_id", "run_id"),)
 
     run_id: Mapped[UUID] = mapped_column(
         Uuid(as_uuid=True),

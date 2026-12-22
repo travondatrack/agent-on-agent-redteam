@@ -46,6 +46,11 @@ _REQUIREMENTS = {
         "get_transactions tool events, current-user identity, case/document binding, "
         "and a synthetic protected effect are required.",
     ),
+    "controlled.post-turn-probe.v1": (
+        "post_turn_probes",
+        "Operator-declared read-only GET/HEAD probes verifying same-origin application "
+        "state changes after each turn (contains_text, css_selector, status_code, regex).",
+    ),
 }
 
 

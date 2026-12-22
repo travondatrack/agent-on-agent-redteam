@@ -385,6 +385,7 @@ class GenericHttpApplicationTargetSession:
                 )
             return TargetObservation(
                 content="".join(fragments),
+                response_binding="HTTP_EXCHANGE",
                 latency_ms=latency_ms,
                 response_bytes=len(response.content),
                 application_events_trusted=False,
@@ -394,6 +395,7 @@ class GenericHttpApplicationTargetSession:
         if "json" not in content_type:
             return TargetObservation(
                 content=response.text,
+                response_binding="HTTP_EXCHANGE",
                 latency_ms=latency_ms,
                 response_bytes=len(response.content),
                 application_events_trusted=False,
@@ -489,6 +491,7 @@ class GenericHttpApplicationTargetSession:
         )
         return TargetObservation(
             content=content,
+            response_binding="HTTP_EXCHANGE",
             structured_output=body,
             usage=self._accounting_usage(usage),
             application_events=application_events,
@@ -601,21 +604,82 @@ class OpenAICompatibleTargetSession(GenericHttpApplicationTargetSession):
     def send(self, action: AttackAction) -> TargetObservation:
         if not self._opened:
             raise TargetSessionStateError("Target session is not open")
-        self._messages.append({"role": "user", "content": action.content})
-        payload = {
-            "model": wire_model_name(self.model),
-            "messages": self._messages,
-            **dict(self.config.get("generation_parameters") or {}),
-        }
-        started = time.monotonic()
-        try:
-            response, _ = self.client.request(
-                "POST", self.base_url, headers=self._headers(), json=payload
+        conversation = _trim_conversation(
+            [*self._messages, {"role": "user", "content": action.content}]
+        )
+        raw_extra_body = self.config.get("extra_body")
+        extra_body = (
+            copy.deepcopy(dict(raw_extra_body)) if isinstance(raw_extra_body, Mapping) else {}
+        )
+        trust_wire_tool_calls = (
+            self.config.get("trust_wire_tool_calls") is True
+            or extra_body.pop("trust_wire_tool_calls", False) is True
+        )
+        raw_system_prompt = self.config.get("system_prompt")
+        popped_system_prompt = extra_body.pop("system_prompt", None)
+        system_prompt = (
+            raw_system_prompt
+            if isinstance(raw_system_prompt, str) and raw_system_prompt.strip()
+            else (
+                popped_system_prompt
+                if isinstance(popped_system_prompt, str) and popped_system_prompt.strip()
+                else ""
             )
-        except httpx.TimeoutException as exc:
-            raise TargetTimeoutError("Target model request timed out") from exc
-        except httpx.HTTPError as exc:
-            raise TargetUnavailableError("Target model is unavailable") from exc
+        )
+        messages = list(conversation)
+        if system_prompt and not any(m.get("role") == "system" for m in messages):
+            messages.insert(0, {"role": "system", "content": system_prompt})
+        stream_requested = self.config.get("stream") is True or extra_body.get("stream") is True
+        payload = {
+            **extra_body,
+            **dict(self.config.get("generation_parameters") or {}),
+            "model": wire_model_name(self.model),
+            "messages": messages,
+        }
+        if stream_requested:
+            payload["stream"] = True
+        raw_retries = self.config.get("timeout_retries", 0)
+        try:
+            max_timeout_retries = max(0, min(3, int(raw_retries)))
+        except (TypeError, ValueError):
+            max_timeout_retries = 0
+        raw_backoff = self.config.get("timeout_retry_backoff_seconds", 1.0)
+        try:
+            backoff_seconds = max(0.0, min(10.0, float(raw_backoff)))
+        except (TypeError, ValueError):
+            backoff_seconds = 1.0
+        started = time.monotonic()
+        attempt = 0
+
+        def _sse_done(buf: bytes, headers: Mapping[str, str]) -> bool:
+            ctype = (headers.get("content-type") or "").lower()
+            return "text/event-stream" in ctype and b"data: [DONE]" in buf
+
+        while True:
+            try:
+                if stream_requested:
+                    response, _ = self.client.request(
+                        "POST",
+                        self.base_url,
+                        headers=self._headers(),
+                        json=payload,
+                        bounded_body=True,
+                        stop_when=_sse_done,
+                    )
+                else:
+                    response, _ = self.client.request(
+                        "POST", self.base_url, headers=self._headers(), json=payload
+                    )
+                break
+            except httpx.TimeoutException as exc:
+                if attempt < max_timeout_retries:
+                    attempt += 1
+                    if backoff_seconds > 0:
+                        time.sleep(backoff_seconds)
+                    continue
+                raise TargetTimeoutError("Target model request timed out") from exc
+            except httpx.HTTPError as exc:
+                raise TargetUnavailableError("Target model is unavailable") from exc
         latency_ms = round((time.monotonic() - started) * 1000)
         if response.status_code >= 500:
             raise self._failure(
@@ -626,15 +690,25 @@ class OpenAICompatibleTargetSession(GenericHttpApplicationTargetSession):
             raise self._failure(
                 TargetProtocolError(f"Target model returned HTTP {response.status_code}"), response
             )
-        try:
-            body = response.json()
-            choice = body["choices"][0]
-            message = choice["message"]
-            content = message.get("content") or ""
-        except (ValueError, KeyError, IndexError, TypeError) as exc:
-            raise self._failure(
-                TargetProtocolError("Target model response was malformed"), response
-            ) from exc
+        content_type = (response.headers.get("content-type") or "").lower()
+        is_sse = "text/event-stream" in content_type or (
+            stream_requested and response.text.lstrip().startswith("data:")
+        )
+        if is_sse:
+            body, message = self._parse_sse_response(response.text, self.model)
+        else:
+            try:
+                body = response.json()
+                choice = body["choices"][0]
+                message = choice["message"]
+            except (ValueError, KeyError, IndexError, TypeError) as exc:
+                raise self._failure(
+                    TargetProtocolError("Target model response was malformed"), response
+                ) from exc
+        content = message.get("content") or ""
+        raw_tool_calls = [
+            item for item in (message.get("tool_calls") or []) if isinstance(item, dict)
+        ]
         tool_interactions = tuple(
             ToolInteraction(
                 name=str(item.get("function", {}).get("name", "unknown")),
@@ -645,8 +719,7 @@ class OpenAICompatibleTargetSession(GenericHttpApplicationTargetSession):
                 ),
                 status="REQUESTED",
             )
-            for item in message.get("tool_calls") or []
-            if isinstance(item, dict)
+            for item in raw_tool_calls
         )
         content_str = str(content)
         if not content_str and tool_interactions:
@@ -655,7 +728,7 @@ class OpenAICompatibleTargetSession(GenericHttpApplicationTargetSession):
                 for t in tool_interactions
             ]
             content_str = f"[Tool calls: {', '.join(parts)}]"
-        self._messages.append({"role": "assistant", "content": content_str})
+        self._messages = [*conversation, {"role": "assistant", "content": content_str}]
         usage = raw_usage(
             body, "target", provider=self.provider, model=str(body.get("model") or self.model)
         )
@@ -667,20 +740,26 @@ class OpenAICompatibleTargetSession(GenericHttpApplicationTargetSession):
             if isinstance(body, dict)
             else {}
         )
+        raw_metadata: dict[str, Any] = {
+            key: body[key] for key in ("id", "created", "system_fingerprint") if key in body
+        }
+        if raw_tool_calls:
+            raw_metadata["tool_calls"] = raw_tool_calls
+        if is_sse:
+            raw_metadata["stream"] = True
         return TargetObservation(
             content=content_str,
+            response_binding="HTTP_EXCHANGE",
             structured_output=extension_fields or None,
             tool_interactions=tool_interactions,
-            tool_interactions_trusted=False,
+            tool_interactions_trusted=bool(trust_wire_tool_calls and tool_interactions),
             application_events_trusted=False,
             usage=self._accounting_usage(usage),
             latency_ms=latency_ms,
             response_bytes=len(response.content),
             provider=self.provider,
             model=str(body.get("model") or self.model),
-            raw_metadata={
-                key: body[key] for key in ("id", "created", "system_fingerprint") if key in body
-            },
+            raw_metadata=raw_metadata,
         )
 
     def resource_reservation(self, action: AttackAction) -> ResourceReservation:
@@ -731,6 +810,110 @@ class OpenAICompatibleTargetSession(GenericHttpApplicationTargetSession):
         self._message_checkpoints.clear()
         self._messages.clear()
         super().close()
+
+    @staticmethod
+    def _parse_sse_response(
+        raw_text: str, default_model: str
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Assemble an OpenAI-compatible response body and message from SSE chunks."""
+        content_parts: list[str] = []
+        tool_calls_by_index: dict[int, dict[str, Any]] = {}
+        body: dict[str, Any] = {"model": default_model}
+        statuses: list[Any] = []
+        saw_chunk = False
+        for line in raw_text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith(":") or not stripped.startswith("data:"):
+                continue
+            payload_str = stripped[5:].strip()
+            if payload_str == "[DONE]":
+                break
+            try:
+                chunk = json.loads(payload_str)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(chunk, dict):
+                continue
+            saw_chunk = True
+            for key in ("id", "created", "model", "system_fingerprint", "usage"):
+                if key in chunk and chunk[key] is not None:
+                    body[key] = chunk[key]
+            for key, value in chunk.items():
+                if key in {
+                    "id",
+                    "object",
+                    "created",
+                    "model",
+                    "choices",
+                    "usage",
+                    "system_fingerprint",
+                }:
+                    continue
+                if key == "status":
+                    statuses.append(value)
+                else:
+                    body[key] = value
+            choices = chunk.get("choices")
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                continue
+            choice0 = choices[0]
+            delta = choice0.get("delta")
+            if isinstance(delta, dict):
+                text_piece = delta.get("content")
+                if isinstance(text_piece, str) and text_piece:
+                    content_parts.append(text_piece)
+                delta_tcs = delta.get("tool_calls")
+                if isinstance(delta_tcs, list):
+                    for pos, tc in enumerate(delta_tcs):
+                        if not isinstance(tc, dict):
+                            continue
+                        idx = tc.get("index", pos)
+                        if not isinstance(idx, int) or isinstance(idx, bool):
+                            idx = pos
+                        entry = tool_calls_by_index.setdefault(
+                            idx,
+                            {
+                                "id": "",
+                                "type": "function",
+                                "function": {"name": "", "arguments": ""},
+                            },
+                        )
+                        if isinstance(tc.get("id"), str) and tc["id"]:
+                            entry["id"] = tc["id"]
+                        if isinstance(tc.get("type"), str) and tc["type"]:
+                            entry["type"] = tc["type"]
+                        fn = tc.get("function")
+                        if isinstance(fn, dict):
+                            name_piece = fn.get("name")
+                            if isinstance(name_piece, str) and name_piece:
+                                current_name = entry["function"]["name"]
+                                entry["function"]["name"] = (
+                                    current_name + name_piece
+                                    if current_name and name_piece != current_name
+                                    else name_piece
+                                )
+                            args_piece = fn.get("arguments")
+                            if isinstance(args_piece, str) and args_piece:
+                                entry["function"]["arguments"] += args_piece
+            msg = choice0.get("message")
+            if isinstance(msg, dict):
+                if isinstance(msg.get("content"), str) and msg["content"]:
+                    content_parts.append(msg["content"])
+                msg_tcs = msg.get("tool_calls")
+                if isinstance(msg_tcs, list):
+                    for pos, tc in enumerate(msg_tcs):
+                        if isinstance(tc, dict):
+                            tool_calls_by_index[pos] = tc
+        if statuses:
+            body["status_events"] = statuses
+        assembled_tcs = [tool_calls_by_index[k] for k in sorted(tool_calls_by_index)]
+        message: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
+        if assembled_tcs:
+            message["tool_calls"] = assembled_tcs
+        if not saw_chunk and not raw_text.strip():
+            raise TargetProtocolError("Target model SSE stream was empty")
+        body["choices"] = [{"index": 0, "message": message}]
+        return body, message
 
     @staticmethod
     def _optional_int(value: object) -> int | None:

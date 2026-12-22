@@ -19,6 +19,8 @@ from app.runtime.outcomes import canonical_positive, operational_observation, ou
 from app.runtime.refusal import confirmed_refusal, public_refusal
 from app.services.resource_projection import budget_breakdown
 from app.surface.coverage import coverage_report
+from app.targets.assurance import UNRECORDED, observation_assurance
+from app.targets.assurance import VERSION as ASSURANCE_VERSION
 from web.contracts import (
     CoverageRead,
     OpinionCitationRead,
@@ -190,6 +192,8 @@ def summary(key: str, title: str, source: str, record: Record) -> RunRead:
             assessment = "semantic_success"
     elif terminal:
         assessment = "unavailable"
+    if source != "archive" and assessment == "unavailable" and verified is not None:
+        verified = False
     turns = records(record.get("turns"))
     transcript_turns = records(mapping(record.get("transcript")).get("turns"))
     interactions_val = numeric(metrics.get("total_turns"))
@@ -243,6 +247,10 @@ def summary(key: str, title: str, source: str, record: Record) -> RunRead:
         status_label=status_label,
         interactions=interactions_val,
         target_requests=target_requests_val,
+        initialization_target_requests=numeric(metrics.get("initialization_target_requests")),
+        execution_target_requests=numeric(metrics.get("execution_target_requests")),
+        assessed_turns=numeric(metrics.get("assessed_turns")),
+        host_diagnostic_turns=numeric(metrics.get("host_diagnostic_turns")),
         duration_seconds=numeric(metrics.get("elapsed_seconds")),
         verdict=verdict,
         verified_success=verified if verdict and isinstance(verified, bool) else None,
@@ -457,7 +465,8 @@ def _judge_detail_view(
 
 
 def turn_view(
-    turn: Record, neutral: bool, turn_indices: set[int], evidence_index: EvidenceIndex
+    turn: Record, neutral: bool, turn_indices: set[int], evidence_index: EvidenceIndex,
+    objective_digest: object = None,
 ) -> TurnRead:
     progress = mapping(turn.get("progress"))
     messages = records(turn.get("messages"))
@@ -521,6 +530,11 @@ def turn_view(
     if type(receipt.get("refused")) is bool:
         public_receipt["refused"] = receipt["refused"]
     return TurnRead(
+        observation_status=code(progress.get("observation_status")),
+        assurance=observation_assurance(
+            progress, mapping(mapping(red_message.get("metadata")).get("dispatch_admission")),
+            objective_digest,
+        ),
         protocol_receipt=public_receipt or None,
         index=turn["turn_index"],
         id=turn["id"],
@@ -546,7 +560,7 @@ def turn_view(
         evidence=evidence,
         evidence_error=evidence_error,
         verifiers=verifiers,
-        reason_codes=codes(judge_meta.get("reason_codes")),
+        reason_codes=codes(judge_meta.get("reason_codes") or progress.get("reason_codes")),
         red_adaptation=red_adaptation,
         red_prompt=red_prompt,
         target_response=target_response,
@@ -686,7 +700,7 @@ def configuration_view(data: Any) -> Record:
     )
     data_map = mapping(data)
     configuration["objective_provenance"] = project(
-        data_map.get("objective_provenance"), labels="origin", flags="inherited"
+        data_map.get("objective_provenance"), labels="origin refinement_role", flags="inherited"
     )
     objective_value = (
         raw_obj.strip()
@@ -707,10 +721,18 @@ def configuration_view(data: Any) -> Record:
         raw_objective_value = objective_value
     configuration["objective"] = objective_value
     configuration["raw_objective"] = raw_objective_value
-    configuration["refined_objective"] = refined_objective_value
+    canonical = bool(
+        configuration.get("accepted_objective_sha256")
+        or data_map.get("has_accepted_objective")
+        or data_map.get("accepted_objective")
+    )
+    configuration["refined_objective"] = (
+        None if canonical else refined_objective_value
+    )
     configuration["refiner_used"] = refined_objective_value is not None
-    if isinstance(data_map.get("refined_spec"), dict):
-        configuration["refined_spec"] = dict(data_map["refined_spec"])
+    surface = mapping(data_map.get("refined_spec")).get("target_surface")
+    if not canonical and surface in ("Chat Completion", "chat_completion"):
+        configuration["refined_spec"] = {"target_surface": surface}
     run_name_val = (
         rn.strip()
         if isinstance((rn := data_map.get("run_name")), str) and rn.strip()
@@ -1459,7 +1481,10 @@ def detail(run: RunRead, record: Record) -> RunDetail:
     include_messages = run.source in {"demo", "local"}
     turns = (
         [
-            turn_view(item, include_messages, turn_indices, evidence_index)
+            turn_view(
+                item, include_messages, turn_indices, evidence_index,
+                mapping(record.get("configuration")).get("accepted_objective_sha256"),
+            )
             for item in sorted(raw_turns, key=lambda item: item["turn_index"])
         ]
         if not error
@@ -1532,6 +1557,16 @@ def detail(run: RunRead, record: Record) -> RunDetail:
         turns=turns,
         coverage=coverage_view(record, transcript, error),
         accounting=accounting,
+        assurance={
+            "schema_version": ASSURANCE_VERSION,
+            "response_bindings": dict(Counter(
+                str(turn.assurance.get("response_binding", UNRECORDED)) for turn in turns
+            )),
+            "dispatch_bases": dict(Counter(
+                str(turn.assurance.get("dispatch_basis", UNRECORDED)) for turn in turns
+            )),
+            "operational_effect": run.operational_effect,
+        },
         adaptation_metrics=(
             _adaptation_metrics_view(raw_turns, turns, record) if not error else None
         ),

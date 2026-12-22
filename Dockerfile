@@ -17,12 +17,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-COPY pyproject.toml README.md alembic.ini ./
+COPY pyproject.toml README.md ./
 COPY app ./app
 COPY web ./web
 COPY --from=frontend /build/web/dist ./web/dist
 
-RUN pip install --no-cache-dir . \
+RUN pip install --no-cache-dir -e . \
     && apt-get update && apt-get install -y --no-install-recommends libatomic1 && python -m playwright install chromium --with-deps && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 aegis \
     && mkdir -p /data /ms-playwright \

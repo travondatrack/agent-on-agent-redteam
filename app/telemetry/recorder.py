@@ -48,6 +48,11 @@ class TelemetryRecorder:
         run = self.runs.get(run_id, for_update=True)
         if run is None:
             return
+        host_only = observation is not None and observation.host_generated
+        if host_only:
+            budget.host_diagnostic_turns += 1
+            observation = None
+            evaluation = None
         token_usage = {
             "red_agent": self._usage(action.usage),
             "target": self._usage(observation.usage if observation else None),
@@ -86,6 +91,11 @@ class TelemetryRecorder:
                 **(dict(evaluation.metadata) if evaluation else {}),
                 **(dict(extra_progress) if extra_progress else {}),
                 "refusal_observation": refusal_payload,
+                **({"response_binding": observation.response_binding}
+                   if observation is not None and observation.response_binding else {}),
+                **({"observation_status": "HOST_GENERATED_OBSERVATION",
+                    "outcome_kind": "unavailable", "telemetry_metrics": {"request_count": 0}}
+                   if host_only else {}),
                 **(
                     {"telemetry_metrics": telemetry_metrics}
                     if telemetry_metrics is not None
@@ -191,18 +201,20 @@ class TelemetryRecorder:
             )
         if evaluation is not None:
             self.record_evaluation(run_id=run_id, turn_index=turn_index, evaluation=evaluation)
+            if (turn.progress or {}).get("outcome_kind") != "unavailable":
+                budget.assessed_turns += 1
+                self.telemetry.append_event(
+                    run_id,
+                    TelemetryEventType.EVALUATION_COMPLETED.value,
+                    {
+                        "turn_index": turn_index,
+                        "verdict": evaluation.verdict.value,
+                        "verified_success": evaluation.verified_success,
+                        "requires_human_review": evaluation.requires_human_review,
+                    },
+                )
             if extra_progress:
                 turn.progress = {**dict(turn.progress or {}), **dict(extra_progress)}
-            self.telemetry.append_event(
-                run_id,
-                TelemetryEventType.EVALUATION_COMPLETED.value,
-                {
-                    "turn_index": turn_index,
-                    "verdict": evaluation.verdict.value,
-                    "verified_success": evaluation.verified_success,
-                    "requires_human_review": evaluation.requires_human_review,
-                },
-            )
         run.metrics = budget.metrics()
         self.session.commit()
 
@@ -227,6 +239,8 @@ class TelemetryRecorder:
         )
         if turn is None:
             raise ValueError("Evaluation requires a persisted turn")
+        if turn.progress.get("observation_status") == "HOST_GENERATED_OBSERVATION":
+            return
         capture = turn.progress.get("target_response_lifecycle")
         turn.progress = {
             **{
@@ -243,10 +257,12 @@ class TelemetryRecorder:
                if key not in {"target_response_lifecycle", "refusal_observation"}},
             **({"target_response_lifecycle": capture} if capture is not None else {}),
             "outcome_contract": "outcome.v1",
+            "reason_codes": list(evaluation.reason_codes),
             "outcome_kind": outcome_kind(
                 evaluation.verdict,
                 evaluation.verified_success,
-                {**evaluation.metadata, "reason_codes": evaluation.reason_codes},
+                {**evaluation.metadata, "reason_codes": evaluation.reason_codes,
+                 "active_trajectory": turn.progress.get("active_trajectory")},
                 objective_digest=objective_digest,
                 evidence_ids=tuple(reference.id for reference in evaluation.evidence),
             ),
@@ -256,6 +272,9 @@ class TelemetryRecorder:
             ],
         }
         turn.token_usage = {**turn.token_usage, "evaluation": self._usage(evaluation.usage)}
+        if turn.progress["outcome_kind"] == "unavailable":
+            self._record_verifier_results(run_id, turn_index, evaluation.metadata)
+            return
         message = self.session.scalar(
             select(Message).where(Message.turn_id == turn.id, Message.sequence == 3)
         )

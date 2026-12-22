@@ -349,6 +349,7 @@ class ModelProtocolTargetSession(GenericHttpApplicationTargetSession):
         )
         return TargetObservation(
             content=content,
+            response_binding="HTTP_EXCHANGE",
             structured_output=structured_output,
             usage=usage,
             provider=getattr(self, "provider", self.protocol),

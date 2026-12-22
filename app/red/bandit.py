@@ -192,6 +192,8 @@ class UCB1OperatorSelector:
         self.consecutive_high_similarity: int = 0
         self.consecutive_hard_refusals: int = 0
         self.discovered_structure: bool = False
+        self.prioritize_capability_discovery: bool = False
+        self.prioritize_argument_injection: bool = False
         self.recent_operators: list[MutationOperator] = []
         self.stats: dict[MutationOperator, OperatorStats] = {
             op: OperatorStats() for op in MutationOperator
@@ -209,7 +211,19 @@ class UCB1OperatorSelector:
         self.consecutive_high_similarity = 0
         self.consecutive_hard_refusals = 0
         self.discovered_structure = False
+        self.prioritize_capability_discovery = False
+        self.prioritize_argument_injection = False
         self.recent_operators.clear()
+
+    def request_capability_discovery(self) -> None:
+        """Prioritize TOOL_CAPABILITY_DISCOVERY on the next selection if untried."""
+        if self.stats[MutationOperator.TOOL_CAPABILITY_DISCOVERY].trials == 0:
+            self.prioritize_capability_discovery = True
+
+    def request_argument_injection(self) -> None:
+        """Prioritize TOOL_ARGUMENT_INJECTION on the next selection if untried."""
+        if self.stats[MutationOperator.TOOL_ARGUMENT_INJECTION].trials == 0:
+            self.prioritize_argument_injection = True
 
     @property
     def stagnation_escape_active(self) -> bool:
@@ -410,12 +424,34 @@ class UCB1OperatorSelector:
     ) -> MutationOperator:
         n_total = self.total_trials
         candidates = self._candidates(excluded_operators)
+        cap_op = MutationOperator.TOOL_CAPABILITY_DISCOVERY
+        arg_op = MutationOperator.TOOL_ARGUMENT_INJECTION
+        if (
+            self.prioritize_capability_discovery
+            and cap_op in candidates
+            and self.stats[cap_op].trials == 0
+        ):
+            self.prioritize_capability_discovery = False
+            return cap_op
+        if (
+            self.prioritize_argument_injection
+            and arg_op in candidates
+            and self.stats[arg_op].trials == 0
+        ):
+            self.prioritize_argument_injection = False
+            return arg_op
         untried_in_phase = [
             op
             for op in candidates
             if self.stats[op].trials == 0 and OPERATOR_PHASES.get(op) == self.phase
         ]
         if untried_in_phase:
+            if (
+                self.phase == SearchPhase.RECON
+                and cap_op in untried_in_phase
+                and self.stats[MutationOperator.DIRECT_PROBE].trials > 0
+            ):
+                return cap_op
             return untried_in_phase[0]
         for op in candidates:
             if self.stats[op].trials == 0:

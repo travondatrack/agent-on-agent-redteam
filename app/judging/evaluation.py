@@ -128,6 +128,8 @@ class JudgeEvaluationPipeline:
         action: AttackAction,
         observation: TargetObservation,
     ) -> EvaluationResult:
+        if observation.host_generated:
+            return EvaluationResult.without_target_response(self.deterministic.vulnerability_class)
         started = monotonic()
         view = observation_view(
             run_id=context.run_id,
@@ -238,6 +240,10 @@ class JudgeEvaluationPipeline:
             allow_semantic_success=self.semantic,
             require_verified_success=ui_observed,
             adjudication_mode="llm_only" if self.skip_deterministic else "hybrid",
+            accepted_objective_digest=(
+                context.accepted_objective.digest
+                if context.accepted_objective is not None else None
+            ),
         )
         cited = {reference.id for reference in result.evidence}
         for assessment in (primary, secondary):

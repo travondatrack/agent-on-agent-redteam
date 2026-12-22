@@ -24,7 +24,6 @@ class Turn(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __table_args__ = (
         UniqueConstraint("run_id", "turn_index", name="uq_turn_run_index"),
         Index("ix_turns_run_id", "run_id"),
-        Index("ix_turns_run_index", "run_id", "turn_index"),
     )
 
     run_id: Mapped[UUID] = mapped_column(

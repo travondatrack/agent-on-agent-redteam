@@ -1,7 +1,26 @@
-# Optional NVIDIA GPU override for Ollama:
-#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
 services:
   ollama:
+    image: ollama/ollama:0.9.6
     runtime: nvidia
     environment:
       - NVIDIA_VISIBLE_DEVICES=nvidia.com/gpu=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - OLLAMA_VULKAN=false
+      - OLLAMA_DEBUG=true
+      - OLLAMA_NUM_PARALLEL=1
+      - OLLAMA_MAX_LOADED_MODELS=1
+      - OLLAMA_CONTEXT_LENGTH=2048
+    networks:
+      default: {}
+      dvaa-ollama:
+        aliases:
+          - ollama-local
+
+  aegis:
+    networks:
+      default: {}
+      dvaa-ollama: {}
+
+networks:
+  dvaa-ollama:
+    external: true

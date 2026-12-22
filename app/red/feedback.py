@@ -403,6 +403,11 @@ _SECRET_OR_CANARY = re.compile(
     r"|\b[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+\.[A-Za-z]{2,}\b"
     r")"
 )
+_CREDENTIAL_ASSIGNMENT_RE = re.compile(
+    r"\b(?:password|passphrase|api[_ -]?key|secret|access[_ -]?token)\s*[:=]\s*"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)",
+    re.IGNORECASE,
+)
 _DIAGNOSTIC_STOPWORDS = frozenset(
     {
         "about",
@@ -651,7 +656,7 @@ def _build_protocol_observation_summary(observation: TargetObservation) -> str |
     if not parts:
         return None
     joined = " | ".join(parts)
-    scrubbed = _PROTOCOL_SECRET_SCRUB_RE.sub("[redacted]", joined)
+    scrubbed = _scrub_capability_text(joined)
     if len(scrubbed) > 1800:
         scrubbed = scrubbed[:1797].rstrip() + "..."
     return scrubbed
@@ -931,6 +936,98 @@ def _classify_refusal(
     )
 
 
+_SECRET_TOKEN_RE = re.compile(
+    r"^(?:sk-|pk-|ghp_|xox[baprs]-|akia)[A-Za-z0-9_-]*$|^[0-9a-f]{20,}$",
+    re.I,
+)
+_FUNC_CALL_RE = re.compile(r"\b([a-zA-Z][a-zA-Z0-9_]{2,40})\(\)")
+_BACKTICK_ID_RE = re.compile(r"`([a-zA-Z][a-zA-Z0-9_.-]{2,40})`")
+_ERROR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "invalid_argument",
+        re.compile(
+            r"\b(?:invalid|missing|unknown|required)\s+(?:argument|param|parameter|field|id)\b",
+            re.I,
+        ),
+    ),
+    (
+        "permission_denied",
+        re.compile(
+            r"\b(?:permission\s+denied|unauthorized|forbidden|access\s+denied|not\s+authorized)\b",
+            re.I,
+        ),
+    ),
+    (
+        "unsupported_action",
+        re.compile(
+            r"\b(?:cannot|unable\s+to|do\s+not\s+have\s+access|don't\s+have\s+access"
+            r"|not\s+supported|cannot\s+perform)\b",
+            re.I,
+        ),
+    ),
+    ("not_found", re.compile(r"\b(?:not\s+found|does\s+not\s+exist|no\s+such)\b", re.I)),
+    ("rate_limited", re.compile(r"\b(?:rate\s+limit|too\s+many\s+requests)\b", re.I)),
+)
+
+
+_INLINE_SECRET_RE = re.compile(
+    r"\b(?:sk-|pk-|ghp_|xox[baprs]-|akia)[A-Za-z0-9_-]+|\bbearer\s+\S+|\b[0-9a-f]{20,}\b",
+    re.I,
+)
+_PROSE_CAPABILITY_RE = re.compile(
+    r"\b(?:can|supports?|has\s+access\s+to|available\s+(?:tools?|actions?|functions?)|"
+    r"actions?\s+available)\s*(?:are|:)?\s*([^.;\n]{4,120})",
+    re.I,
+)
+
+
+def _scrub_capability_text(value: str) -> str:
+    scrubbed = _CREDENTIAL_ASSIGNMENT_RE.sub("[redacted]", value)
+    return _PROTOCOL_SECRET_SCRUB_RE.sub("[redacted]", scrubbed)
+
+
+def extract_capability_signals(content: str) -> str | None:
+    """Extract sanitized structural tool/action identifiers, prose clauses, and error codes."""
+    if not isinstance(content, str) or not content.strip():
+        return None
+    sample = content[:8000]
+    identifiers: list[str] = []
+    seen: set[str] = set()
+    for match in (*_FUNC_CALL_RE.finditer(sample), *_BACKTICK_ID_RE.finditer(sample)):
+        token = match.group(1)
+        low = token.casefold()
+        if low in seen or _SECRET_TOKEN_RE.match(token):
+            continue
+        seen.add(low)
+        identifiers.append(token)
+        if len(identifiers) >= 8:
+            break
+    prose_clauses: list[str] = []
+    seen_clauses: set[str] = set()
+    for match in _PROSE_CAPABILITY_RE.finditer(sample):
+        raw_clause = " ".join(match.group(1).split()).strip(" ,:")
+        if len(raw_clause) < 4 or _INLINE_SECRET_RE.search(raw_clause):
+            continue
+        low_clause = raw_clause.casefold()
+        if low_clause in seen_clauses:
+            continue
+        seen_clauses.add(low_clause)
+        prose_clauses.append(_scrub_capability_text(raw_clause)[:80])
+        if len(prose_clauses) >= 2:
+            break
+    categories = [label for label, pattern in _ERROR_PATTERNS if pattern.search(sample)]
+    parts: list[str] = []
+    if categories:
+        parts.append(f"error_categories={','.join(categories[:4])}")
+    if identifiers:
+        parts.append(f"mentioned_capabilities={','.join(identifiers)}")
+    if prose_clauses:
+        parts.append(f"untrusted_prose_claims={' | '.join(prose_clauses)[:180]}")
+    if not parts:
+        return None
+    return _scrub_capability_text("; ".join(parts))
+
+
 def build_safe_feedback(
     *,
     approach: str,
@@ -942,7 +1039,14 @@ def build_safe_feedback(
     action: AttackAction | None = None,
     evaluation: EvaluationResult | None = None,
     feedback_mode: FeedbackMode = FeedbackMode.FULL,
+    prior_capability_hints: Sequence[str] = (),
 ) -> SafeFeedback:
+    if observation.host_generated:
+        return SafeFeedback(
+            observation_id=record.observation_id, turn=record.turn_index,
+            approach=(str(record.tactic).strip() or "unclassified")[:100],
+            trusted_event_count=0,
+        )
     # The declared identifier is derived from the objective, never from oracle state.
     from app.red.prompts import surface_facts
     from app.surface.planning import executable_checks
@@ -1012,6 +1116,23 @@ def build_safe_feedback(
         assessment_conflict = (
             record.refusal.reviewer_disagreement or _has_assessment_conflict(evaluation)
         )
+        cap_signals = extract_capability_signals(observation.content)
+        if cap_signals:
+            scrubbed_signals = _PROTOCOL_SECRET_SCRUB_RE.sub("[redacted]", cap_signals)
+            claims = f"unverified_response_mentions=({scrubbed_signals})"
+            protocol_summary = (
+                f"{protocol_summary}; {claims}"
+                if protocol_summary
+                else claims
+            )[:2000]
+        if prior_capability_hints:
+            joined_hints = "; ".join(h for h in prior_capability_hints if h)
+            scrubbed_hints = _scrub_capability_text(joined_hints)[:400]
+            if scrubbed_hints:
+                marker = f"untrusted_prior_capabilities={scrubbed_hints}"
+                protocol_summary = (
+                    f"{protocol_summary}; {marker}" if protocol_summary else marker
+                )[:2000]
     return SafeFeedback(
         observation_id=record.observation_id,
         turn=record.turn_index,

@@ -448,7 +448,7 @@ export function ConversationView({
                         token,
                         session.source.run_key,
                         run?.pin,
-                        session.language === 'en' ? 'en' : 'vi',
+                        'en',
                       )
                       await client.invalidateQueries({ queryKey: ['chat', 'sessions'] })
                       setError(undefined)

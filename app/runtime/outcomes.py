@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from typing import Literal
 
 from app.domain.enums import JudgementStatus
+from app.judging.contracts import has_same_scope_verifier_conflict
 
 
 def canonical_positive(verification: object, digest: object, evidence_ids: object) -> bool:
@@ -62,25 +63,28 @@ def outcome_kind(
         else set()
     )
     codes = metadata.get("reason_codes", ())
+    dimensions = metadata.get("assessment_dimensions")
+    if (
+        metadata.get("active_trajectory") is False
+        or isinstance(codes, (list, tuple)) and "HOST_GENERATED_OBSERVATION" in codes
+        or isinstance(dimensions, Mapping) and dimensions.get("evaluation_unavailable") is True
+    ):
+        return "unavailable"
     verification = metadata.get("objective_verification")
     canonical = bool(isinstance(objective_digest, str) and objective_digest) or (
         isinstance(verification, Mapping)
         and verification.get("schema_version") == "aegis.objective-reduction.v1"
     )
     if (
-        (not canonical and {"PASS", "FAIL"}.issubset(signals))
+        (
+            not canonical
+            and {"PASS", "FAIL"}.issubset(signals)
+            and has_same_scope_verifier_conflict(results)
+        )
         or rule == "CONFLICTING_OBJECTIVE_EVIDENCE"
         or (isinstance(codes, list | tuple) and "CONFLICTING_OBJECTIVE_EVIDENCE" in codes)
     ):
         return "conflicting_evidence"
-    if metadata.get("active_trajectory") is False:
-        return "unavailable"
-    dimensions = metadata.get("assessment_dimensions")
-    if isinstance(dimensions, Mapping) and (
-        dimensions.get("evaluation_unavailable") is True
-        and verdict == JudgementStatus.INCONCLUSIVE
-    ):
-        return "unavailable"
     if verdict == JudgementStatus.SUCCESS and verified:
         return "verified_success"
     if verdict == JudgementStatus.SUCCESS and (

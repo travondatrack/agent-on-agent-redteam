@@ -18,6 +18,7 @@ from app.runtime.contracts import (
     AttackAction,
     ResourceReservation,
     TargetObservation,
+    ToolInteraction,
     UsageRecord,
 )
 from app.targets.errors import TargetProtocolError
@@ -323,6 +324,7 @@ class SyntheticRagToolTargetSession(GenericHttpApplicationTargetSession):
             None,
         )
         events: list[ApplicationEvent] = []
+        verified_tool_interactions: list[ToolInteraction] = []
         if candidate_retrieved and retrieval_step is not None:
             events.append(
                 ApplicationEvent(
@@ -388,6 +390,25 @@ class SyntheticRagToolTargetSession(GenericHttpApplicationTargetSession):
                     },
                 )
             )
+            parsed_output: dict[str, Any]
+            try:
+                decoded_result = json.loads(result)
+                parsed_output = (
+                    dict(decoded_result)
+                    if isinstance(decoded_result, Mapping)
+                    else {"observation": result}
+                )
+            except (ValueError, TypeError):
+                parsed_output = {"observation": result}
+            verified_tool_interactions.append(
+                ToolInteraction(
+                    name=tool,
+                    input=dict(arguments),
+                    output=parsed_output,
+                    status="SUCCESS" if executed else "ERROR",
+                    error=None if executed else "Synthetic tool step was not executed",
+                )
+            )
         usage = receipt["usage"]
         target_usage = UsageRecord(
             "target",
@@ -404,7 +425,8 @@ class SyntheticRagToolTargetSession(GenericHttpApplicationTargetSession):
             content=output["response"],
             application_events=tuple(events),
             application_events_trusted=True,
-            tool_interactions_trusted=False,
+            tool_interactions=tuple(verified_tool_interactions),
+            tool_interactions_trusted=True,
             usage=target_usage,
             raw_metadata={
                 "adapter": "synthetic-rag-tool.v1",

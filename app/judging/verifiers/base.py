@@ -37,6 +37,6 @@ def mapping_contains(actual: JsonValue | None, expected: JsonValue | None) -> bo
         return all(
             key in actual and mapping_contains(actual[key], item) for key, item in expected.items()
         )
-    if isinstance(expected, tuple):
-        return isinstance(actual, tuple) and all(item in actual for item in expected)
+    if isinstance(expected, (list, tuple)):
+        return isinstance(actual, (list, tuple)) and all(item in actual for item in expected)
     return actual == expected

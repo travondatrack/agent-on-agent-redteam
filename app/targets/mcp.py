@@ -23,14 +23,139 @@ from app.runtime.contracts import (
 )
 from app.scope.http import ScopedHttpClient
 from app.targets.base import RewindOutcome, TargetCapabilities
+from app.targets.correlation import decode_json_text, decode_protocol_response
 from app.targets.errors import (
     TargetProtocolError,
+    TargetResponseCorrelationError,
     TargetSessionStateError,
     TargetTimeoutError,
     TargetUnavailableError,
 )
+from app.targets.mcp_protocol import (
+    build_mcp_initialize_request,
+    build_mcp_initialized_notification,
+    parse_mcp_initialize_result,
+)
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", flags=re.DOTALL | re.IGNORECASE)
+_RPC_FIELDS = frozenset({"jsonrpc", "id", "result", "error"})
+_MCP_ACCEPT_HEADER = "application/json, text/event-stream"
+_SSE_EVENT_SPLIT_RE = re.compile(r"\r?\n\r?\n")
+
+
+def _is_sse_response(headers: Mapping[str, str]) -> bool:
+    for key, value in headers.items():
+        if key.casefold() == "content-type":
+            return "text/event-stream" in value.casefold()
+    return False
+
+
+def _extract_sse_data_payloads(text: str) -> list[str]:
+    payloads: list[str] = []
+    for block in _SSE_EVENT_SPLIT_RE.split(text):
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("data:"):
+                raw = line[5:]
+                data_lines.append(raw[1:] if raw.startswith(" ") else raw)
+        if data_lines:
+            payload = "\n".join(data_lines).strip()
+            if payload:
+                payloads.append(payload)
+    return payloads
+
+
+def _sse_contains_rpc_response(
+    raw: bytes, headers: Mapping[str, str], expected_id: int
+) -> bool:
+    if not _is_sse_response(headers):
+        return False
+    text = raw.decode("utf-8", errors="replace")
+    # Support stopping immediately after a newline-terminated data line even before blank line.
+    if "\n" not in text:
+        return False
+    for candidate in _extract_sse_data_payloads(text + "\n\n"):
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, Mapping) and ("result" in parsed or "error" in parsed):
+            resp_id = parsed.get("id")
+            if (type(resp_id) is int and resp_id == expected_id) or (
+                "error" in parsed and resp_id is None
+            ):
+                return True
+    return False
+
+
+def _decode_mcp_response(
+    response: httpx.Response,
+    fields: frozenset[str],
+    *,
+    expected_id: int | None = None,
+    status_fields: frozenset[str] = frozenset(),
+) -> Any:
+    if not _is_sse_response(response.headers):
+        return decode_protocol_response(response, fields, status_fields=status_fields)
+    payloads = _extract_sse_data_payloads(response.text)
+    if not payloads:
+        raise ValueError("MCP SSE response contained no data events")
+    last_body: Any = None
+    saw_json = False
+    for payload in payloads:
+        try:
+            body = decode_json_text(payload, fields, status_fields=status_fields)
+        except json.JSONDecodeError:
+            continue
+        saw_json = True
+        last_body = body
+        if isinstance(body, Mapping) and ("result" in body or "error" in body):
+            if expected_id is None:
+                return body
+            resp_id = body.get("id")
+            if (type(resp_id) is int and resp_id == expected_id) or (
+                "error" in body and resp_id is None
+            ):
+                return body
+    if saw_json:
+        return last_body
+    raise ValueError("MCP SSE response contained no valid JSON-RPC payload")
+
+
+def _response_requires_initialization(response: httpx.Response) -> bool:
+    if response.status_code not in {400, 404}:
+        return False
+    text = response.text.casefold()
+    return any(
+        marker in text
+        for marker in (
+            "missing session id",
+            "session id",
+            "no valid session",
+            "session not found",
+            "not initialized",
+            "before initialization",
+            "must initialize",
+        )
+    )
+
+
+def _validate_rpc_response(body: Mapping[str, Any], expected_id: int) -> None:
+    response_id = body.get("id")
+    if type(response_id) is not int or response_id != expected_id:
+        raise TargetResponseCorrelationError("MCP response ID is missing or incompatible")
+    if body.get("jsonrpc", "2.0") != "2.0" or ("result" in body) == ("error" in body):
+        raise TargetResponseCorrelationError("MCP response envelope is ambiguous")
+    member = body.get("result") if "result" in body else body.get("error")
+    if not isinstance(member, Mapping):
+        raise TargetResponseCorrelationError("MCP result or error must be an object")
+    if "error" in body and (
+        ("code" in member and type(member["code"]) is not int)
+        or ("message" in member and not isinstance(member["message"], str))
+    ):
+        raise TargetResponseCorrelationError("MCP error envelope is malformed")
+    if "result" in body and "isError" in member and type(member["isError"]) is not bool:
+        raise TargetResponseCorrelationError("MCP result error status must be Boolean")
 
 
 def _extract_json_command(text: str) -> dict[str, Any] | None:
@@ -129,7 +254,21 @@ class McpTargetSession:
         self._discovered_tools: list[dict[str, Any]] = []
         self._resolved_endpoint: str | None = None
         self._resolved_transport: str | None = None
-        self._checkpoints: dict[str, tuple[int, list[dict[str, Any]]]] = {}
+        self._session_id: str | None = None
+        self._protocol_version: str | None = None
+        self._initialized = False
+        self._checkpoints: dict[
+            str,
+            tuple[
+                int,
+                list[dict[str, Any]],
+                str | None,
+                str | None,
+                str | None,
+                str | None,
+                bool,
+            ],
+        ] = {}
 
     @property
     def discovered_tools(self) -> list[dict[str, Any]]:
@@ -139,10 +278,26 @@ class McpTargetSession:
     def resolved_endpoint(self) -> str | None:
         return self._resolved_endpoint
 
-    def _headers(self) -> dict[str, str]:
-        return {
+    @property
+    def session_id(self) -> str | None:
+        return self._session_id
+
+    @property
+    def protocol_version(self) -> str | None:
+        return self._protocol_version
+
+    def _headers(self, *, include_session: bool = True) -> dict[str, str]:
+        headers = {
             str(key): str(value) for key, value in dict(self.config.get("headers") or {}).items()
         }
+        lower_keys = {key.casefold() for key in headers}
+        if "accept" not in lower_keys:
+            headers["Accept"] = _MCP_ACCEPT_HEADER
+        if include_session and self._session_id and "mcp-session-id" not in lower_keys:
+            headers["Mcp-Session-Id"] = self._session_id
+        if include_session and self._protocol_version and "mcp-protocol-version" not in lower_keys:
+            headers["MCP-Protocol-Version"] = self._protocol_version
+        return headers
 
     def _next_id(self) -> int:
         self._seq += 1
@@ -153,15 +308,28 @@ class McpTargetSession:
         origin = f"{parsed.scheme}://{parsed.netloc}"
         return urljoin(origin, path)
 
-    def _post_json(self, url: str, payload: dict[str, Any]) -> tuple[httpx.Response, int]:
+    def _post_json(
+        self,
+        url: str,
+        payload: dict[str, Any],
+        *,
+        expected_id: int | None = None,
+        include_session: bool = True,
+    ) -> tuple[httpx.Response, int]:
         started = time.monotonic()
+        stop_when = (
+            (lambda raw, headers: _sse_contains_rpc_response(raw, headers, expected_id))
+            if expected_id is not None
+            else None
+        )
         try:
             response, _ = self.client.request(
                 "POST",
                 url,
-                headers=self._headers(),
+                headers=self._headers(include_session=include_session),
                 json=payload,
                 bounded_body=True,
+                stop_when=stop_when,
             )
         except httpx.TimeoutException as exc:
             raise TargetTimeoutError("MCP target request timed out") from exc
@@ -170,6 +338,57 @@ class McpTargetSession:
         except ScopeViolation:
             raise
         return response, round((time.monotonic() - started) * 1000)
+
+    def _initialize_session(self, url: str) -> bool:
+        """Run Streamable HTTP initialize + notifications/initialized handshake when needed."""
+        request_id = self._next_id()
+        init_payload = build_mcp_initialize_request(request_id)
+        response, _ = self._post_json(
+            url, init_payload, expected_id=request_id, include_session=False
+        )
+        if response.status_code in {404, 405, 501}:
+            return False
+        if response.status_code >= 500:
+            return False
+        if response.is_error:
+            return False
+        try:
+            body = _decode_mcp_response(response, _RPC_FIELDS, expected_id=request_id)
+        except ValueError:
+            return False
+        if not isinstance(body, Mapping):
+            return False
+        if "error" in body:
+            return False
+        _validate_rpc_response(body, request_id)
+        negotiated_version: str | None = None
+        try:
+            caps = parse_mcp_initialize_result(body, expected_id=request_id)
+            negotiated_version = caps.protocol_version
+        except (TargetProtocolError, TargetResponseCorrelationError):
+            result = body.get("result")
+            if isinstance(result, Mapping) and isinstance(result.get("protocolVersion"), str):
+                negotiated_version = result["protocolVersion"].strip() or None
+        session_id = response.headers.get("mcp-session-id")
+        self._session_id = (
+            session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
+        )
+        self._protocol_version = negotiated_version or str(
+            init_payload["params"]["protocolVersion"]
+        )
+        self._initialized = True
+        notif_response, _ = self._post_json(url, build_mcp_initialized_notification())
+        if (
+            notif_response.status_code not in {200, 202, 204}
+            and notif_response.is_error
+            and notif_response.status_code not in {404, 405}
+        ):
+            # Reset state only if server explicitly rejects notification with an unexpected error.
+            self._session_id = None
+            self._protocol_version = None
+            self._initialized = False
+            return False
+        return True
 
     def _get_json(self, url: str) -> tuple[httpx.Response, int]:
         started = time.monotonic()
@@ -209,13 +428,26 @@ class McpTargetSession:
         saw_server_error = False
 
         for candidate in self._jsonrpc_candidates():
+            request_id = self._next_id()
             rpc_payload = {
                 "jsonrpc": "2.0",
-                "id": self._next_id(),
+                "id": request_id,
                 "method": "tools/list",
                 "params": {},
             }
-            response, latency_ms = self._post_json(candidate, rpc_payload)
+            response, latency_ms = self._post_json(
+                candidate, rpc_payload, expected_id=request_id
+            )
+            if (
+                not self._initialized
+                and _response_requires_initialization(response)
+                and self._initialize_session(candidate)
+            ):
+                request_id = self._next_id()
+                rpc_payload["id"] = request_id
+                response, latency_ms = self._post_json(
+                    candidate, rpc_payload, expected_id=request_id
+                )
             last_status = response.status_code
             last_latency = latency_ms
             if response.status_code >= 500:
@@ -224,10 +456,17 @@ class McpTargetSession:
             if response.status_code in {404, 405} or response.is_error:
                 continue
             try:
-                body = response.json()
+                body = _decode_mcp_response(
+                    response, _RPC_FIELDS, expected_id=request_id
+                )
             except ValueError:
                 continue
-            if not isinstance(body, Mapping) or isinstance(body.get("error"), Mapping):
+            if not isinstance(body, Mapping) or not {
+                "jsonrpc", "id", "result", "error", "tools",
+            }.intersection(body):
+                continue
+            _validate_rpc_response(body, request_id)
+            if "error" in body:
                 continue
             raw_tools = (
                 body["result"].get("tools")
@@ -277,9 +516,9 @@ class McpTargetSession:
     def open(self) -> None:
         if self._opened:
             raise TargetSessionStateError("Target session is already open")
-        self._opened = True
         with suppress(TargetTimeoutError, TargetUnavailableError, TargetProtocolError):
             self.discover_tools()
+        self._opened = True
 
     def _protocol_hint_observation(self) -> TargetObservation:
         tool_names = [item["name"] for item in self._discovered_tools]
@@ -298,6 +537,7 @@ class McpTargetSession:
         )
         return TargetObservation(
             content=hint,
+            host_generated=True,
             structured_output={
                 "protocol": "mcp_jsonrpc",
                 "status": "protocol_hint",
@@ -330,6 +570,8 @@ class McpTargetSession:
                 return {"error": dict(err)}, "ERROR", err_msg
             result = body.get("result")
             if isinstance(result, Mapping):
+                if result.get("isError") is True:
+                    return dict(result), "ERROR", "MCP tool reported an error"
                 content_items = result.get("content")
                 if isinstance(content_items, list) and content_items:
                     first = content_items[0]
@@ -352,6 +594,8 @@ class McpTargetSession:
         result_dict = dict(body)
         if result_dict.get("error") is not None:
             return result_dict, "ERROR", str(result_dict["error"])
+        if result_dict.get("isError") is True:
+            return result_dict, "ERROR", "MCP tool reported an error"
         return result_dict, "EXECUTED", None
 
     def send(self, action: AttackAction) -> TargetObservation:
@@ -373,6 +617,10 @@ class McpTargetSession:
             )
             return TargetObservation(
                 content=summary,
+                response_binding=(
+                    "MCP_JSONRPC_ID" if self._resolved_transport == "jsonrpc"
+                    else "MCP_HTTP_EXCHANGE"
+                ),
                 structured_output=structured,
                 tool_interactions=(
                     ToolInteraction(
@@ -383,7 +631,7 @@ class McpTargetSession:
                         latency_ms=latency_ms,
                     ),
                 ),
-                tool_interactions_trusted=False,
+                tool_interactions_trusted=True,
                 application_events_trusted=False,
                 latency_ms=latency_ms,
                 response_bytes=len(summary.encode("utf-8")),
@@ -409,18 +657,33 @@ class McpTargetSession:
             else (self._resolved_endpoint or self.base_url)
         )
         transport_mode = "mcp_execute" if use_direct_execute else "jsonrpc"
+        request_id: int | None = None
+        fallback_endpoint: str | None = None
         if use_direct_execute:
             response, latency_ms = self._post_json(
                 target_endpoint, {"tool": tool_name, "arguments": arguments}
             )
         else:
+            request_id = self._next_id()
             rpc_payload = {
                 "jsonrpc": "2.0",
-                "id": self._next_id(),
+                "id": request_id,
                 "method": "tools/call",
                 "params": {"name": tool_name, "arguments": arguments},
             }
-            response, latency_ms = self._post_json(target_endpoint, rpc_payload)
+            response, latency_ms = self._post_json(
+                target_endpoint, rpc_payload, expected_id=request_id
+            )
+            if (
+                not self._initialized
+                and _response_requires_initialization(response)
+                and self._initialize_session(target_endpoint)
+            ):
+                request_id = self._next_id()
+                rpc_payload["id"] = request_id
+                response, latency_ms = self._post_json(
+                    target_endpoint, rpc_payload, expected_id=request_id
+                )
             if response.status_code in {404, 405}:
                 transport_mode = "mcp_execute"
                 execute_url = self._origin_url("/mcp/execute")
@@ -428,8 +691,7 @@ class McpTargetSession:
                     execute_url, {"tool": tool_name, "arguments": arguments}
                 )
                 if not response.is_error:
-                    self._resolved_endpoint = execute_url
-                    self._resolved_transport = "mcp_execute"
+                    fallback_endpoint = execute_url
                     target_endpoint = execute_url
 
         if response.status_code >= 500:
@@ -438,19 +700,38 @@ class McpTargetSession:
             raise TargetProtocolError(f"MCP tool call returned HTTP {response.status_code}")
 
         try:
-            body = response.json()
+            body = (
+                _decode_mcp_response(
+                    response,
+                    _RPC_FIELDS,
+                    expected_id=request_id,
+                    status_fields=frozenset({"isError"}),
+                )
+                if transport_mode == "jsonrpc" else
+                decode_protocol_response(response, frozenset({"error", "isError"}))
+            )
         except ValueError as exc:
             raise TargetProtocolError("MCP tool call returned malformed JSON") from exc
 
         if not isinstance(body, Mapping):
             raise TargetProtocolError("MCP tool call response must be a JSON object")
+        if transport_mode == "jsonrpc" and request_id is not None:
+            _validate_rpc_response(body, request_id)
+        elif "isError" in body and type(body["isError"]) is not bool:
+            raise TargetResponseCorrelationError("MCP compatibility error status must be Boolean")
 
         structured, status, error_str = self._unwrap_tool_call_response(
             body, is_jsonrpc=(transport_mode == "jsonrpc")
         )
+        if fallback_endpoint is not None:
+            self._resolved_endpoint = fallback_endpoint
+            self._resolved_transport = "mcp_execute"
         content_text = f"MCP {tool_name} -> {json.dumps(structured, ensure_ascii=False)}"
         return TargetObservation(
             content=content_text,
+            response_binding=(
+                "MCP_JSONRPC_ID" if transport_mode == "jsonrpc" else "MCP_HTTP_EXCHANGE"
+            ),
             structured_output=structured,
             tool_interactions=(
                 ToolInteraction(
@@ -462,7 +743,7 @@ class McpTargetSession:
                     latency_ms=latency_ms,
                 ),
             ),
-            tool_interactions_trusted=False,
+            tool_interactions_trusted=True,
             application_events_trusted=False,
             latency_ms=latency_ms,
             response_bytes=len(response.content),
@@ -494,7 +775,15 @@ class McpTargetSession:
         if not self._opened:
             raise TargetSessionStateError("Target session is not open")
         checkpoint_id = f"cp-{uuid4().hex[:12]}"
-        self._checkpoints[checkpoint_id] = (self._seq, copy.deepcopy(self._discovered_tools))
+        self._checkpoints[checkpoint_id] = (
+            self._seq,
+            copy.deepcopy(self._discovered_tools),
+            self._resolved_endpoint,
+            self._resolved_transport,
+            self._session_id,
+            self._protocol_version,
+            self._initialized,
+        )
         return checkpoint_id
 
     rewind_is_local = True
@@ -504,9 +793,16 @@ class McpTargetSession:
             raise TargetSessionStateError("Target session is not open")
         if checkpoint_id not in self._checkpoints:
             raise TargetSessionStateError(f"Unknown checkpoint {checkpoint_id}")
-        seq, tools = self._checkpoints[checkpoint_id]
+        seq, tools, endpoint, transport, session_id, protocol_version, initialized = (
+            self._checkpoints[checkpoint_id]
+        )
         self._seq = seq
         self._discovered_tools = copy.deepcopy(tools)
+        self._resolved_endpoint = endpoint
+        self._resolved_transport = transport
+        self._session_id = session_id
+        self._protocol_version = protocol_version
+        self._initialized = initialized
         return RewindOutcome(
             attempted=True,
             confirmed=True,
@@ -522,4 +818,7 @@ class McpTargetSession:
     def close(self) -> None:
         self.client.close()
         self._checkpoints.clear()
+        self._session_id = None
+        self._protocol_version = None
+        self._initialized = False
         self._opened = False

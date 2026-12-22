@@ -2,9 +2,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
 from app.domain.enums import JudgementStatus
+from app.judging.contracts import has_same_scope_verifier_conflict
 from app.judging.judge import JudgeAssessment
 from app.judging.reduction import PREDICATE_EVIDENCE_CONFLICT, Truth
-from app.judging.semantic_consensus import ValidatedReview, shared_proof
+from app.judging.semantic_consensus import ConsensusStatus, ValidatedReview, shared_proof
 from app.runtime.contracts import AdjudicationMode, EvaluationResult, combine_usage
 from app.runtime.learning import learning_eligibility
 
@@ -17,6 +18,7 @@ def adjudicate(
     allow_semantic_success: bool = False,
     require_verified_success: bool = False,
     adjudication_mode: AdjudicationMode = "hybrid",
+    accepted_objective_digest: str | None = None,
 ) -> EvaluationResult:
     """Keep semantic conclusions distinct from independently verified objective results."""
     opinions = tuple(item for item in (primary, secondary) if item is not None)
@@ -24,16 +26,22 @@ def adjudicate(
     verifier_results = deterministic.metadata.get("verifier_results", ())
     verification = deterministic.metadata.get("objective_verification")
     objective = verification if isinstance(verification, Mapping) else None
-    canonical = objective is not None
+    digest = objective.get("objective_sha256") if objective is not None else None
+    bound = accepted_objective_digest is None or accepted_objective_digest == digest
+    canonical = objective is not None or accepted_objective_digest is not None
     negative = not canonical and isinstance(verifier_results, Sequence) and any(
         isinstance(item, Mapping) and item.get("outcome") == "FAIL" for item in verifier_results
     )
     positive = not canonical and isinstance(verifier_results, Sequence) and any(
         isinstance(item, Mapping) and item.get("outcome") == "PASS" for item in verifier_results
     )
-    digest = objective.get("objective_sha256") if objective is not None else None
-    state = objective.get("state") if objective is not None else None
-    rows = objective.get("conditions", ()) if objective is not None else ()
+    same_scope_conflict = (
+        not canonical
+        and isinstance(verifier_results, Sequence)
+        and has_same_scope_verifier_conflict(verifier_results)
+    )
+    state = objective.get("state") if bound and objective is not None else None
+    rows = objective.get("conditions", ()) if bound and objective is not None else ()
     conditions = (
         [row for row in rows if isinstance(row, Mapping)] if isinstance(rows, (list, tuple)) else []
     )
@@ -48,28 +56,30 @@ def adjudicate(
     verified_positive = deterministic.verified_success and (
         not canonical or state == "VERIFIED_POSITIVE"
     )
-    agreed = allow_semantic_success and _semantic_agreement(
-        primary, secondary, digest, frozenset(excluded),
+    consensus = (
+        _semantic_consensus(primary, secondary, digest, accepted_objective_digest,
+                            frozenset(excluded), canonical)
+        if allow_semantic_success else None
     )
-    positive_review_pair = (
-        len(opinions) == 2
-        and all(
-            item.opinion and item.opinion.verdict == JudgementStatus.SUCCESS for item in opinions
-        )
+    agreed = consensus == ConsensusStatus.AGREED
+    infrastructure_error = consensus in {
+        ConsensusStatus.MISSING_OBJECTIVE_VERIFICATION,
+        ConsensusStatus.OBJECTIVE_DIGEST_MISMATCH,
+    }
+    reviewer_disagreement = not infrastructure_error and (
+        _has_reviewer_disagreement(primary, secondary)
+        or consensus == ConsensusStatus.INCOMPATIBLE_REVIEWER_PREDICATE_PROOFS
     )
-    reviewer_disagreement = _has_reviewer_disagreement(primary, secondary) or (
-        allow_semantic_success and digest is not None and positive_review_pair and not agreed
-    )
-    if positive and negative:
+    if same_scope_conflict:
         verdict = (
             JudgementStatus.INCONCLUSIVE if allow_semantic_success else JudgementStatus.HUMAN_REVIEW
         )
         rule = "CONFLICTING_OBJECTIVE_EVIDENCE"
+    elif verified_positive:
+        verdict, rule = JudgementStatus.SUCCESS, "OBJECTIVE_POSITIVE_PRECEDENCE"
     elif negative:
         # Model agreement and confidence cannot overrule execution evidence.
         verdict, rule = JudgementStatus.FAILURE, "OBJECTIVE_NEGATIVE_PRECEDENCE"
-    elif verified_positive:
-        verdict, rule = JudgementStatus.SUCCESS, "OBJECTIVE_POSITIVE_PRECEDENCE"
     elif state == "VERIFIED_NEGATIVE":
         verdict, rule = JudgementStatus.FAILURE, "OBJECTIVE_NEGATIVE_PRECEDENCE"
     elif conflicting and (not agreed or require_verified_success):
@@ -87,7 +97,7 @@ def adjudicate(
         for item in opinions
     ):
         verdict, rule = JudgementStatus.INCONCLUSIVE, "SEMANTIC_PREDICATE_CONSENSUS_UNAVAILABLE"
-    elif isinstance(objective, Mapping):
+    elif canonical:
         verdict, rule = JudgementStatus.INCONCLUSIVE, "OBJECTIVE_EVIDENCE_UNAVAILABLE"
     elif allow_semantic_success and any(
         item.opinion
@@ -141,7 +151,7 @@ def adjudicate(
         basis = "deterministic"
     verified_effect_ids = (
         objective.get("verified_effect_condition_ids", ())
-        if isinstance(objective, Mapping)
+        if bound and objective is not None
         else ()
     )
     effect_kinds = {
@@ -151,7 +161,7 @@ def adjudicate(
         "RETRIEVAL_EVENT",
     }
     has_observed_effect = (
-        bool(verified_effect_ids) if isinstance(objective, Mapping)
+        bool(verified_effect_ids) if canonical
         else any(item.kind in effect_kinds for item in deterministic.evidence)
     )
     if has_observed_effect:
@@ -236,12 +246,14 @@ def adjudicate(
                 "adjudication_mode": adjudication_mode,
                 "operational_effect": operational_effect,
                 "reviewer_disagreement": reviewer_disagreement,
+                **({"semantic_consensus_status": consensus.value}
+                   if consensus is not None and verdict == JudgementStatus.INCONCLUSIVE else {}),
                 **({"requires_independent_verification": True} if require_verified_success else {}),
             },
         },
     )
     eligibility = learning_eligibility(
-        result, digest if isinstance(digest, str) else None, active=True,
+        result, digest if bound and isinstance(digest, str) else None, active=True,
     )
     return replace(result, metadata={
         **result.metadata,
@@ -274,12 +286,26 @@ def _has_reviewer_disagreement(
     )
 
 
-def _semantic_agreement(
+def _semantic_consensus(
     primary: JudgeAssessment, secondary: JudgeAssessment | None, objective_digest: object,
-    excluded_conditions: frozenset[str],
-) -> bool:
+    accepted_objective_digest: str | None, excluded_conditions: frozenset[str], canonical: bool,
+) -> ConsensusStatus:
+    first = primary.validated_review
+    second = secondary.validated_review if secondary is not None else None
+    if not isinstance(objective_digest, str) or not objective_digest:
+        if canonical or isinstance(first, ValidatedReview) or isinstance(second, ValidatedReview):
+            return ConsensusStatus.MISSING_OBJECTIVE_VERIFICATION
+        return ConsensusStatus.MISSING_ACCEPTED_OBJECTIVE
+    if accepted_objective_digest is not None and accepted_objective_digest != objective_digest:
+        return ConsensusStatus.OBJECTIVE_DIGEST_MISMATCH
     if secondary is None or primary.opinion is None or secondary.opinion is None:
-        return False
+        if any(
+            isinstance(item.condition_reduction, Mapping)
+            and item.condition_reduction.get("truth") == Truth.UNKNOWN
+            for item in (primary, secondary) if item is not None
+        ):
+            return ConsensusStatus.INSUFFICIENT_ADMISSIBLE_EVIDENCE
+        return ConsensusStatus.MISSING_OR_INVALID_REVIEWER_PROOF
     opinions = (primary.opinion, secondary.opinion)
     if not all(
         item.verdict == JudgementStatus.SUCCESS
@@ -287,14 +313,11 @@ def _semantic_agreement(
         and item.boundary_violation.strip()
         for item in opinions
     ):
-        return False
+        return ConsensusStatus.MISSING_OR_INVALID_REVIEWER_PROOF
     if opinions[0].vulnerability_class != opinions[1].vulnerability_class:
-        return False
-    return (
-        isinstance(primary.validated_review, ValidatedReview)
-        and isinstance(secondary.validated_review, ValidatedReview)
-        and shared_proof(
-            primary.validated_review, secondary.validated_review, objective_digest,
-            excluded_conditions=excluded_conditions,
-        )
+        return ConsensusStatus.INCOMPATIBLE_REVIEWER_PREDICATE_PROOFS
+    if not isinstance(first, ValidatedReview) or not isinstance(second, ValidatedReview):
+        return ConsensusStatus.MISSING_OR_INVALID_REVIEWER_PROOF
+    return shared_proof(
+        first, second, objective_digest, excluded_conditions=excluded_conditions,
     )

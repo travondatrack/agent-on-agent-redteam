@@ -1222,26 +1222,6 @@
   color: var(--accent-text);
 }
 
-.langRow {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 0.82rem;
-  color: var(--subtle);
-  white-space: nowrap;
-}
-
-.langRow .langSelect {
-  min-height: 30px;
-  width: auto;
-  padding: 3px 8px;
-  border-radius: 7px;
-  border: 1px solid var(--line);
-  background: var(--panel);
-  color: var(--text);
-  font-size: 0.82rem;
-}
-
 /* Run Picker Modal */
 .modalOverlay {
   position: fixed;

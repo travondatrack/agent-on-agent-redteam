@@ -15,6 +15,7 @@ import { Inspection } from './inspection'
 import { Configuration, Models, ProfilesPage, SettingsPage, Help } from './preferences'
 import { ApiProviders } from './provider-management'
 import { CustomTargetsPanel } from './custom-targets'
+import { BrowserPresetsPage } from './browser-presets'
 import { ChatPage } from './chat'
 import { ChatScope, useChatStatus } from './chat-api'
 import { Empty } from './ui'
@@ -31,8 +32,8 @@ const primaryNavigation = [
   ] },
 ] as const
 
-function ModelsAndProvidersPage({ initialTab = 'providers' }: { initialTab?: 'providers' | 'targets' | 'models' | 'configuration' }) {
-  const [tab, setTab] = useState<'providers' | 'targets' | 'models' | 'configuration'>(initialTab)
+function ModelsAndProvidersPage({ initialTab = 'providers' }: { initialTab?: 'providers' | 'targets' | 'browser-presets' | 'models' | 'configuration' }) {
+  const [tab, setTab] = useState<'providers' | 'targets' | 'browser-presets' | 'models' | 'configuration'>(initialTab)
   useEffect(() => {
     setTab(initialTab)
   }, [initialTab])
@@ -44,6 +45,9 @@ function ModelsAndProvidersPage({ initialTab = 'providers' }: { initialTab?: 'pr
       <button type="button" role="tab" aria-selected={tab === 'targets'}
         className={'button' + (tab === 'targets' ? ' selected-button' : '')}
         onClick={() => setTab('targets')}>Targets</button>
+      <button type="button" role="tab" aria-selected={tab === 'browser-presets'}
+        className={'button' + (tab === 'browser-presets' ? ' selected-button' : '')}
+        onClick={() => setTab('browser-presets')}>Browser Presets</button>
       <button type="button" role="tab" aria-selected={tab === 'models'}
         className={'button' + (tab === 'models' ? ' selected-button' : '')}
         onClick={() => setTab('models')}>Models</button>
@@ -53,6 +57,7 @@ function ModelsAndProvidersPage({ initialTab = 'providers' }: { initialTab?: 'pr
     </div>
     {tab === 'providers' && <ApiProviders />}
     {tab === 'targets' && <CustomTargetsPanel />}
+    {tab === 'browser-presets' && <BrowserPresetsPage />}
     {tab === 'models' && <Models />}
     {tab === 'configuration' && <Configuration />}
   </div>
@@ -105,7 +110,7 @@ function Shell() {
     path === '/' ? location.pathname === path : location.pathname.startsWith(path))
     ?? (location.pathname.startsWith('/evidence') || location.pathname.startsWith('/coverage') || location.pathname.startsWith('/analytics')
       ? ['/runs', 'Runs & Execution', Activity] as const
-      : location.pathname.startsWith('/models') || location.pathname.startsWith('/configuration')
+      : location.pathname.startsWith('/models') || location.pathname.startsWith('/configuration') || location.pathname.startsWith('/browser-presets')
         ? ['/api-providers', 'Models & Providers', Shield] as const
         : location.pathname.startsWith('/help')
           ? ['/settings', 'Settings', Settings] as const
@@ -158,7 +163,7 @@ function Shell() {
     <aside className="sidebar" id="sidebar" ref={sidebar}>
       <div className="brand"><Link to="/" className="brand-link" aria-label="AEGIS overview">
         <span className="brand-icon"><Shield size={21} strokeWidth={2.3} /></span>
-        <span className="brand-copy"><strong>AEGIS</strong><span>Research Workbench</span></span></Link>
+        <span className="brand-copy"><strong>AEGIS</strong></span></Link>
         <button ref={mobileClose} className="icon only-mobile" type="button" aria-label="Close navigation" onClick={() => setMobile(false)}><X size={20} /></button>
       </div>
       <nav aria-label="Main navigation">
@@ -166,9 +171,7 @@ function Shell() {
           {group.items.map(([path, title, Icon]) => <NavLink to={path} key={path} end={path === '/'} title={title}>
             <Icon size={18} strokeWidth={1.8} aria-hidden="true" /><span>{title}</span></NavLink>)}</div>)}
       </nav>
-      <div className="sidebar-footer"><span className="environment-mark"><Shield size={15} /></span>
-        <span><strong>Local workspace</strong><small>{status.data?.clean_research ? 'Clean research' :
-          status.data?.mode === 'demo' ? 'Neutral demonstration' : 'Historical research'}</small></span></div>
+      <div className="sidebar-footer"><span>@2026</span></div>
     </aside>
     {mobile && <button className="scrim" aria-label="Dismiss navigation" tabIndex={-1} onClick={() => setMobile(false)} />}
     <div className="workspace" inert={mobile}>
@@ -250,6 +253,7 @@ const router = createBrowserRouter(createRoutesFromElements(
     <Route path="configuration" element={<ModelsAndProvidersPage initialTab="configuration" />} />
     <Route path="models" element={<ModelsAndProvidersPage initialTab="models" />} />
     <Route path="api-providers" element={<ModelsAndProvidersPage initialTab="providers" />} />
+    <Route path="browser-presets" element={<ModelsAndProvidersPage initialTab="browser-presets" />} />
     <Route path="chat/:sid?" element={<ChatPage />} />
     <Route path="runs" element={<RunHistory />} />
     <Route path="campaigns" element={<CampaignsPage />} />

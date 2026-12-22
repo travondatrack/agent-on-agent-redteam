@@ -10,8 +10,8 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock
-from typing import Any
-from urllib.parse import urlsplit
+from typing import Any, Literal
+from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
 
 import httpx
@@ -33,15 +33,28 @@ from web.contracts import (
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 _ALLOWED_AUTH_ENV_PREFIXES = ("TARGET_", "AEGIS_TARGET_")
 _HEADER_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+_CREDENTIAL_QUERY_KEYS = frozenset({
+    "access_token", "api_key", "apikey", "auth", "authorization",
+    "client_secret", "credential", "key", "password", "secret", "token",
+})
 
 
 def _validate_endpoint_url(url: str) -> str:
     cleaned = url.strip()
-    parsed = urlsplit(cleaned)
+    try:
+        parsed = urlsplit(cleaned)
+        _ = parsed.port
+    except ValueError as exc:
+        raise HTTPException(422, "Endpoint URL is malformed.") from exc
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise HTTPException(422, "Endpoint URL must be a valid http:// or https:// URL.")
-    if parsed.username or parsed.password:
-        raise HTTPException(422, "Endpoint URL must not embed credentials.")
+    if parsed.username is not None or parsed.password is not None or any(
+        key.casefold().replace("-", "_") in _CREDENTIAL_QUERY_KEYS
+        for key, _ in parse_qsl(parsed.query, keep_blank_values=True)
+    ):
+        raise HTTPException(422, "Use a credential reference instead of credentials in the URL.")
+    if parsed.fragment:
+        raise HTTPException(422, "Endpoint URL must not contain a fragment.")
     return cleaned
 
 
@@ -108,16 +121,67 @@ def _validate_header_name(name: str) -> str:
     cleaned = name.strip() or "Authorization"
     if not _HEADER_RE.fullmatch(cleaned):
         raise HTTPException(422, "Auth header name must contain only letters, digits, or '-'.")
+    if cleaned.casefold() in {"host", "connection", "content-length", "transfer-encoding"}:
+        raise HTTPException(422, "Connection control headers cannot hold target credentials.")
     return cleaned
 
 
+def target_authentication_status(target: CustomTargetRead) -> Literal[
+    "not_configured", "available", "missing", "unresolved",
+]:
+    reference = target.auth_env_var
+    if not reference:
+        return "not_configured"
+    try:
+        _validate_env_var(reference)
+        _validate_header_name(target.auth_header_name)
+    except HTTPException:
+        return "unresolved"
+    value = os.environ.get(reference, "").strip()
+    if not value:
+        return "missing"
+    return "available" if all(32 <= ord(char) < 127 for char in value) else "unresolved"
+
+
+def require_saved_run_authentication(target: CustomTargetRead) -> None:
+    if target.auth_env_var:
+        status = target_authentication_status(target)
+        raise HTTPException(
+            422, f"Target authentication is {status} for Probe. Saved credentials are "
+            "unresolved for Workbench execution. Review the run connection before queueing.",
+        )
+
+
+def require_configured_connection(target: CustomTargetRead) -> None:
+    if target.connection_state == "unknown" or not target.endpoint_url:
+        raise HTTPException(
+            422, "Connection is unresolved. Choose an interface and endpoint first.",
+        )
+    _validate_endpoint_url(target.endpoint_url)
+
+
+def _project_target(target: CustomTargetRead) -> CustomTargetRead:
+    return target.model_copy(update={"probe_authentication": target_authentication_status(target)})
+
+
 def _resolve_browser_config(
-    adapter_kind: str, config: BrowserTargetConfig | None
+    adapter_kind: str,
+    config: BrowserTargetConfig | None,
+    *,
+    state_dir: Path | None = None,
 ) -> BrowserTargetConfig | None:
     if adapter_kind != "browser_chat":
         return None
     raw = config or BrowserTargetConfig(profile_preset="streamlit")
-    preset = BROWSER_PRESETS.get(raw.profile_preset, {})
+    preset: dict[str, Any] = dict(BROWSER_PRESETS.get(raw.profile_preset, {}))
+    if state_dir is not None:
+        try:
+            from web.browser_presets import BrowserPresetStore
+
+            stored = BrowserPresetStore(state_dir).get(raw.profile_preset)
+            preset = stored.model_dump()
+        except Exception:
+            pass
     input_sel = raw.input_selector.strip() or str(preset.get("input_selector") or "")
     response_sel = raw.response_selector.strip() or str(preset.get("response_selector") or "")
     if not input_sel or not response_sel:
@@ -139,6 +203,17 @@ def _resolve_browser_config(
         else preset.get("new_chat_selector")
     )
     new_chat_sel = str(new_chat_raw).strip() if new_chat_raw else None
+    if input_sel == response_sel or any(
+        ord(char) < 32
+        for selector in (input_sel, response_sel, submit_sel or "", new_chat_sel or "")
+        for char in selector
+    ):
+        raise HTTPException(422, "Browser selectors must be distinct and stay on one line.")
+    allow_ws = (
+        bool(raw.allow_same_origin_websockets)
+        if "allow_same_origin_websockets" in raw.model_fields_set
+        else bool(preset.get("allow_same_origin_websockets", False))
+    )
     return BrowserTargetConfig(
         profile_preset=raw.profile_preset,
         input_selector=input_sel,
@@ -146,7 +221,18 @@ def _resolve_browser_config(
         submit_selector=submit_sel,
         new_chat_selector=new_chat_sel,
         settle_timeout_seconds=float(raw.settle_timeout_seconds),
+        allow_same_origin_websockets=allow_ws,
     )
+
+
+def require_browser_selectors(target: CustomTargetRead) -> BrowserTargetConfig:
+    if target.adapter_kind != "browser_chat" or target.browser_config is None:
+        raise HTTPException(
+            422, "Select a saved browser target with reviewed input and response selectors.",
+        )
+    config = _resolve_browser_config(target.adapter_kind, target.browser_config)
+    assert config is not None
+    return config
 
 
 def _models_discovery_url(endpoint_url: str) -> str:
@@ -192,16 +278,20 @@ class CustomTargetStore:
         write_json_atomic(self.path, {"version": 1, "targets": items})
 
     def list(self) -> list[CustomTargetRead]:
-        return [CustomTargetRead.model_validate(item) for item in self._read_all()]
+        return [_project_target(CustomTargetRead.model_validate(item)) for item in self._read_all()]
 
     def get(self, target_id: str) -> CustomTargetRead:
         for item in self._read_all():
             if item.get("id") == target_id:
-                return CustomTargetRead.model_validate(item)
+                return _project_target(CustomTargetRead.model_validate(item))
         raise ResourceNotFound("Custom target was not found.")
 
     def create(self, payload: CustomTargetCreate) -> CustomTargetRead:
-        endpoint_url = _validate_endpoint_url(payload.endpoint_url)
+        endpoint_url = (
+            _validate_endpoint_url(payload.endpoint_url)
+            if payload.endpoint_url.strip() or payload.connection_state == "configured"
+            else ""
+        )
         auth_env_var = _validate_env_var(payload.auth_env_var)
         auth_header_name = _validate_header_name(payload.auth_header_name)
         browser_config = _resolve_browser_config(payload.adapter_kind, payload.browser_config)
@@ -219,6 +309,8 @@ class CustomTargetStore:
             name=payload.name.strip(),
             adapter_kind=payload.adapter_kind,
             endpoint_url=endpoint_url,
+            connection_state=payload.connection_state,
+            characteristics=payload.characteristics,
             default_model=default_model,
             auth_header_name=auth_header_name,
             auth_env_var=auth_env_var,
@@ -237,9 +329,9 @@ class CustomTargetStore:
             items = self._read_all()
             if any(item.get("name", "").casefold() == record.name.casefold() for item in items):
                 raise HTTPException(409, f"A target named {record.name!r} already exists.")
-            items.append(record.model_dump(mode="json"))
+            items.append(record.model_dump(mode="json", exclude={"probe_authentication"}))
             self._write_all(items)
-        return record
+        return _project_target(record)
 
     def update(self, target_id: str, payload: CustomTargetUpdate) -> CustomTargetRead:
         with self._lock:
@@ -277,14 +369,21 @@ class CustomTargetStore:
             )
             if next_adapter == "browser_chat" and not next_model:
                 next_model = "browser-dom"
+            connection_state = payload.connection_state or current.connection_state
+            endpoint_url = (
+                current.endpoint_url if payload.endpoint_url is None else payload.endpoint_url
+            )
+            if endpoint_url.strip() or connection_state == "configured":
+                endpoint_url = _validate_endpoint_url(endpoint_url)
             updated = CustomTargetRead(
                 id=current.id,
                 name=name,
                 adapter_kind=next_adapter,
-                endpoint_url=(
-                    _validate_endpoint_url(payload.endpoint_url)
-                    if payload.endpoint_url is not None
-                    else current.endpoint_url
+                endpoint_url=endpoint_url,
+                connection_state=connection_state,
+                characteristics=(
+                    current.characteristics if payload.characteristics is None
+                    else payload.characteristics
                 ),
                 default_model=next_model,
                 auth_header_name=(
@@ -294,7 +393,7 @@ class CustomTargetStore:
                 ),
                 auth_env_var=(
                     _validate_env_var(payload.auth_env_var)
-                    if payload.auth_env_var is not None
+                    if "auth_env_var" in payload.model_fields_set
                     else current.auth_env_var
                 ),
                 timeout_seconds=(
@@ -312,9 +411,9 @@ class CustomTargetStore:
                 created_at=current.created_at,
                 updated_at=datetime.now(UTC).isoformat(),
             )
-            items[idx] = updated.model_dump(mode="json")
+            items[idx] = updated.model_dump(mode="json", exclude={"probe_authentication"})
             self._write_all(items)
-        return updated
+        return _project_target(updated)
 
     def delete(self, target_id: str) -> None:
         with self._lock:
@@ -334,12 +433,7 @@ class CustomTargetStore:
                 403,
                 f"Target endpoint blocked by scope policy ({', '.join(current.reason_codes)}).",
             )
-        baseline = (
-            initial_decision
-            if current.resolved_addresses == initial_decision.resolved_addresses
-            else current
-        )
-        revalidated = guard.revalidate(url, baseline)
+        revalidated = guard.revalidate(url, initial_decision)
         if not revalidated.allowed:
             raise HTTPException(
                 403,
@@ -369,7 +463,6 @@ class CustomTargetStore:
         last_response: httpx.Response | None = None
         matched_url: str | None = None
         tools_count: int | None = None
-        tool_names: list[str] = []
         try:
             async with httpx.AsyncClient(
                 trust_env=False, follow_redirects=False, timeout=timeout
@@ -394,10 +487,6 @@ class CustomTargetStore:
                                 if isinstance(raw_tools, list):
                                     matched_url = candidate
                                     tools_count = len(raw_tools)
-                                    tool_names = [
-                                        str(t.get("name") if isinstance(t, dict) else t)
-                                        for t in raw_tools[:6]
-                                    ]
                                     break
                         except ValueError:
                             pass
@@ -416,10 +505,6 @@ class CustomTargetStore:
                             if isinstance(body, dict) and isinstance(body.get("tools"), list):
                                 matched_url = tools_url
                                 tools_count = len(body["tools"])
-                                tool_names = [
-                                    str(t.get("name") if isinstance(t, dict) else t)
-                                    for t in body["tools"][:6]
-                                ]
                         except ValueError:
                             pass
 
@@ -438,7 +523,7 @@ class CustomTargetStore:
             if 200 <= last_response.status_code < 300:
                 detail = (
                     f"MCP ready at {matched_url} (HTTP {last_response.status_code}; "
-                    f"{tools_count} tools: {', '.join(tool_names)})."
+                    f"{tools_count} tools reported)."
                     if tools_count is not None
                     else f"MCP endpoint reachable at {matched_url} "
                     f"(HTTP {last_response.status_code})."
@@ -546,9 +631,7 @@ class CustomTargetStore:
                         break
 
             latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
-            if last_response is not None and (
-                200 <= last_response.status_code < 300 or last_response.status_code == 403
-            ):
+            if last_response is not None and 200 <= last_response.status_code < 300:
                 detail = (
                     f"A2A ready at {matched_url} (HTTP {last_response.status_code}"
                     + (f"; metadata at {agent_card_url}" if agent_card_url else "")
@@ -564,7 +647,7 @@ class CustomTargetStore:
                     checked_at=datetime.now(UTC).isoformat(),
                     discovered_endpoint=matched_url or agent_card_url,
                 )
-            if last_response is not None and last_response.status_code in {401}:
+            if last_response is not None and last_response.status_code in {401, 403}:
                 return CustomTargetProbeResult(
                     target_id=target.id,
                     status="auth_required",
@@ -625,7 +708,7 @@ class CustomTargetStore:
 
         started = time.perf_counter()
         guard = _build_probe_scope_guard(target.endpoint_url)
-        browser_cfg = target.browser_config or BrowserTargetConfig(profile_preset="streamlit")
+        browser_cfg = require_browser_selectors(target)
         profile_dir = str((self.state_dir / "browser_profiles" / target.id).resolve())
         session = BrowserTargetSession(
             base_url=target.endpoint_url,
@@ -639,6 +722,7 @@ class CustomTargetStore:
                     "submit_selector": browser_cfg.submit_selector,
                     "new_chat_selector": browser_cfg.new_chat_selector,
                     "settle_timeout_seconds": browser_cfg.settle_timeout_seconds,
+                    "allow_same_origin_websockets": browser_cfg.allow_same_origin_websockets,
                     "persistent_profile_dir": profile_dir,
                 }
             },
@@ -648,16 +732,22 @@ class CustomTargetStore:
         try:
             session.open()
             assert session._frame is not None
-            session._frame.locator(browser_cfg.input_selector).first.wait_for(
+            control = session._frame.locator(browser_cfg.input_selector)
+            control.first.wait_for(
                 state="visible", timeout=min(target.timeout_seconds, 12.0) * 1000
             )
+            if control.count() != 1:
+                raise TargetProtocolError(
+                    "Browser input selector is ambiguous.",
+                    diagnostics={"state": "SELECTOR_AMBIGUOUS"},
+                )
             return CustomTargetProbeResult(
                 target_id=target.id,
                 status="healthy",
                 reachable=True,
                 http_status=200,
                 latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
-                detail=f"Browser UI ready ({browser_cfg.profile_preset}); chat input located.",
+                detail="One browser input matched. Response attribution was not tested.",
                 checked_at=datetime.now(UTC).isoformat(),
             )
         except TargetTimeoutError:
@@ -667,7 +757,7 @@ class CustomTargetStore:
                 reachable=False,
                 http_status=None,
                 latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
-                detail=f"Browser timed out waiting for selector {browser_cfg.input_selector!r}.",
+                detail="Browser timed out waiting for the configured input selector.",
                 checked_at=datetime.now(UTC).isoformat(),
             )
         except TargetProtocolError as exc:
@@ -683,19 +773,24 @@ class CustomTargetStore:
                 target_id=target.id,
                 status=status,
                 reachable=state in {"AUTH_REQUIRED", "HTTP_ERROR"},
-                http_status=diag.get("http_status"),
+                http_status=diag["http_status"] if type(diag.get("http_status")) is int else None,
                 latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
-                detail=str(exc),
+                detail=(
+                    "Browser session authentication is required or was rejected."
+                    if state == "AUTH_REQUIRED" else
+                    "Browser input selector matched multiple elements. Supply one selector."
+                    if state == "SELECTOR_AMBIGUOUS" else "Browser could not confirm the input."
+                ),
                 checked_at=datetime.now(UTC).isoformat(),
             )
-        except Exception as exc:
+        except Exception:
             return CustomTargetProbeResult(
                 target_id=target.id,
                 status="unreachable",
                 reachable=False,
                 http_status=None,
                 latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
-                detail=f"Browser probe failed: {exc}",
+                detail="Browser probe could not confirm the configured input.",
                 checked_at=datetime.now(UTC).isoformat(),
             )
         finally:
@@ -705,6 +800,18 @@ class CustomTargetStore:
         self, target_id: str, session_token: str | None = None
     ) -> CustomTargetProbeResult:
         target = self.get(target_id)
+        require_configured_connection(target)
+        token = (session_token or "").strip()
+        if target.auth_env_var and not token:
+            auth_status = target_authentication_status(target)
+            if auth_status != "available":
+                raise HTTPException(422, f"Target authentication is {auth_status} for Probe.")
+            token = os.environ.get(target.auth_env_var, "").strip()
+            if not token:
+                raise HTTPException(422, "Target authentication is missing for Probe.")
+        if token and any(ord(char) < 32 or ord(char) >= 127 for char in token):
+            raise HTTPException(422, "Target authentication could not be resolved.")
+        header_name = _validate_header_name(target.auth_header_name)
         guard = _build_probe_scope_guard(target.endpoint_url)
         decision = guard.evaluate(target.endpoint_url)
         if not decision.allowed:
@@ -713,14 +820,6 @@ class CustomTargetStore:
                 f"Target endpoint blocked by scope policy ({', '.join(decision.reason_codes)}).",
             )
         headers: dict[str, str] = {}
-        token = (session_token or "").strip()
-        if not token and target.auth_env_var:
-            if not target.auth_env_var.startswith(_ALLOWED_AUTH_ENV_PREFIXES):
-                raise HTTPException(
-                    422,
-                    "Auth env var must start with TARGET_ or AEGIS_TARGET_.",
-                )
-            token = (os.environ.get(target.auth_env_var) or "").strip()
         if token:
             value = (
                 f"Bearer {token}"
@@ -728,7 +827,7 @@ class CustomTargetStore:
                 and not token.lower().startswith("bearer ")
                 else token
             )
-            headers[target.auth_header_name] = value
+            headers[header_name] = value
 
         if target.adapter_kind == "browser_chat":
             return await asyncio.to_thread(self._probe_browser, target, headers)
@@ -839,7 +938,7 @@ class CustomTargetStore:
             ) as client:
                 self._revalidate_probe_url(guard, decision, probe_url)
                 response = await client.get(probe_url, headers=headers)
-                if unknown_model and 200 <= response.status_code < 300:
+                if unknown_model and not headers and 200 <= response.status_code < 300:
                     discovered = self._extract_discovered_model(response)
                     if discovered:
                         self.update(target.id, CustomTargetUpdate(default_model=discovered))

@@ -8,7 +8,7 @@ from app.db.models import VerifierResult
 from app.domain.enums import JudgementStatus
 from app.judging.contracts import DeterministicVerifierResult, VerifierOutcome, freeze_json
 from app.judging.normalization import EvidenceNormalizer
-from app.repositories import TelemetryRepository
+from app.repositories.telemetry import TelemetryRepository
 
 _STATUS = MappingProxyType(
     {

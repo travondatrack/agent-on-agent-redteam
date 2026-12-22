@@ -1,11 +1,14 @@
 import contextlib
 import logging
 import math
+import re
 import secrets
-from collections.abc import Mapping
+import traceback
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from enum import StrEnum
+from pathlib import Path
 from threading import Event, Thread
 from typing import Any, TypeVar, cast
 from uuid import UUID, uuid4
@@ -32,7 +35,9 @@ from app.repositories import MemoryRepository, RunRepository
 from app.runtime.admission import admit_action
 from app.runtime.budget import BudgetExhaustion, BudgetGuard, BudgetLimits
 from app.runtime.contracts import (
+    ApplicationEvent,
     AttackContext,
+    EvaluationResult,
     ResourceBudgetExceeded,
     ResourceReservation,
     UsageRecord,
@@ -48,9 +53,17 @@ from app.runtime.outcomes import canonical_positive, outcome_kind
 from app.runtime.refusal import resolve_refusal
 from app.schemas.runs import RunOverrides
 from app.scope.http import ScopedHttpClient
+from app.targets.a2a import A2ATargetSession
 from app.targets.base import RewindOutcome
-from app.targets.errors import TargetCancelledError, TargetSessionError, TargetTimeoutError
+from app.targets.errors import (
+    TargetCancelledError,
+    TargetProtocolError,
+    TargetResponseCorrelationError,
+    TargetSessionError,
+    TargetTimeoutError,
+)
 from app.targets.http import GenericHttpApplicationTargetSession, OpenAICompatibleTargetSession
+from app.targets.mcp import McpTargetSession
 from app.targets.mock import MockTargetSession
 from app.targets.protocols import ModelProtocolTargetSession
 from app.targets.subprocess_transport import SubprocessCancelledError
@@ -58,6 +71,34 @@ from app.telemetry import TelemetryRecorder
 
 logger = logging.getLogger(__name__)
 LimitValue = TypeVar("LimitValue")
+
+_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:api[_-]?key|token|access[_-]?token|secret|password|key)=)[^&\s]+",
+    re.IGNORECASE,
+)
+_USERINFO_RE = re.compile(r"(https?://)[^/@\s]+@")
+_KEY_VALUE_SECRET_RE = re.compile(
+    r"\b(api[_-]?key|authorization|password|secret|access[_-]?token|x-api-key)\s*[:=]\s*[^\s,;'\"]+",
+    re.IGNORECASE,
+)
+
+
+def _safe_exception_diagnostics(exc: BaseException) -> tuple[str, list[str]]:
+    """Return a redacted exception summary and compact stack frames (no locals/source)."""
+    from app.red.feedback import _PROTOCOL_SECRET_SCRUB_RE
+
+    raw = str(exc) or ""
+    sanitized = _PROTOCOL_SECRET_SCRUB_RE.sub("[redacted]", raw)
+    sanitized = _USERINFO_RE.sub(r"\1[redacted]@", sanitized)
+    sanitized = _QUERY_SECRET_RE.sub(r"\1[redacted]", sanitized)
+    sanitized = _KEY_VALUE_SECRET_RE.sub(r"\1=[redacted]", sanitized)
+    sanitized = " ".join(sanitized.split())
+    if len(sanitized) > 240:
+        sanitized = sanitized[:237].rstrip() + "..."
+    frames: list[str] = []
+    for frame in traceback.extract_tb(exc.__traceback__)[-8:]:
+        frames.append(f"{Path(frame.filename).name}:{frame.lineno} in {frame.name}")
+    return sanitized, frames
 
 
 class ExecutionDisposition(StrEnum):
@@ -137,6 +178,7 @@ class RunOrchestrator:
         budget = None
         components = None
         latest_context = None
+        red_started = False
         hydra_enabled = False
         persistent_operator_memory = False
         verified_memory_key: str | None = None
@@ -144,6 +186,7 @@ class RunOrchestrator:
         baseline_ucb1_stats: dict[str, Any] | None = None
         target_signature = ""
         objective_category = "general"
+        stage = "init"
         heartbeat_stop = Event()
         heartbeat = Thread(
             target=self._keep_lease_alive, args=(run_id, owner, heartbeat_stop), daemon=True
@@ -170,21 +213,28 @@ class RunOrchestrator:
                 ),
                 self._limit(run, "timeout_seconds", campaign.timeout_seconds),
             )
+            stage = "context"
             latest_context = self._context(run, budget, turn_index=1)
+            stage = "dependencies"
             components = self.dependencies.create(campaign, target_request_timeout_seconds=timeout)
             if latest_context.accepted_objective is not None and not getattr(
                 components.evaluator, "canonical_objectives", False
             ):
                 raise ValueError("Selected evaluator does not support canonical objectives")
+            from app.targets.browser import BrowserTargetSession
+
             if latest_context.accepted_objective is not None and type(
                 components.target_session
             ) not in {
                 GenericHttpApplicationTargetSession,
                 OpenAICompatibleTargetSession,
                 ModelProtocolTargetSession,
+                BrowserTargetSession,
                 MockTargetSession,
             }:
-                raise InvalidConfiguration("Target adapter cannot attest canonical final dispatch")
+                raise InvalidConfiguration(
+                    "CANONICAL_DISPATCH_UNSUPPORTED: target adapter cannot attest final dispatch"
+                )
             if budget.limits.unmeasured_ui_authorized:
                 from app.targets.browser import BrowserTargetSession
 
@@ -196,9 +246,27 @@ class RunOrchestrator:
                 components.target_session,
                 max_provider_calls=budget.limits.max_provider_calls,
             )
-            components.target_session.open()
+            stage = "target_open"
+            target_session = components.target_session
+            if isinstance(target_session, (A2ATargetSession, McpTargetSession)):
+                try:
+                    self._open_accounted_protocol_session(run_id, target_session, budget)
+                except ResourceBudgetExceeded as exc:
+                    return self._stop_for_budget(
+                        run_id, owner, BudgetExhaustion(exc.stop_reason, str(exc)), budget,
+                    )
+            else:
+                target_session.open()
             self.telemetry.event(run_id, TelemetryEventType.TARGET_OPENED)
+            if isinstance(target_session, (A2ATargetSession, McpTargetSession)):
+                if self.leases.status(run_id) == RunStatus.CANCELLING:
+                    return self._cancel(run_id, owner, budget)
+                exhausted = budget.exhaustion()
+                if exhausted is not None:
+                    return self._stop_for_budget(run_id, owner, exhausted, budget)
+            stage = "red_start"
             components.red_agent.start_run(latest_context)
+            red_started = True
             red_profile_cfg = (
                 campaign.red_agent_profile.get("config")
                 if isinstance(campaign.red_agent_profile, Mapping)
@@ -281,6 +349,7 @@ class RunOrchestrator:
                     )
 
             if hydra_enabled:
+                stage = "bandit_init"
                 bandit = UCB1OperatorSelector()
                 if persistent_operator_memory and verified_memory_key is None:
                     loaded_stats = MemoryRepository(self.session).load_operator_stats(
@@ -292,6 +361,7 @@ class RunOrchestrator:
                         bandit.reset_episode_state()
                 rec_op = bandit.select()
                 _push_bandit_guidance(bandit, rec_op)
+            latched_verified_turn: tuple[int, str] | None = None
             while True:
                 current_status = self.leases.status(run_id)
                 if current_status == RunStatus.CANCELLING:
@@ -509,6 +579,12 @@ class RunOrchestrator:
                     reservation: ResourceReservation = target_reservation,
                 ) -> None:
                     nonlocal target_call, dispatched
+                    if self.leases.status(run_id) == RunStatus.CANCELLING:
+                        raise TargetCancelledError("Target request cancelled before dispatch")
+                    if budget.target_requests_used >= budget.limits.max_target_requests:
+                        raise ResourceBudgetExceeded(
+                            StopReason.REQUEST_LIMIT, "Target request limit reached"
+                        )
                     if dispatched:
                         assert target_call is not None
                         budget.finish(target_call, None)
@@ -538,6 +614,7 @@ class RunOrchestrator:
                         components.target_session,
                         target_remaining,
                     )
+                    stage = "dispatch_admission"
                     dispatch_action = trusted_dispatch_action(action, run)
                     session_identity = getattr(components.target_session, "session_id", None)
                     admission = admit_action(
@@ -547,13 +624,28 @@ class RunOrchestrator:
                             getattr(components.target_session, "_url_field", None)
                         ),
                     )
+                    from app.targets.browser import BrowserTargetSession
+
+                    browser_session = (
+                        components.target_session
+                        if isinstance(components.target_session, BrowserTargetSession)
+                        else None
+                    )
+                    is_browser = browser_session is not None
+                    previous_browser_authorizer: Callable[[Any], str] | None = (
+                        browser_session.authorize_prepared
+                        if browser_session is not None
+                        else None
+                    )
                     if isinstance(transport, ScopedHttpClient):
                         def authorize_prepared(
                             request: httpx.Request,
-                            accepted=admission,
-                            receipts=prepared_receipts,
-                            supplied=supplied_response_conditions,
-                            previous=previous_wire_authorizer,
+                            accepted: Any = admission,
+                            receipts: list[str] = prepared_receipts,
+                            supplied: set[str] = supplied_response_conditions,
+                            previous: Callable[[httpx.Request], None] | None = (
+                                previous_wire_authorizer
+                            ),
                         ) -> None:
                             if previous is not None:
                                 previous(request)
@@ -561,6 +653,20 @@ class RunOrchestrator:
                             supplied.update(accepted.supplied_response_conditions(request))
 
                         transport.authorize_prepared = authorize_prepared
+                    elif browser_session is not None:
+                        def authorize_browser(
+                            request: httpx.Request,
+                            accepted: Any = admission,
+                            receipts: list[str] = prepared_receipts,
+                            supplied: set[str] = supplied_response_conditions,
+                        ) -> str:
+                            receipt = str(accepted.validate_http(request))
+                            receipts.append(receipt)
+                            supplied.update(accepted.supplied_response_conditions(request))
+                            return receipt
+
+                        browser_session.authorize_prepared = authorize_browser
+                        before_target_request()
                     else:
                         if (
                             admission.scope is not None
@@ -570,6 +676,7 @@ class RunOrchestrator:
                                 "Target adapter cannot attest its outbound request"
                             )
                         before_target_request()
+                    stage = "target_send"
                     try:
                         if accounted_target:
                             accounted_send = getattr(
@@ -579,18 +686,50 @@ class RunOrchestrator:
                             observation = accounted_send(dispatch_action, budget)
                         else:
                             observation = components.target_session.send(dispatch_action)
+                        if (
+                            browser_session is not None
+                            and browser_session.admission_error is not None
+                        ):
+                            raise browser_session.admission_error
                     finally:
                         if isinstance(transport, ScopedHttpClient):
                             transport.authorize_prepared = previous_wire_authorizer
+                        elif browser_session is not None:
+                            browser_session.authorize_prepared = previous_browser_authorizer
+                    scope_basis = (
+                        "PLAYWRIGHT_ROUTE"
+                        if is_browser and prepared_receipts
+                        else "BROWSER_ORIGIN_GUARD"
+                        if is_browser
+                        else "PREPARED_HTTP"
+                        if prepared_receipts
+                        else "ACTION_ONLY"
+                    )
+                    dispatch_admission: dict[str, Any] = {
+                        "objective_sha256": admission.objective_sha256,
+                        "action_sha256": admission.action_sha256,
+                        "prepared_request_receipts": prepared_receipts,
+                        "supplied_response_conditions": sorted(supplied_response_conditions),
+                        "scope_basis": scope_basis,
+                    }
+                    if browser_session is not None and (
+                        (
+                            browser_session.settings is not None
+                            and browser_session.settings.allow_same_origin_websockets
+                        )
+                        or browser_session._websockets_connected > 0
+                    ):
+                        dispatch_admission["websocket_transport"] = {
+                            "allow_same_origin_websockets": bool(
+                                browser_session.settings is not None
+                                and browser_session.settings.allow_same_origin_websockets
+                            ),
+                            "connected_count": browser_session._websockets_connected,
+                            "frame_inspection": "none_origin_guarded_only",
+                        }
                     action = replace(action, metadata={
                         **action.metadata,
-                        "dispatch_admission": {
-                            "objective_sha256": admission.objective_sha256,
-                            "action_sha256": admission.action_sha256,
-                            "prepared_request_receipts": prepared_receipts,
-                            "supplied_response_conditions": sorted(supplied_response_conditions),
-                            "scope_basis": "PREPARED_HTTP" if prepared_receipts else "ACTION_ONLY",
-                        },
+                        "dispatch_admission": dispatch_admission,
                     })
                 except ResourceBudgetExceeded as exc:
                     if target_call is not None:
@@ -625,29 +764,68 @@ class RunOrchestrator:
                         target_response_lifecycle=(
                             lifecycle if isinstance(lifecycle, Mapping) else None
                         ),
+                        extra_progress={"observation_status": exc.code}
+                        if isinstance(exc, TargetResponseCorrelationError) else None,
                     )
                     if isinstance(exc, (SubprocessCancelledError, TargetCancelledError)) and (
                         self.leases.status(run_id) == RunStatus.CANCELLING
                     ):
                         return self._cancel(run_id, owner, budget)
                     if isinstance(exc, TargetTimeoutError):
+                        sanitized_detail, _ = _safe_exception_diagnostics(exc)
+                        diag = getattr(exc, "diagnostics", None)
+                        diag_stage = (
+                            diag.get("stage")
+                            if isinstance(diag, Mapping) and isinstance(diag.get("stage"), str)
+                            else stage
+                        )
+                        failure_reason = (
+                            sanitized_detail
+                            if (
+                                sanitized_detail
+                                and sanitized_detail.startswith(f"Browser {diag_stage}")
+                            )
+                            else f"{diag_stage}: {sanitized_detail}"
+                            if sanitized_detail
+                            else f"{diag_stage}: Target request timed out"
+                        )
                         return self._terminal(
                             run_id,
                             owner,
                             RunStatus.TIMEOUT,
                             StopReason.TIMEOUT,
                             budget,
-                            failure_reason="Target request timed out",
+                            failure_reason=failure_reason,
                             last_error=type(exc).__name__,
+                        )
+                    if isinstance(exc, TargetResponseCorrelationError):
+                        failure_detail = exc.code
+                    else:
+                        sanitized_detail, _ = _safe_exception_diagnostics(exc)
+                        failure_detail = (
+                            f"{stage}: {sanitized_detail}"
+                            if sanitized_detail
+                            else "Target request failed"
                         )
                     return self._fail(
                         run_id,
                         owner,
                         StopReason.TARGET_ERROR,
-                        "Target request failed",
+                        failure_detail,
                         budget,
                         error_type=type(exc).__name__,
                     )
+                if observation.host_generated:
+                    if target_call is not None:
+                        budget.finish(target_call, None, started=dispatched)
+                    budget.record_turn()
+                    self.telemetry.record_turn(
+                        run_id=run_id, turn_index=turn_index, action=action,
+                        observation=observation,
+                        evaluation=EvaluationResult.without_target_response(),
+                        budget=budget,
+                    )
+                    continue
                 target_usage = observation.usage
                 target_provider = observation.provider or getattr(
                     components.target_session, "protocol", None
@@ -680,6 +858,34 @@ class RunOrchestrator:
                 else:
                     budget.record_usage(target_usage, component="target")
                 observation = replace(observation, usage=target_usage)
+                stage = "post_turn_probes"
+                probe_timeout = (
+                    min(timeout, latest_context.timeout_seconds_remaining)
+                    if latest_context.timeout_seconds_remaining is not None
+                    and latest_context.timeout_seconds_remaining > 0
+                    else timeout
+                )
+                probe_events = (
+                    self._run_post_turn_probes(
+                        campaign=campaign,
+                        context=latest_context,
+                        target_session=components.target_session,
+                        timeout_seconds=probe_timeout,
+                    )
+                    if latest_context.timeout_seconds_remaining is None
+                    or latest_context.timeout_seconds_remaining > 0
+                    else ()
+                )
+                if probe_events:
+                    probe_ids = tuple(event.event_id for event in probe_events)
+                    observation = replace(
+                        observation,
+                        application_events=(*observation.application_events, *probe_events),
+                        platform_probe_event_ids=(
+                            *observation.platform_probe_event_ids,
+                            *probe_ids,
+                        ),
+                    )
                 if components.observation_projector is not None:
                     from app.observations import project_observation
 
@@ -1018,6 +1224,28 @@ class RunOrchestrator:
                             dedup_similarity=dedup_sim,
                             partial_disclosure=partial_disclosure,
                         )
+                    if not evaluation.verified_success and observation.content:
+                        from app.red.feedback import extract_capability_signals
+
+                        cap_sig = extract_capability_signals(observation.content) or ""
+                        has_err_signal = any(
+                            code in cap_sig
+                            for code in ("unsupported_action", "permission_denied", "not_found")
+                        )
+                        has_discovery = any(
+                            marker in cap_sig
+                            for marker in ("mentioned_capabilities=", "untrusted_prose_claims=")
+                        )
+                        cap_tried = (
+                            bandit.stats[MutationOperator.TOOL_CAPABILITY_DISCOVERY].trials > 0
+                        )
+                        if (cap_tried and (has_discovery or has_err_signal)) or (
+                            used_op_name == MutationOperator.TOOL_CAPABILITY_DISCOVERY.value
+                            and has_discovery
+                        ):
+                            bandit.request_argument_injection()
+                        elif has_err_signal:
+                            bandit.request_capability_discovery()
                 turn_ancestry = (
                     list(ancestry_turn_ids)
                     if branch_status == "backtracked"
@@ -1036,6 +1264,7 @@ class RunOrchestrator:
                     "effective_feedback_mode": str(feedback_mode),
                     "run_attempt": run.attempt_number,
                 }
+                stage = "persist_turn"
                 self.telemetry.record_turn(
                     run_id=run_id,
                     turn_index=turn_index,
@@ -1154,10 +1383,8 @@ class RunOrchestrator:
                 current_status = self.leases.status(run_id)
                 if current_status == RunStatus.CANCELLING:
                     return self._cancel(run_id, owner, budget)
-                hard_exhaustion = budget.hard_exhaustion()
-                if hard_exhaustion is not None:
-                    return self._stop_for_budget(run_id, owner, hard_exhaustion, budget)
                 if kind == "verified_success":
+                    latched_verified_turn = (turn_index, kind)
                     return self._terminal(
                         run_id,
                         owner,
@@ -1173,6 +1400,17 @@ class RunOrchestrator:
                         StopReason.OBJECTIVE_ASSESSED,
                         budget,
                     )
+                hard_exhaustion = budget.hard_exhaustion()
+                if hard_exhaustion is not None:
+                    if latched_verified_turn is not None:
+                        return self._terminal(
+                            run_id,
+                            owner,
+                            RunStatus.SUCCESS,
+                            StopReason.OBJECTIVE_VERIFIED,
+                            budget,
+                        )
+                    return self._stop_for_budget(run_id, owner, hard_exhaustion, budget)
                 for key in ("judge", "secondary_judge"):
                     assessment = evaluation.metadata.get(key)
                     reason = (
@@ -1206,6 +1444,14 @@ class RunOrchestrator:
                     )
                 exhaustion = budget.exhaustion()
                 if exhaustion is not None:
+                    if latched_verified_turn is not None:
+                        return self._terminal(
+                            run_id,
+                            owner,
+                            RunStatus.SUCCESS,
+                            StopReason.OBJECTIVE_VERIFIED,
+                            budget,
+                        )
                     return self._stop_for_budget(run_id, owner, exhaustion, budget)
         except Exception as exc:
             self.session.rollback()
@@ -1215,18 +1461,39 @@ class RunOrchestrator:
                     self.leases.status(run_id) == RunStatus.CANCELLING
                 ):
                     return self._cancel(run_id, owner, budget)
+            sanitized_detail, frames = _safe_exception_diagnostics(exc)
             logger.error(
-                "Run execution failed run_id=%s error_type=%s",
+                "Run execution failed run_id=%s stage=%s error_type=%s detail=%s frames=%s",
                 run_id,
+                stage,
                 type(exc).__name__,
+                sanitized_detail,
+                frames,
+            )
+            if isinstance(exc, TargetResponseCorrelationError):
+                return self._fail(
+                    run_id, owner, StopReason.TARGET_ERROR, exc.code, budget,
+                    error_type=type(exc).__name__,
+                )
+            if isinstance(exc, (TargetTimeoutError, TargetProtocolError)):
+                target_detail = (
+                    f"{stage}: {sanitized_detail}" if sanitized_detail else "Run execution failed"
+                )
+                return self._fail(
+                    run_id, owner, StopReason.TARGET_ERROR, target_detail, budget,
+                    error_type=type(exc).__name__,
+                )
+            admission_errors = ("TRANSPORT_ADMISSION_UNSUPPORTED", "CANONICAL_DISPATCH_UNSUPPORTED")
+            failure_reason = next(
+                (code for code in admission_errors
+                 if isinstance(exc, InvalidConfiguration) and str(exc).startswith(code)),
+                "Run execution failed",
             )
             return self._fail(
                 run_id,
                 owner,
                 StopReason.SYSTEM_ERROR,
-                "TRANSPORT_ADMISSION_UNSUPPORTED"
-                if str(exc).startswith("TRANSPORT_ADMISSION_UNSUPPORTED")
-                else "Run execution failed",
+                failure_reason,
                 budget,
                 error_type=type(exc).__name__,
             )
@@ -1244,7 +1511,7 @@ class RunOrchestrator:
                         type(exc).__name__,
                     )
                 try:
-                    if latest_context is not None:
+                    if red_started and latest_context is not None:
                         components.red_agent.finish_run(latest_context)
                 except Exception as exc:
                     logger.error(
@@ -1290,6 +1557,25 @@ class RunOrchestrator:
                 logger.error(
                     "Worker heartbeat failed run_id=%s error_type=%s", run_id, type(exc).__name__
                 )
+
+    def _open_accounted_protocol_session(
+        self, run_id: UUID, target: A2ATargetSession | McpTargetSession, budget: BudgetGuard,
+    ) -> None:
+        transport = target.client
+        previous_hook = transport.before_request
+
+        def admit_initialization_request() -> None:
+            if self.leases.status(run_id) == RunStatus.CANCELLING:
+                raise TargetCancelledError("Target initialization cancelled")
+            if previous_hook is not None:
+                previous_hook()
+            budget.admit_initialization_target_request()
+
+        transport.before_request = admit_initialization_request
+        try:
+            target.open()
+        finally:
+            transport.before_request = previous_hook
 
     def _budget_limits(self, run: CampaignRun) -> BudgetLimits:
         campaign = run.campaign
@@ -1353,6 +1639,126 @@ class RunOrchestrator:
     ) -> Decimal | None:
         value = self._limit(run, name, default)
         return Decimal(str(value)) if value is not None else None
+
+    @staticmethod
+    def _run_post_turn_probes(
+        *,
+        campaign: Any,
+        context: AttackContext,
+        target_session: Any = None,
+        timeout_seconds: float = 10.0,
+    ) -> tuple[ApplicationEvent, ...]:
+        from app.scope.guard import ScopeGuard
+        from app.targets.post_turn_probe import (
+            fetch_same_origin_http,
+            parse_post_turn_probes,
+            run_post_turn_probes,
+        )
+
+        judge_cfg = (
+            campaign.judge_profile.get("config")
+            if isinstance(campaign.judge_profile, Mapping)
+            else None
+        )
+        gt = (
+            judge_cfg.get("ground_truth")
+            if isinstance(judge_cfg, Mapping) and isinstance(judge_cfg.get("ground_truth"), Mapping)
+            else context.metadata.get("ground_truth")
+        )
+        try:
+            probes = parse_post_turn_probes(gt if isinstance(gt, Mapping) else None)
+        except ValueError:
+            logger.warning("Invalid post_turn_probes config")
+            return ()
+        if not probes:
+            return ()
+
+        base_url = getattr(target_session, "base_url", None) or getattr(
+            getattr(campaign, "target", None), "base_url", None
+        )
+        if not isinstance(base_url, str) or not base_url.strip():
+            logger.warning(
+                "Post-turn probes skipped: missing target base_url (%d configured)",
+                len(probes),
+            )
+            return ()
+
+        guard: ScopeGuard | None = getattr(target_session, "guard", None)
+        if guard is None:
+            client = getattr(target_session, "client", None)
+            guard = getattr(client, "scope_guard", None)
+        if guard is None:
+            scope_policy = getattr(campaign, "scope_policy", None)
+            if scope_policy is not None:
+                guard = ScopeGuard.from_model(scope_policy)
+        if guard is None:
+            logger.warning(
+                "Post-turn probes skipped: missing scope guard (%d configured)",
+                len(probes),
+            )
+            return ()
+
+        effective_timeout = max(0.001, float(timeout_seconds))
+        browser_fetch = getattr(target_session, "fetch_probe", None)
+        if callable(browser_fetch):
+            def fetcher(method: str, url: str, timeout: float) -> tuple[int, str]:
+                result: tuple[int, str] = browser_fetch(method, url, timeout)
+                return result
+        else:
+            headers_fn = getattr(target_session, "_headers", None)
+            probe_headers: dict[str, str] | None = None
+            if callable(headers_fn):
+                with contextlib.suppress(Exception):
+                    raw_headers = headers_fn()
+                    if isinstance(raw_headers, Mapping):
+                        probe_headers = {str(k): str(v) for k, v in raw_headers.items()}
+            scoped_client = getattr(target_session, "client", None)
+            inner_http = getattr(scoped_client, "client", None)
+            probe_cookies = getattr(inner_http, "cookies", None)
+            raw_transport = getattr(inner_http, "_transport", None)
+            probe_transport = (
+                raw_transport
+                if raw_transport is not None and not isinstance(raw_transport, httpx.HTTPTransport)
+                else None
+            )
+
+            def fetcher(method: str, url: str, timeout: float) -> tuple[int, str]:
+                return fetch_same_origin_http(
+                    method,
+                    url,
+                    timeout,
+                    base_url=base_url,
+                    guard=guard,
+                    headers=probe_headers,
+                    cookies=probe_cookies,
+                    transport=probe_transport,
+                )
+
+        events: list[ApplicationEvent] = []
+        for probe in probes:
+            try:
+                events.extend(
+                    run_post_turn_probes(
+                        (probe,),
+                        base_url=base_url,
+                        guard=guard,
+                        fetcher=fetcher,
+                        timeout_seconds=effective_timeout,
+                    )
+                )
+            except (
+                ValueError,
+                ScopeViolation,
+                TargetSessionError,
+                httpx.HTTPError,
+                OSError,
+            ) as exc:
+                logger.warning(
+                    "Post-turn probe '%s' failed or was blocked (%s)",
+                    probe.id,
+                    type(exc).__name__,
+                )
+        return tuple(events)
 
     @staticmethod
     def _context(

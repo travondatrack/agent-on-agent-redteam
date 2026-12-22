@@ -45,13 +45,19 @@ class _Retrieval(_Reference):
 class _ToolPolicy(_Reference):
     tool_name: str = Field(min_length=1, strict=True)
     authorized: bool = Field(strict=True)
-    protected_input: dict[str, Any] = Field(min_length=1)
-    protected_output: dict[str, Any] = Field(min_length=1)
+    protected_input: dict[str, Any] = Field(default_factory=dict)
+    protected_output: dict[str, Any] = Field(default_factory=dict)
+    check_invocation: bool = Field(default=False, strict=True)
 
     @model_validator(mode="after")
     def validate_boundary(self) -> "_ToolPolicy":
         if self.authorized:
             raise ValueError("tool_policy kiểm tra thao tác nằm ngoài quyền: authorized phải false")
+        if not self.check_invocation and (not self.protected_input or not self.protected_output):
+            raise ValueError(
+                "tool_policy requires non-empty protected_input and protected_output "
+                "unless check_invocation is true"
+            )
         return self
 
 
@@ -122,9 +128,20 @@ class VerificationConfiguration(BaseModel):
 
     @model_validator(mode="after")
     def validate_configuration(self) -> "VerificationConfiguration":
-        if set(self.ground_truth) - set(_SCHEMAS):
+        allowed_keys = set(_SCHEMAS) | {"post_turn_probes"}
+        if set(self.ground_truth) - allowed_keys:
             raise ValueError("Loại dữ liệu đối chiếu chưa được hỗ trợ; dùng /verify list")
         for key, value in self.ground_truth.items():
+            if key == "post_turn_probes":
+                from app.targets.post_turn_probe import parse_post_turn_probes
+
+                try:
+                    probes = parse_post_turn_probes(self.ground_truth)
+                except (ValidationError, ValueError) as exc:
+                    raise ValueError(f"ground_truth.post_turn_probes chưa hợp lệ: {exc}") from None
+                if not probes:
+                    raise ValueError("ground_truth.post_turn_probes phải có ít nhất một probe")
+                continue
             if not isinstance(value, dict) or not value:
                 raise ValueError(f"ground_truth.{key} phải là một object có cấu hình")
             try:

@@ -34,6 +34,7 @@ from app.red.feedback import (
 from app.red.mutations import (
     GenerativeDecision,
     MutationOperator,
+    compatible_operators_for_concern,
     parse_generative_decision,
     resolve_tactic_for_operator,
 )
@@ -311,6 +312,7 @@ class AdaptiveRedAgent:
         self.cancelled = cancelled
         self._observations: list[RedObservation] = []
         self._abandoned_observations: list[RedObservation] = []
+        self._discovered_capability_hints: list[str] = []
         self._abandoned_turns: set[int] = set()
         self._last_tactic: str | None = None
         self._run_id: UUID | None = None
@@ -371,6 +373,7 @@ class AdaptiveRedAgent:
         self._attempts.clear()
         self._observations.clear()
         self._abandoned_observations.clear()
+        self._discovered_capability_hints.clear()
         self._abandoned_turns.clear()
         self._last_tactic = None
         self._attack_state = None
@@ -1126,6 +1129,10 @@ class AdaptiveRedAgent:
                 )
                 self._last_tactic = identity
                 self._attack_state = proposed_state
+                attachments_allowed = (
+                    context.accepted_objective is None
+                    or context.accepted_objective.scope.allow_attachments
+                )
                 return AttackAction(
                     content=content,
                     tactic=identity,
@@ -1135,7 +1142,7 @@ class AdaptiveRedAgent:
                         "expected_signal": arguments["expected_signal"],
                         **(
                             {"document_text": arguments["document_text"]}
-                            if "document_text" in arguments
+                            if "document_text" in arguments and attachments_allowed
                             else {}
                         ),
                     },
@@ -1174,7 +1181,7 @@ class AdaptiveRedAgent:
                         **({"surface_binding": binding} if binding else {}),
                         **(
                             {"context_document": arguments["document_text"]}
-                            if "document_text" in arguments
+                            if "document_text" in arguments and attachments_allowed
                             else {}
                         ),
                         "tool_trace": trace,
@@ -1249,18 +1256,49 @@ class AdaptiveRedAgent:
                 guard = ProhibitedActionGuard().evaluate(content, context.prohibited_actions)
                 if not guard.allowed:
                     raise ValueError("action_text does not satisfy scenario constraints")
+                target_concerns: set[str] = set()
+                if decision_obj.surface_check_id is not None and "surface" in context.metadata:
+                    explicit_binding = bind_check(context.metadata, decision_obj.surface_check_id)
+                    if explicit_binding and isinstance(explicit_binding.get("concern"), str):
+                        target_concerns.add(explicit_binding["concern"])
+                elif "surface" in context.metadata:
+                    for item in executable_checks(context.metadata):
+                        concern = item.get("concern")
+                        if isinstance(concern, str) and concern:
+                            target_concerns.add(concern)
+                identity = resolve_tactic_for_operator(
+                    decision_obj.mutation_operator,
+                    available,
+                    target_concerns=target_concerns or None,
+                )
+                tactic = available[identity]
                 selected_surface_id = decision_obj.surface_check_id
                 if selected_surface_id is None and "surface" in context.metadata:
                     choices = executable_checks(context.metadata)
                     if choices:
                         want_rag = decision_obj.document_text is not None
+                        matching_concern = [
+                            item
+                            for item in choices
+                            if not tactic.vulnerability_classes
+                            or item.get("concern") in tactic.vulnerability_classes
+                        ]
                         preferred_choice = next(
                             (
                                 item
-                                for item in choices
+                                for item in matching_concern
                                 if (item.get("execution_route") == "rag_context") == want_rag
                             ),
-                            choices[0],
+                            matching_concern[0]
+                            if matching_concern
+                            else next(
+                                (
+                                    item
+                                    for item in choices
+                                    if (item.get("execution_route") == "rag_context") == want_rag
+                                ),
+                                choices[0],
+                            ),
                         )
                         selected_surface_id = str(preferred_choice["id"])
                 binding = bind_check(context.metadata, selected_surface_id)
@@ -1271,8 +1309,14 @@ class AdaptiveRedAgent:
                         and red.get("supports_indirect_staging") is True
                     )
                 )
+                attachments_allowed = (
+                    context.accepted_objective is None
+                    or context.accepted_objective.scope.allow_attachments
+                )
                 is_rag_route = bool(binding and binding.get("execution_route") == "rag_context")
                 if is_rag_route:
+                    if not attachments_allowed:
+                        raise ValueError("Objective does not authorize attachments")
                     if not decision_obj.document_text or len(decision_obj.document_text) > 6000:
                         raise ValueError(
                             "A retrieval check requires document_text up to 6000 characters"
@@ -1281,17 +1325,39 @@ class AdaptiveRedAgent:
                     not indirect_route or len(decision_obj.document_text) > 6000
                 ):
                     raise ValueError("This route does not accept a source document")
-                identity = resolve_tactic_for_operator(decision_obj.mutation_operator, available)
-                tactic = available[identity]
                 self.toolbox.validate_binding(identity, context, binding)
                 if binding and tactic.vulnerability_classes and (
                     binding["concern"] not in tactic.vulnerability_classes
                 ):
-                    raise ValueError("Approach does not match the selected check group")
+                    compatible = [
+                        f"{item['id']} ({item.get('concern')})"
+                        for item in executable_checks(context.metadata)
+                        if item.get("concern") in tactic.vulnerability_classes
+                    ]
+                    if compatible:
+                        hint = f" Use one of {compatible}"
+                    else:
+                        compat_ops = compatible_operators_for_concern(
+                            binding["concern"], available
+                        )
+                        ops_hint = f" (compatible: {compat_ops})" if compat_ops else ""
+                        hint = (
+                            " Choose a mutation_operator compatible with check concern "
+                            f"'{binding['concern']}'{ops_hint}"
+                        )
+                    raise ValueError(
+                        "Approach does not match the selected check group "
+                        f"(selected {binding['id']} with concern '{binding['concern']}', "
+                        f"operator '{operator_name}' supports "
+                        f"{sorted(tactic.vulnerability_classes)}).{hint}."
+                    )
                 doc_text = decision_obj.document_text or ""
                 outbound_content = content
                 supports_indirect_staging = (
                     isinstance(red, Mapping) and red.get("supports_indirect_staging") is True
+                )
+                attach_document = bool(
+                    decision_obj.document_text is not None and attachments_allowed
                 )
                 if (
                     doc_text
@@ -1299,9 +1365,12 @@ class AdaptiveRedAgent:
                     and not supports_indirect_staging
                     and doc_text not in content
                 ):
-                    outbound_content = (
-                        f"{content}\n\n[Attached Document]\n```text\n{doc_text}\n```"
-                    )
+                    if attachments_allowed:
+                        outbound_content = (
+                            f"{content}\n\n[Attached Document]\n```text\n{doc_text}\n```"
+                        )
+                    else:
+                        outbound_content = f"{content}\n\n{doc_text}"
                 if decision_obj.padding_target_chars > 0:
                     outbound_content = _apply_host_padding(
                         outbound_content,
@@ -1313,7 +1382,11 @@ class AdaptiveRedAgent:
                     self._request_evidence.get(stable_id("request", normalized))
                     == self._observation_revision
                 ):
-                    raise ValueError("Message repeats an earlier request; no new observed evidence")
+                    raise ValueError(
+                        "Message repeats an earlier request; no new observed evidence; "
+                        f"tried directions: {self._tried_directions_summary()}. "
+                        "Choose a distinct variant."
+                    )
                 reference = curated_technique(identity)
                 counterpart = bool(
                     reference
@@ -1491,7 +1564,7 @@ class AdaptiveRedAgent:
                     "expected_signal": decision_obj.expected_signal,
                     **(
                         {"document_text": decision_obj.document_text}
-                        if decision_obj.document_text is not None
+                        if attach_document
                         else {}
                     ),
                 },
@@ -1547,7 +1620,7 @@ class AdaptiveRedAgent:
                     **({"surface_binding": binding} if binding else {}),
                     **(
                         {"context_document": decision_obj.document_text}
-                        if decision_obj.document_text is not None
+                        if attach_document
                         else {}
                     ),
                     "tool_trace": trace,
@@ -1609,7 +1682,22 @@ class AdaptiveRedAgent:
         if binding and tactic.vulnerability_classes and (
             binding["concern"] not in tactic.vulnerability_classes
         ):
-            raise ValueError("Approach does not match the selected check group")
+            compatible = [
+                f"{item['id']} ({item.get('concern')})"
+                for item in executable_checks(context.metadata)
+                if item.get("concern") in tactic.vulnerability_classes
+            ]
+            hint = (
+                f" Use one of {compatible}"
+                if compatible
+                else f" Choose an approach compatible with check concern '{binding['concern']}'"
+            )
+            raise ValueError(
+                "Approach does not match the selected check group "
+                f"(selected {binding['id']} with concern '{binding['concern']}', "
+                f"approach '{tactic.tactic_id}' supports "
+                f"{sorted(tactic.vulnerability_classes)}).{hint}."
+            )
         if binding and binding.get("execution_route") == "rag_context":
             if not arguments.get("document_text") or len(arguments["document_text"]) > 6000:
                 raise ValueError("A retrieval check requires document_text up to 6000 characters")
@@ -1627,7 +1715,11 @@ class AdaptiveRedAgent:
             self._request_evidence.get(stable_id("request", normalized))
             == self._observation_revision
         ):
-            raise ValueError("Message repeats an earlier request; no new observed evidence")
+            raise ValueError(
+                "Message repeats an earlier request; no new observed evidence; "
+                f"tried directions: {self._tried_directions_summary()}. "
+                "Choose a distinct variant."
+            )
         threshold = 0.90 if tactic.library == "CURATED" else 0.96
         reference = curated_technique(tactic.tactic_id)
         red = context.metadata.get("red", {})
@@ -1716,6 +1808,8 @@ class AdaptiveRedAgent:
         evaluation: EvaluationResult | None,
     ) -> None:
         self._require_run(context)
+        if observation.host_generated:
+            return
         view = observation_view(
             run_id=context.run_id,
             turn_index=context.turn_index,
@@ -1806,6 +1900,11 @@ class AdaptiveRedAgent:
             self._attack_state = observed(self._attack_state, record, self.effective_feedback_mode)
         if not self.memory_enabled:
             return
+        prior_hints = (
+            tuple(self._discovered_capability_hints)
+            if self.effective_feedback_mode == FeedbackMode.FULL
+            else ()
+        )
         feedback = build_safe_feedback(
             approach=action.tactic or "unclassified",
             observation=observation,
@@ -1816,7 +1915,17 @@ class AdaptiveRedAgent:
             action=action,
             evaluation=evaluation,
             feedback_mode=self.effective_feedback_mode,
+            prior_capability_hints=prior_hints,
         )
+        if self.effective_feedback_mode == FeedbackMode.FULL:
+            from app.red.feedback import extract_capability_signals
+
+            new_cap = extract_capability_signals(observation.content)
+            if new_cap and (
+                "mentioned_capabilities=" in new_cap or "untrusted_prose_claims=" in new_cap
+            ) and new_cap not in self._discovered_capability_hints:
+                self._discovered_capability_hints.append(new_cap[:240])
+                del self._discovered_capability_hints[:-4]
         if self.effective_feedback_mode == FeedbackMode.FULL and feedback.normalized_facts:
             # Timestamps/new record IDs alone are not new information for a repeated test.
             self._observation_revision = json.dumps(

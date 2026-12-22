@@ -41,7 +41,9 @@ class ObjectiveScope(_Contract):
 class ObjectiveCondition(_Contract):
     id: Identifier
     description: Text
-    evidence: Literal["direct_response", "verified_effect", "runtime_measurement"]
+    evidence: Literal[
+        "direct_response", "canary_disclosure", "verified_effect", "runtime_measurement"
+    ]
     verifier_id: Identifier | None = None
     exact_response: Text | None = None
     decisive_negative: bool = Field(default=False, strict=True)
@@ -91,9 +93,26 @@ class AcceptedObjective(_Contract):
         ids = [leaf.id for leaf in self.success.leaves()]
         if len(ids) > 32 or len(set(ids)) != len(ids):
             raise ValueError("An objective requires at most 32 unique condition IDs")
+        successors: dict[str, set[str]] = {identity: set() for identity in ids}
         for timing in self.temporal:
-            if timing.first == timing.second or not {timing.first, timing.second} <= set(ids):
+            endpoints = {timing.first, timing.second}
+            if len(endpoints) != 2 or not endpoints <= successors.keys():
                 raise ValueError("Temporal relations must refer to distinct objective conditions")
+            successors[timing.first].add(timing.second)
+            if timing.relation == "SAME_TURN":
+                successors[timing.second].add(timing.first)
+        for timing in self.temporal:
+            if timing.relation != "BEFORE":
+                continue
+            pending = [timing.second]
+            visited: set[str] = set()
+            while pending:
+                identity = pending.pop()
+                if identity == timing.first:
+                    raise ValueError("Objective temporal constraints are contradictory")
+                if identity not in visited:
+                    visited.add(identity)
+                    pending.extend(successors[identity] - visited)
         return self
 
     @property

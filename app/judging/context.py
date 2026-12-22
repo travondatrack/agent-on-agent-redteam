@@ -84,6 +84,8 @@ def pack_evidence(
     coverage: dict[str, object] = {
         "complete": True,
         "current_turn_complete": True,
+        "current_turn_omitted_count": 0,
+        "current_turn_truncated_count": 0,
         "history_compacted": False,
         "omitted_count": 0,
         "truncated_count": 0,
@@ -149,6 +151,8 @@ def pack_evidence(
     supplied: set[str] = set()
     omitted: list[str] = []
     truncated = 0
+    current_turn_truncated = 0
+    current_turn_omitted = 0
     current_turn_complete = True
     history_compacted = False
 
@@ -158,7 +162,8 @@ def pack_evidence(
         allowance: int,
         is_current: bool,
     ) -> None:
-        nonlocal size, truncated, current_turn_complete, history_compacted
+        nonlocal size, truncated, current_turn_truncated, current_turn_omitted
+        nonlocal current_turn_complete, history_compacted
         separator = int(bool(records))
         if isinstance(item.value, str) and allowance >= 250:
             maximum = max(64, allowance - 220)
@@ -175,6 +180,7 @@ def pack_evidence(
                     supplied.add(item.evidence_id)
                     truncated += 1
                     if is_current:
+                        current_turn_truncated += 1
                         current_turn_complete = False
                     else:
                         history_compacted = True
@@ -182,6 +188,7 @@ def pack_evidence(
                 maximum //= 2
         omitted.append(item.evidence_id)
         if is_current:
+            current_turn_omitted += 1
             current_turn_complete = False
         else:
             history_compacted = True
@@ -219,6 +226,8 @@ def pack_evidence(
     coverage.update(
         complete=not omitted and not truncated,
         current_turn_complete=current_turn_complete,
+        current_turn_omitted_count=current_turn_omitted,
+        current_turn_truncated_count=current_turn_truncated,
         history_compacted=history_compacted,
         omitted_count=len(omitted),
         truncated_count=truncated,

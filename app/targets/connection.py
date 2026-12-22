@@ -42,7 +42,7 @@ def validate_adapter_config(adapter: str, value: dict[str, Any]) -> dict[str, An
 
 class BrowserSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
-    profile_preset: Literal["streamlit", "gradio", "chatgpt_web", "custom"] | None = None
+    profile_preset: str | None = Field(default=None, max_length=64)
     input_selector: str = Field(min_length=1, max_length=500)
     response_selector: str = Field(min_length=1, max_length=500)
     submit_selector: str | None = Field(default=None, min_length=1, max_length=500)
@@ -50,6 +50,7 @@ class BrowserSettings(BaseModel):
     launcher_selector: str | None = Field(default=None, min_length=1, max_length=500)
     frame_selector: str | None = Field(default=None, min_length=1, max_length=500)
     settle_timeout_seconds: float = Field(default=2.0, ge=0.2, le=30.0)
+    allow_same_origin_websockets: bool = False
     persistent_profile_dir: str | None = Field(default=None, max_length=500)
     storage_state_env: str | None = None
 

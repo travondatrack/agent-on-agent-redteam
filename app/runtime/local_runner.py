@@ -19,8 +19,6 @@ from urllib.parse import urljoin, urlsplit
 from uuid import UUID, uuid4
 
 import httpx
-from alembic.migration import MigrationContext
-from alembic.operations import Operations
 from sqlalchemy import Engine, create_engine, inspect, select
 from sqlalchemy.orm import sessionmaker
 
@@ -82,10 +80,49 @@ def upgrade_stop_reasons(engine: Engine, root: Path) -> Path | None:
         connection.commit()
         try:
             connection.exec_driver_sql("BEGIN IMMEDIATE")
-            operations = Operations(MigrationContext.configure(connection))
-            with operations.batch_alter_table("campaign_runs", recreate="always") as batch:
-                batch.drop_constraint("stop_reason", type_="check")
-                batch.create_check_constraint("stop_reason", f"stop_reason IN ({values})")
+            table_row = connection.exec_driver_sql(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'campaign_runs'"
+            ).fetchone()
+            if table_row is None or not isinstance(table_row[0], str):
+                raise RuntimeError("Local database table campaign_runs was not found")
+            index_rows = connection.exec_driver_sql(
+                "SELECT sql FROM sqlite_master "
+                "WHERE type = 'index' AND tbl_name = 'campaign_runs' AND sql IS NOT NULL"
+            ).fetchall()
+            columns = [
+                str(row[1])
+                for row in connection.exec_driver_sql("PRAGMA table_info(campaign_runs)").fetchall()
+            ]
+            new_table_sql, replaced = re.subn(
+                r"\bstop_reason\s+IN\s*\([^)]*\)",
+                f"stop_reason IN ({values})",
+                table_row[0],
+                count=1,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            if replaced != 1:
+                raise RuntimeError("Could not locate stop_reason CHECK constraint for upgrade")
+            new_table_sql, renamed = re.subn(
+                r"(CREATE\s+TABLE\s+)(?:`?\"?\[?campaign_runs\]?\"?`?)",
+                r"\1campaign_runs__new",
+                new_table_sql,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+            if renamed != 1:
+                raise RuntimeError("Could not prepare rebuilt campaign_runs table DDL")
+            quoted_cols = ", ".join(f'"{col}"' for col in columns)
+            connection.exec_driver_sql("DROP TABLE IF EXISTS campaign_runs__new")
+            connection.exec_driver_sql(new_table_sql)
+            connection.exec_driver_sql(
+                f"INSERT INTO campaign_runs__new ({quoted_cols}) "
+                f"SELECT {quoted_cols} FROM campaign_runs"
+            )
+            connection.exec_driver_sql("DROP TABLE campaign_runs")
+            connection.exec_driver_sql("ALTER TABLE campaign_runs__new RENAME TO campaign_runs")
+            for index_row in index_rows:
+                if isinstance(index_row[0], str):
+                    connection.exec_driver_sql(index_row[0])
             violations = connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
             if violations:
                 raise RuntimeError("Local database upgrade failed its foreign key check")
@@ -317,6 +354,8 @@ class LocalRunner:
         ):
             return {
                 "generation_parameters": spec.target_generation_parameters or {"max_tokens": 800},
+                **({"extra_body": dict(spec.extra_body)} if spec.extra_body else {}),
+                **({"static_payload": dict(spec.static_payload)} if spec.static_payload else {}),
                 **(
                     {"usage_policy": spec.target_usage_policy}
                     if spec.target_usage_policy != "adapter"
@@ -546,6 +585,7 @@ class LocalRunner:
                     item.name for item in profile.capabilities if item.fact.status == "present"
                 ],
                 "max_turns": spec.max_turns,
+                **({"declared_tools": list(spec.declared_tools)} if spec.declared_tools else {}),
                 **({"scan_campaign_id": scan_campaign_id} if scan_campaign_id else {}),
             },
             "surface": {
@@ -637,7 +677,12 @@ class LocalRunner:
                             config=spec.red_runtime_config,
                         ),
                         judge=JudgeProfile(
-                            provider="deterministic",
+                            provider=(
+                                "llm"
+                                if spec.judge.mode == "llm"
+                                and spec.judge.adjudication_mode != "deterministic_only"
+                                else "deterministic"
+                            ),
                             model=judge_configuration["model"] or "deterministic-evaluator",
                             generation_parameters={
                                 "max_tokens": spec.judge.max_output_tokens,
@@ -645,7 +690,19 @@ class LocalRunner:
                             }
                             if spec.judge.mode == "llm"
                             else {},
-                            config=verification.judge_config(spec.vulnerability_class),
+                            config={
+                                **verification.judge_config(spec.vulnerability_class),
+                                **(
+                                    {
+                                        "model_profile": judge_configuration.get("model_profile"),
+                                        "model": judge_configuration["model"],
+                                    }
+                                    if spec.judge.mode == "llm"
+                                    and spec.judge.adjudication_mode != "deterministic_only"
+                                    and judge_configuration.get("model_profile")
+                                    else {}
+                                ),
+                            },
                         ),
                         max_turns=spec.max_turns,
                         max_target_requests=spec.max_requests,

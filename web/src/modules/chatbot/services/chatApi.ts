@@ -45,7 +45,7 @@ export function fetchSessionsPage(
   return chatRequest<SessionsPage>(token, path, 'GET', undefined, signal)
 }
 
-export function createHelpSession(token: string, language: Language): Promise<Session> {
+export function createHelpSession(token: string, language: Language = 'en'): Promise<Session> {
   return chatRequest<Session>(token, 'sessions', 'POST', { scope: { kind: 'help' }, language })
 }
 
@@ -53,7 +53,7 @@ export function createRunSession(
   token: string,
   runKey: string,
   expectedPin?: string,
-  language: Language = 'vi',
+  language: Language = 'en',
 ): Promise<Session> {
   return chatRequest<Session>(token, 'sessions', 'POST', {
     scope: { kind: 'run', run_key: runKey },
@@ -65,7 +65,7 @@ export function createRunSession(
 export function createCampaignSession(
   token: string,
   campaignId: string,
-  language: Language = 'vi',
+  language: Language = 'en',
 ): Promise<Session> {
   return chatRequest<Session>(token, 'sessions/campaign', 'POST', {
     campaign_id: campaignId,
@@ -76,7 +76,7 @@ export function createCampaignSession(
 export function createCompareSession(
   token: string,
   runKeys: string[],
-  language: Language = 'vi',
+  language: Language = 'en',
 ): Promise<Session> {
   return chatRequest<Session>(token, 'sessions/compare', 'POST', {
     run_keys: runKeys,
