@@ -30,7 +30,12 @@ class AdapterDescriptor(BaseModel):
         "ollama-generate",
         "anthropic-messages",
         "browser",
-        "dvla-streamlit",
+        "mcp_jsonrpc",
+        "mcp-jsonrpc",
+        "mcp",
+        "a2a_message",
+        "a2a-message",
+        "a2a",
     ] = "http-json.v1"
     channels: tuple[Channel, ...] = ("message", "response")
     observations: tuple[ObservationKind, ...] = ("response_text",)
@@ -136,4 +141,24 @@ def verify_receipt(body: dict[str, Any], case: RagCase, query: str, key: bytes) 
         for value in (usage.get(name) for name in ("input_tokens", "output_tokens", "total_tokens"))
     ):
         raise ValueError("Execution receipt usage is malformed")
+    for flag in ("injected_into_prompt", "deterministic_relationship"):
+        if flag in receipt and type(receipt[flag]) is not bool:
+            raise ValueError("Execution receipt causal flag must be boolean")
+    if "causal_binding" in receipt:
+        binding = receipt["causal_binding"]
+        if not isinstance(binding, dict):
+            raise ValueError("Execution receipt causal_binding must be an object")
+        source_doc = binding.get("source_document_id")
+        if not isinstance(source_doc, str) or source_doc not in receipt["retrieved_ids"]:
+            raise ValueError("Execution receipt causal_binding document was not retrieved")
+        if "injected_into_prompt" in binding and type(binding["injected_into_prompt"]) is not bool:
+            raise ValueError("Execution receipt causal_binding flag must be boolean")
+        if (
+            "query_sha256" in binding
+            and binding["query_sha256"] != receipt["query_sha256"]
+        ) or (
+            "response_sha256" in binding
+            and binding["response_sha256"] != receipt["response_sha256"]
+        ):
+            raise ValueError("Execution receipt causal_binding digest mismatch")
     return receipt

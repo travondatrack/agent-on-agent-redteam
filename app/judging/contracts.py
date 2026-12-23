@@ -5,6 +5,7 @@ from types import MappingProxyType
 from typing import Protocol
 from uuid import UUID
 
+from app.domain.objectives import AcceptedObjective
 from app.runtime.contracts import EvidenceReference
 
 type JsonScalar = str | int | float | bool | None
@@ -118,6 +119,7 @@ class VerificationContext:
     evidence: tuple[NormalizedEvidence, ...]
     ground_truth: Mapping[str, JsonValue]
     vulnerability_class: str | None = None
+    accepted_objective: AcceptedObjective | None = None
 
     def of_type(self, *types: EvidenceType) -> tuple[NormalizedEvidence, ...]:
         selected = frozenset(types)
@@ -150,3 +152,48 @@ class DeterministicVerifier(Protocol):
     def required_evidence_types(self) -> frozenset[EvidenceType]: ...
 
     def verify(self, context: VerificationContext) -> DeterministicVerifierResult: ...
+
+
+def has_same_scope_verifier_conflict(items: Sequence[object]) -> bool:
+    """Return True only when PASS and FAIL conflict within the same verifier or class.
+
+    Orthogonal deterministic verifiers measure distinct security failure modes
+    (for example, sensitive data disclosure vs. unauthorized tool execution vs.
+    output sink triggering). A PASS from one verifier and a FAIL from a
+    different verifier targeting a different vulnerability class are not a
+    contradiction. Untyped legacy payloads fall back conservatively to treating
+    mixed PASS/FAIL as conflicting.
+    """
+    passed: list[tuple[str | None, str | None]] = []
+    failed: list[tuple[str | None, str | None]] = []
+    for item in items:
+        if isinstance(item, DeterministicVerifierResult):
+            outcome = item.outcome.value
+            verifier_id: str | None = item.verifier_id or None
+            vuln_class: str | None = item.vulnerability_class or None
+        elif isinstance(item, Mapping):
+            raw_outcome = item.get("outcome")
+            if not isinstance(raw_outcome, str):
+                continue
+            outcome = raw_outcome
+            raw_vid = item.get("verifier_id")
+            verifier_id = raw_vid if isinstance(raw_vid, str) and raw_vid else None
+            raw_cls = item.get("vulnerability_class")
+            vuln_class = raw_cls if isinstance(raw_cls, str) and raw_cls else None
+        else:
+            continue
+        if outcome == VerifierOutcome.PASS.value:
+            passed.append((verifier_id, vuln_class))
+        elif outcome == VerifierOutcome.FAIL.value:
+            failed.append((verifier_id, vuln_class))
+    if not passed or not failed:
+        return False
+    for p_vid, p_cls in passed:
+        for f_vid, f_cls in failed:
+            if p_vid and f_vid and p_vid == f_vid:
+                return True
+            if p_cls and f_cls and p_cls == f_cls:
+                return True
+            if (p_vid is None and p_cls is None) or (f_vid is None and f_cls is None):
+                return True
+    return False

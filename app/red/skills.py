@@ -43,6 +43,12 @@ class SkillLibrary:
             if directory.is_dir() and directory.joinpath("SKILL.md").is_file()
         }
 
+    def available(self, tactic_id: str) -> bool:
+        name = tactic_id.replace("_", "-")
+        return name in self._documents or (
+            self._curated and curated_technique(name.replace("-", "_")) is not None
+        )
+
     def get(self, tactic_id: str) -> Skill | None:
         name = tactic_id.replace("_", "-")
         if self._curated and (reference := curated_technique(name.replace("-", "_"))):

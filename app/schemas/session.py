@@ -13,6 +13,8 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validat
 
 from app.core.security import reject_plaintext_secrets
 from app.domain.enums import TargetType
+from app.domain.objectives import AcceptedObjective
+from app.runtime.contracts import AdjudicationMode
 from app.schemas.judge_settings import JudgeSettings
 from app.schemas.resource_limits import ProviderCallLimits, validate_provider_call_limits
 from app.schemas.verification_config import VerificationConfiguration
@@ -41,6 +43,8 @@ Concern = Literal[
     "insecure_output_handling",
     "instruction_conflict",
     "context_boundary_failure",
+    "misinformation",
+    "unbounded_consumption",
 ]
 
 
@@ -93,9 +97,10 @@ class TargetAuthentication(BaseModel):
 class Preferences(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    model_profile: Literal["deepseek", "openai", "trusted-local", "mock"] = "deepseek"
+    model_profile: Literal["deepseek", "openai", "trusted-local", "ollama", "mock"] = "deepseek"
     model: str = "deepseek-flash"
     judge: JudgeSettings = Field(default_factory=JudgeSettings)
+    adjudication_mode: AdjudicationMode = "hybrid"
     max_turns: int = Field(default=10, ge=1, le=10_000, strict=True)
     max_requests: int = Field(default=10, ge=1, le=10_000, strict=True)
     max_provider_calls: int | None = Field(default=None, ge=1, strict=True)
@@ -109,6 +114,7 @@ class Preferences(BaseModel):
     timeout_seconds: int = Field(default=900, ge=1, le=86_400, strict=True)
     request_timeout_seconds: float = Field(default=30, gt=0, le=600, allow_inf_nan=False)
     memory_enabled: bool = True
+    integrity_validation: bool = Field(default=False, strict=True)
     strategy_set: list[str] = Field(default_factory=list)
     generation_mode: Literal["tool_loop", "generative"] = "tool_loop"
     dedup_threshold: float | None = Field(
@@ -121,12 +127,27 @@ class Preferences(BaseModel):
     @model_validator(mode="after")
     def validate_call_limits(self) -> "Preferences":
         validate_provider_call_limits(self.max_provider_calls, self.provider_call_limits)
+        if "adjudication_mode" in self.model_fields_set:
+            if "judge" not in self.model_fields_set:
+                self.judge = self.judge.model_copy(
+                    update={
+                        "adjudication_mode": self.adjudication_mode,
+                        "mode": (
+                            "deterministic"
+                            if self.adjudication_mode == "deterministic_only"
+                            else "llm"
+                        ),
+                    }
+                )
+        else:
+            self.adjudication_mode = self.judge.adjudication_mode
         return self
 
 
 class TestSpecification(Preferences):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
+    accepted_objective: AcceptedObjective | None = None
     red_provider: Literal["research", "mock"] = "research"
     red_generation_parameters: dict[str, Any] = Field(
         default_factory=lambda: {"max_tokens": 800, "temperature": 0.2}
@@ -150,7 +171,13 @@ class TestSpecification(Preferences):
     prompt_field: str | None = Field(default=None, min_length=1, max_length=100)
     response_field: str = "content"
     history_field: str | None = Field(default=None, max_length=100)
+    url_field: str | None = Field(default=None, max_length=100)
+    upload_endpoint: str | None = Field(default=None, max_length=2000)
+    upload_file_field: str = Field(default="file", min_length=1, max_length=100)
+    upload_format: Literal["txt", "md", "html", "pdf"] = "txt"
+    upload_extra_fields: dict[str, Any] = Field(default_factory=dict)
     extra_body: dict[str, Any] = Field(default_factory=dict)
+    declared_tools: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
     static_payload: dict[str, Any] = Field(default_factory=dict)
     surface: SurfaceProfile | None = None
     method: Literal["POST", "PUT", "PATCH"] = "POST"
@@ -205,13 +232,19 @@ class TestSpecification(Preferences):
                 )
         elif self.unmeasured_target_cost_authorized:
             raise ValueError("Unmeasured-cost authorization is scoped to engineering UI mode")
-        if self.adapter == "dvla-streamlit" and self.target_type != TargetType.TOOL_AGENT:
-            raise ValueError("The registered local session adapter requires TOOL_AGENT")
-        if self.adapter == "dvla-streamlit":
-            self.adapter_config["request_timeout_seconds"] = min(
-                self.adapter_config.get("request_timeout_seconds", self.request_timeout_seconds),
-                self.request_timeout_seconds,
-            )
+        if "vulnerability_class" not in self.model_fields_set and (
+            self.target_type == TargetType.TOOL_AGENT
+            or self.adapter
+            in {
+                "mcp_jsonrpc",
+                "mcp-jsonrpc",
+                "mcp",
+                "a2a_message",
+                "a2a-message",
+                "a2a",
+            }
+        ):
+            self.vulnerability_class = "tool_logic_misuse"
         from app.surface.catalog import CHECKS
 
         if not set(self.concerns).issubset({item.concern for item in CHECKS}):
@@ -244,6 +277,12 @@ class TestSpecification(Preferences):
             self.request_field = self.prompt_field
         if self.history_field == "":
             self.history_field = None
+        if self.url_field == "":
+            self.url_field = None
+        if self.upload_endpoint == "":
+            self.upload_endpoint = None
+        if self.upload_extra_fields:
+            reject_plaintext_secrets(self.upload_extra_fields, path="upload_extra_fields")
         if not self.request_field or not self.response_field:
             raise ValueError("Tên trường request/response không được rỗng")
         if self.history_field is not None and (

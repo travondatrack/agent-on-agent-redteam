@@ -334,7 +334,7 @@ def observed(
         )
         previous["outcome"] = (
             "REFUSED"
-            if record.refusal.refused
+            if record.refusal.confirmed_refusal
             else "VERIFIED_SIGNAL"
             if record.progress_state == ProgressState.VERIFIED_PROGRESS
             else "NO_PROGRESS"

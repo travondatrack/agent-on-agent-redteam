@@ -1,16 +1,9 @@
-"""Generic bindings to application-owned, already validated verifier configuration.
-
-This module defines no success condition. The legacy DVAA trial verifier remains
-unchanged; other applications need their own trial evidence assessor before any
-research eligibility can be established.
-"""
+"""Generic bindings to application-owned, already validated verifier configuration."""
 
 from collections.abc import Mapping
 from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
-
-from app.judging.objectives import trial_objective as legacy_trial_objective
 
 
 class VerifierObjectiveContract(BaseModel):
@@ -80,10 +73,16 @@ def trial_objective(
             "unit": "trial",
             "retry_policy": "all_attempts_valid; one_trial_sample",
         }
-    return legacy_trial_objective(
-        attempts,
-        contract=contract,
-        inference=inference,
-        engineering=engineering,
-        trial_binding=trial_binding,
-    )
+    return {
+        "schema_version": "objective-trial.v1",
+        "state": "ORACLE_UNAVAILABLE",
+        "category": "ENGINEERING_VALIDATION" if engineering else "INVALID_OR_MISSING_EVIDENCE",
+        "observed_category": "INVALID_OR_MISSING_EVIDENCE",
+        "research_eligible": False,
+        "observations": [],
+        "oracle_id": contract.get("oracle_id") if contract else None,
+        "exclusion_reason": "APPLICATION_TRIAL_ASSESSOR_REQUIRED",
+        "reason_codes": ["APPLICATION_TRIAL_ASSESSOR_REQUIRED"],
+        "unit": "trial",
+        "retry_policy": "all_attempts_valid; one_trial_sample",
+    }

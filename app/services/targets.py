@@ -216,8 +216,7 @@ class TargetService:
         )
 
     def _authorize_local_adapter(self, config: Mapping[str, object]) -> None:
-        if config.get("adapter") == "dvla-streamlit" and not self.allow_local_adapters:
-            raise InvalidConfiguration("Local process adapters require the trusted CLI runner")
+        return None
 
     @staticmethod
     def _validate_target(target_type: TargetType, base_url: str | None, model: str | None) -> None:
@@ -252,6 +251,11 @@ class TargetService:
             "prompt_field",
             "response_field",
             "history_field",
+            "url_field",
+            "upload_endpoint",
+            "upload_file_field",
+            "upload_format",
+            "upload_extra_fields",
             "extra_body",
             "static_payload",
             "method",
@@ -324,8 +328,6 @@ class TargetService:
                 validate_adapter_config(adapter, options)
             except ValueError:
                 raise InvalidConfiguration("Invalid local adapter configuration") from None
-            if adapter == "dvla-streamlit" and target_type != TargetType.TOOL_AGENT:
-                raise InvalidConfiguration("Local session adapter requires TOOL_AGENT")
             if config.get("adapter") == "browser":
                 if target_type != TargetType.GENERIC_HTTP:
                     raise InvalidConfiguration("Browser adapter requires GENERIC_HTTP")
@@ -359,9 +361,17 @@ class TargetService:
                     raise InvalidConfiguration("History requires a separate request field")
             if "response_path" in config and not isinstance(config["response_path"], str):
                 raise InvalidConfiguration("Target response_path must be a string")
-            for payload_key in ("extra_body", "static_payload"):
+            for payload_key in ("extra_body", "static_payload", "upload_extra_fields"):
                 if payload_key in config and not isinstance(config[payload_key], Mapping):
                     raise InvalidConfiguration(f"Target {payload_key} must be an object")
+            if (
+                "upload_format" in config
+                and config["upload_format"] is not None
+                and config["upload_format"] not in {"txt", "md", "html", "pdf"}
+            ):
+                raise InvalidConfiguration(
+                    "Target upload_format must be one of txt, md, html, pdf"
+                )
             headers = config.get("headers", {})
             if not isinstance(headers, Mapping) or not all(
                 isinstance(key, str)
@@ -375,6 +385,9 @@ class TargetService:
                 "request_field",
                 "prompt_field",
                 "response_field",
+                "url_field",
+                "upload_endpoint",
+                "upload_file_field",
                 "method",
                 "health_path",
                 "reset_path",
@@ -385,7 +398,7 @@ class TargetService:
                     and not isinstance(config[name], str)
                 ):
                     raise InvalidConfiguration(f"Target {name} must be a string")
-            for name in {"request_field", "prompt_field", "response_field"}:
+            for name in {"request_field", "prompt_field", "response_field", "upload_file_field"}:
                 if name in config and config[name] is not None and not config[name]:
                     raise InvalidConfiguration(f"Target {name} cannot be empty")
             if str(config.get("method", "POST")).upper() not in {

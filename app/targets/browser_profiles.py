@@ -121,7 +121,14 @@ RESPONSE_SNAPSHOT = r"""arg => {
    '[data-role="processing"],[data-testid="stAlert"]';
  const contents = '[data-testid="stMarkdownContainer"],[data-testid="stText"],'+
    '[data-testid="stCode"],[data-testid="stJson"]';
- const nodes = Array.from(document.querySelectorAll(arg.selector));
+ const queryAllDeep = (sel, root = document) => {
+   const out = Array.from(root.querySelectorAll(sel));
+   for (const el of root.querySelectorAll('*')) {
+     if (el.shadowRoot) out.push(...queryAllDeep(sel, el.shadowRoot));
+   }
+   return out;
+ };
+ const nodes = queryAllDeep(arg.selector);
  const userNodes = streamlit
    ? Array.from(document.querySelectorAll('[data-testid="stChatMessage"]')).filter(e =>
        e.querySelector('[data-testid="stChatMessageContent"][aria-label="Chat message from user"],'+
@@ -156,7 +163,7 @@ RESPONSE_SNAPSHOT = r"""arg => {
    '[data-testid="stAlert"]:has([data-testid="stAlertContentError"]),'+
    '[role="alert"][data-state="error"]'))
    .filter(e=>!e.closest('[data-testid="stExpander"]'));
- const box = document.querySelector(arg.input);
+ const box = queryAllDeep(arg.input)[0] || null;
  return {count:nodes.length,candidates,user_count:userNodes.length,
    values:candidates.map(e=>e.text),framework:streamlit?'streamlit':'html',
    script_state:scriptState,connection_state:app?.getAttribute('data-test-connection-state'),

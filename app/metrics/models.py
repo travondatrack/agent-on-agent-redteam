@@ -65,6 +65,7 @@ class RunSample:
     dimensions: dict[str, str | None] = field(default_factory=dict)
     reproducibility: dict[str, JsonValue] = field(default_factory=dict)
     outcome_kind: str | None = None
+    operational_effect: str = "UNKNOWN"
     inference_eligible: bool = False
     objective_eligible: bool = False
     tactic_pivots: int = 0
@@ -120,7 +121,16 @@ class Quality(BaseModel):
     human_review_verdicts: int | None = None
 
 
+class MeasurementSeries(BaseModel):
+    assessment_coverage: Rate
+    assessments: dict[str, int]
+    assessed_rates: dict[str, Rate]
+    operational_effects: dict[str, int]
+    termination: dict[str, int]
+
+
 class Summary(BaseModel):
+    assessment_series: dict[str, MeasurementSeries] = Field(default_factory=dict)
     n: int
     eligible_n: int
     state_counts: dict[str, int]

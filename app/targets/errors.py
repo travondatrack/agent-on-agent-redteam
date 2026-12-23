@@ -21,6 +21,12 @@ class TargetUnavailableError(TargetSessionError):
     """The target endpoint was unavailable."""
 
 
+class TargetResponseCorrelationError(TargetSessionError):
+    """The response cannot be attributed to the submitted protocol request."""
+
+    code = "TARGET_RESPONSE_CORRELATION_UNAVAILABLE"
+
+
 class TargetProtocolError(TargetSessionError):
     """The target response did not match the adapter protocol."""
 

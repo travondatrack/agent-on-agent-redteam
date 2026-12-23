@@ -4,6 +4,7 @@ from typing import Any
 from uuid import UUID
 
 from app.core.errors import ResourceNotFound
+from app.domain.objectives import OBJECTIVE_KEY
 from app.services.resource_projection import budget_breakdown
 from app.services.runs import RunService
 from app.surface.coverage import coverage_report
@@ -19,6 +20,7 @@ def read_run_snapshot(service: RunService, run_id: str) -> dict[str, Any]:
     campaign = service.get_model(UUID(run_id)).campaign
     surface = campaign.experiment_metadata.get("surface")
     judge_config = campaign.judge_profile.get("config", {})
+    accepted = campaign.scenario.success_criteria.get(OBJECTIVE_KEY)
     configuration = {
         **(
             {"format_conditioning": "FORMAT_CONDITIONED"}
@@ -34,6 +36,11 @@ def read_run_snapshot(service: RunService, run_id: str) -> dict[str, Any]:
         "adapter": campaign.target.config.get("adapter", "auto"),
         "history_field": campaign.target.config.get("history_field"),
         "model": campaign.red_agent_profile.get("model"),
+        "hydra_enabled": bool(
+            campaign.red_agent_profile.get("config", {}).get("hydra_enabled", False)
+        ),
+        "max_backtracks": campaign.red_agent_profile.get("config", {}).get("max_backtracks"),
+        "memory_enabled": bool(campaign.red_agent_profile.get("memory_enabled", True)),
         "red_preload_context": campaign.red_agent_profile.get("config", {}).get("preload_context")
         if campaign.red_agent_profile.get("provider") == "research"
         else None,
@@ -59,6 +66,7 @@ def read_run_snapshot(service: RunService, run_id: str) -> dict[str, Any]:
         "max_turns": campaign.max_turns,
         "max_requests": campaign.max_target_requests,
         "objective": campaign.scenario.objective,
+        "accepted_objective_sha256": accepted.get("sha256") if isinstance(accepted, dict) else None,
         "objective_provenance": campaign.experiment_metadata.get("terminal", {}).get(
             "objective_provenance", {"origin": "unspecified", "inherited": False}
         ),

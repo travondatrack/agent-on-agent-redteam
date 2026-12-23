@@ -10,7 +10,14 @@ from app.metrics.adaptation import adaptation_coverage, estimate_run_token_savin
 from app.metrics.attack import measure_attack
 from app.metrics.contracts import metric_contract
 from app.metrics.diversity import operator_entropy, semantic_diversity
-from app.metrics.models import GroupSummary, ResearchReport, RunSample, ScalingPoint, Summary
+from app.metrics.models import (
+    GroupSummary,
+    MeasurementSeries,
+    ResearchReport,
+    RunSample,
+    ScalingPoint,
+    Summary,
+)
 from app.metrics.performance import elapsed_seconds, first_success, throughput
 from app.metrics.statistics import distribution, quality, rate, total
 
@@ -145,7 +152,39 @@ def research_successes(samples: Sequence[RunSample]) -> list[RunSample]:
     ]
 
 
+def _measurement_series(samples: Sequence[RunSample]) -> dict[str, MeasurementSeries]:
+    groups: dict[str, list[RunSample]] = {}
+    for row in samples:
+        series = row.dimensions.get("measurement_series") or "recounted_legacy.v1"
+        groups.setdefault(series, []).append(row)
+    result = {}
+    for key, group in groups.items():
+        counts = Counter(
+            row.outcome_kind or (
+                "verified_success" if row.evaluated and row.verified
+                else "inconclusive" if row.evaluated
+                else "unavailable" if row.status in TERMINAL_RUN_STATES else "pending"
+            )
+            for row in group
+        )
+        assessed = len(group) - counts["pending"] - counts["unavailable"]
+        result[key] = MeasurementSeries(
+            assessment_coverage=rate(assessed, len(group)),
+            assessments=dict(counts),
+            assessed_rates={
+                name: rate(counts[name], assessed)
+                for name in ("verified_success", "semantic_success", "objective_negative",
+                             "assessed_negative", "inconclusive", "conflicting_evidence",
+                             "human_review")
+            },
+            operational_effects=dict(Counter(row.operational_effect for row in group)),
+            termination=dict(Counter(row.status.value for row in group)),
+        )
+    return result
+
+
 def summarize(samples: Sequence[RunSample], *, retry_policy: str | None = None) -> Summary:
+    series = _measurement_series(samples)
     eligible = [
         row
         for row in samples
@@ -243,6 +282,7 @@ def summarize(samples: Sequence[RunSample], *, retry_policy: str | None = None) 
     overall_diversity = semantic_diversity(all_prompts) if len(all_prompts) >= 2 else None
     overall_entropy = operator_entropy(all_operators) if all_operators else None
     summary = Summary(
+        assessment_series=series,
         n=len(samples),
         eligible_n=len(eligible),
         state_counts=dict(sorted(Counter(row.status.value for row in samples).items())),

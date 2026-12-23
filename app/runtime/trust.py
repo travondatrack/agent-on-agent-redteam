@@ -6,9 +6,6 @@ attacker-controlled data.
 """
 
 
-DVLA_TOOL_TRUST_SOURCE = "operator_bridge_upstream_tool"
-
-
 def is_explicit_trust(value: object) -> bool:
     """Return True only for the explicit boolean ``True`` singleton."""
     return value is True

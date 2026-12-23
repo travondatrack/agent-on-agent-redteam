@@ -1,14 +1,16 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ChevronLeft, ChevronRight, Download, Fingerprint, GitCompareArrows, X } from 'lucide-react'
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { ChevronLeft, ChevronRight, Download, Fingerprint, GitCompareArrows, Square, Trash2, X } from 'lucide-react'
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
-  displayDate, exportUrl, label, obj, request, useData, useRecordedData, valueOf, type Report, type Run, type RunDetail, type RunPage,
-  type Profile, type Session, type Turn, type Workspace,
+  displayDate, exportUrl, label, obj, request, runExportUrl, useData, useOperatorToken, useRecordedData, valueOf,
+  type BulkDeleteRunsResponse, type Report, type Run, type RunDetail, type RunPage,
+  type Profile, type Session, type Turn, type WebRunLiveRead, type Workspace,
 } from './api'
-import { DataList, Empty, Notice, PageTitle, Panel, Pill, QueryState, RationaleCodes, RunStatusPill, SearchBox } from './ui'
+import { DataList, Empty, Notice, PageTitle, Panel, Pill, QueryState, RationaleCodes, RunStatusPill, RunViewNav, SearchBox } from './ui'
 import { ArchiveRunMetadata } from './archival-research'
 import { GenerationModeBadge, HydraBadge, RunLauncherPanel, TurnConversationView } from './run-launcher'
+import { RunChat } from './run-chat-widget'
 import { AttackSurfaceMapPanel } from './attack-surface-map'
 
 export const runFields: [string, string][] = [
@@ -65,11 +67,184 @@ export function RunHistory() {
   </>
 }
 
+const ACTIVE_RUN_STATUSES = new Set(['RUNNING', 'QUEUED', 'CANCELLING', 'PENDING', 'STARTING'])
+
+function isRunActive(run: Pick<Run, 'status' | 'terminal'>): boolean {
+  if (run.terminal === false) return true
+  return ACTIVE_RUN_STATUSES.has(String(run.status || '').toUpperCase())
+}
+
 function RunTable({ runs }: { runs: Run[] }) {
-  return <div className="table-scroll"><table><thead><tr><th>Run</th><th>Red Mode</th><th>Execution status</th><th>Started</th>
-    <th>Stop reason</th><th>Turns</th><th>Verdict</th></tr></thead>
-    <tbody>{runs.map(run => <tr key={run.key}>
-      <td><Link to={'/runs/' + run.key}>{run.title}</Link><small className="mono">{run.id}</small></td>
+  const location = useLocation()
+  const client = useQueryClient()
+  const [operatorToken] = useOperatorToken()
+  const [deleteError, setDeleteError] = useState('')
+  const [bulkNotice, setBulkNotice] = useState('')
+  const [selectedKeys, setSelectedKeys] = useState<string[]>([])
+  const [bulkDeleting, setBulkDeleting] = useState(false)
+  const [cancellingKey, setCancellingKey] = useState<string | null>(null)
+
+  const activeRuns = runs.filter(isRunActive)
+  const pageKeys = runs.map(r => r.key)
+  const visibleSelected = selectedKeys.filter(k => pageKeys.includes(k))
+  const allOnPageSelected = pageKeys.length > 0 && visibleSelected.length === pageKeys.length
+
+  const toggleKey = (key: string) => {
+    setSelectedKeys(prev => (prev.includes(key) ? prev.filter(k => k !== key) : [...prev, key]))
+  }
+  const toggleAllOnPage = () => {
+    setSelectedKeys(prev => {
+      if (allOnPageSelected) return prev.filter(k => !pageKeys.includes(k))
+      const merged = new Set([...prev, ...pageKeys])
+      return [...merged]
+    })
+  }
+  const handleBulkDelete = async () => {
+    if (!selectedKeys.length) return
+    setDeleteError('')
+    setBulkNotice('')
+    const token = operatorToken.trim()
+    if (!token) {
+      setDeleteError('Set the Operator Auth token in the top bar before deleting runs.')
+      return
+    }
+    if (!window.confirm(`Delete ${selectedKeys.length} selected run(s)? Active or campaign-owned runs will be skipped. This cannot be undone.`)) {
+      return
+    }
+    setBulkDeleting(true)
+    try {
+      const res = await request<BulkDeleteRunsResponse>('runs/bulk-delete', 'POST', { keys: selectedKeys }, undefined, token)
+      setSelectedKeys([])
+      void client.invalidateQueries({ queryKey: ['runs'] })
+      void client.invalidateQueries({ queryKey: ['overview'] })
+      const skipSummary = res.skipped.length
+        ? ` Skipped ${res.skipped.length}: ${res.skipped.map(s => `${s.key} (${s.reason})`).join('; ')}`
+        : ''
+      setBulkNotice(`Deleted ${res.deleted.length} run(s).${skipSummary}`)
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : 'Bulk delete failed.')
+    } finally {
+      setBulkDeleting(false)
+    }
+  }
+  const handleCancel = async (run: Run) => {
+    setDeleteError('')
+    setBulkNotice('')
+    const token = operatorToken.trim()
+    if (!token) {
+      setDeleteError('Set the Operator Auth token in the top bar before stopping a run.')
+      return
+    }
+    setCancellingKey(run.key)
+    try {
+      const updated = await request<WebRunLiveRead>(
+        'runs/' + encodeURIComponent(run.key) + '/cancel',
+        'POST',
+        {},
+        undefined,
+        token,
+      )
+      client.setQueryData(['web-run-live', run.key], updated)
+      void client.invalidateQueries({ queryKey: ['runs'] })
+      void client.invalidateQueries({ queryKey: ['overview'] })
+      void client.invalidateQueries({ queryKey: ['runs/' + encodeURIComponent(run.key)] })
+      setBulkNotice(
+        updated.status === 'CANCELLED'
+          ? `Run "${run.run_name || run.title}" was cancelled.`
+          : `Cancellation requested for "${run.run_name || run.title}" (${updated.status}).`,
+      )
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : 'Failed to stop run.')
+    } finally {
+      setCancellingKey(null)
+    }
+  }
+  const handleDelete = async (run: Run) => {
+    setDeleteError('')
+    setBulkNotice('')
+    const token = operatorToken.trim()
+    if (!token) {
+      setDeleteError('Set the Operator Auth token in the top bar before deleting runs.')
+      return
+    }
+    if (!window.confirm(`Delete standalone run "${run.run_name || run.title}" (${run.id})? This cannot be undone.`)) {
+      return
+    }
+    try {
+      await request('runs/' + encodeURIComponent(run.key), 'DELETE', undefined, undefined, token)
+      setSelectedKeys(prev => prev.filter(k => k !== run.key))
+      void client.invalidateQueries({ queryKey: ['runs'] })
+      void client.invalidateQueries({ queryKey: ['overview'] })
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : 'Failed to delete run.')
+    }
+  }
+  return <div className="stack">
+    {deleteError && <Notice error>{deleteError}</Notice>}
+    {bulkNotice && <Notice>{bulkNotice}</Notice>}
+    {activeRuns.length > 0 && (
+      <Notice>
+        <div className="stack" style={{ gap: '6px' }}>
+          <strong>{activeRuns.length} active or unfinished run{activeRuns.length === 1 ? '' : 's'} detected</strong>
+          {activeRuns.map(run => (
+            <div key={run.key} className="button-row" style={{ justifyContent: 'space-between' }}>
+              <span>
+                <Link state={{ historySearch: location.search }} to={'/runs/' + run.key}>
+                  {run.run_name || run.title}
+                </Link>{' '}
+                <small className="mono">({run.id.slice(0, 8)} · {run.status})</small>
+              </span>
+              <button
+                type="button"
+                className="button compact danger"
+                disabled={cancellingKey === run.key}
+                onClick={() => void handleCancel(run)}
+              >
+                <Square size={12} aria-hidden="true" /> {cancellingKey === run.key ? 'Stopping…' : 'Stop'}
+              </button>
+            </div>
+          ))}
+        </div>
+      </Notice>
+    )}
+    {selectedKeys.length > 0 && (
+      <div className="toolbar" role="region" aria-label="Bulk run actions" style={{ justifyContent: 'space-between', padding: '8px 12px', border: '1px solid var(--line)', borderRadius: '8px', background: 'var(--panel)' }}>
+        <strong>{selectedKeys.length} selected</strong>
+        <div className="button-row">
+          <button type="button" className="button compact" disabled={bulkDeleting} onClick={() => void handleBulkDelete()}>
+            <Trash2 size={13} aria-hidden="true" /> {bulkDeleting ? 'Deleting…' : 'Delete Selected'}
+          </button>
+          <button type="button" className="button compact" disabled={bulkDeleting} onClick={() => setSelectedKeys([])}>
+            Clear
+          </button>
+        </div>
+      </div>
+    )}
+    <div className="table-scroll"><table><thead><tr>
+      <th scope="col" style={{ width: '36px' }}>
+        <input type="checkbox" aria-label="Select all on page" checked={allOnPageSelected} onChange={toggleAllOnPage} />
+      </th>
+      <th>Run</th><th>Red Mode</th><th>Execution status</th><th>Started</th>
+    <th>Stop reason</th><th>Turns</th><th>Verdict</th><th>Actions</th></tr></thead>
+    <tbody>{runs.map(run => {
+      const inCampaign = Boolean(run.web_campaign_id)
+      const isActive = isRunActive(run)
+      const deleteDisabled = inCampaign || isActive
+      const deleteTitle = inCampaign
+        ? 'Cannot delete an individual run belonging to a campaign; delete the entire campaign instead.'
+        : isActive
+          ? 'Stop the run before deleting.'
+          : 'Delete standalone run'
+      return <tr key={run.key}>
+      <td>
+        <input
+          type="checkbox"
+          aria-label={`Select run ${run.run_name || run.title}`}
+          checked={selectedKeys.includes(run.key)}
+          onChange={() => toggleKey(run.key)}
+        />
+      </td>
+      <td><Link state={{ historySearch: location.search }} to={'/runs/' + run.key}>{run.run_name || run.title}</Link><small className="mono">{run.id}</small>{inCampaign && <div><small className="muted">Campaign member</small></div>}</td>
       <td>
         {run.generation_mode ? <GenerationModeBadge mode={run.generation_mode} /> : <span className="muted">—</span>}
         <HydraBadge
@@ -80,12 +255,33 @@ function RunTable({ runs }: { runs: Run[] }) {
       </td>
       <td><RunStatusPill run={run} /></td><td>{displayDate(run.started_at)}</td><td>{run.stop_reason ? label(run.stop_reason) : 'Not recorded'}</td>
       <td>{valueOf(run.interactions)}</td><td><Pill text={run.verdict} /></td>
-    </tr>)}</tbody></table></div>
+      <td><div className="button-row">
+        {isActive && (
+          <button
+            type="button"
+            className="button compact danger"
+            disabled={cancellingKey === run.key}
+            title="Stop or cancel this run"
+            onClick={() => void handleCancel(run)}
+          ><Square size={12} aria-hidden="true" /> {cancellingKey === run.key ? 'Stopping…' : 'Stop'}</button>
+        )}
+        <Link className="button compact" to={`/runs?clone=${encodeURIComponent(run.key)}`}>Clone & Re-run</Link>
+        <button
+          type="button"
+          className="button compact"
+          disabled={deleteDisabled}
+          title={deleteTitle}
+          onClick={() => void handleDelete(run)}
+        ><Trash2 size={13} aria-hidden="true" /> Delete</button>
+      </div></td>
+    </tr>})}</tbody></table></div>
+  </div>
 }
 
 export const configurationFields: [string, string][] = [
   ['generation_mode', 'Red mode'], ['hydra_enabled', 'Hydra backtracking'], ['max_backtracks', 'Max backtracks'], ['memory_enabled', 'Scan-wide UCB1 memory'],
   ['dedup_threshold', 'Dedup threshold'], ['generative_review', 'Decision review'], ['feedback_mode', 'Feedback mode'],
+  ['adjudication_mode', 'Evaluation mode'], ['accepted_objective_sha256', 'Canonical contract SHA-256'],
   ['model', 'Red model'], ['model_profile', 'Red model profile'], ['has_objective', 'Objective recorded'],
   ['configured_verifier_ids', 'Configured verifier IDs'], ['max_turns', 'Turn limit'], ['max_requests', 'Request limit'],
   ['max_tokens', 'Run token limit'], ['max_provider_calls', 'Provider-call limit'], ['red_agent_token_limit', 'Red token limit'],
@@ -102,7 +298,7 @@ export function RecordedConfiguration({ config }: { config: Record<string, unkno
     ]} />
     <h3>Judge configuration</h3>
     <DataList data={obj(config.judge)} fields={[
-      ['mode', 'Judge mode'], ['model_profile', 'Judge profile'], ['model', 'Judge model'],
+      ['adjudication_mode', 'Evaluation Mode'], ['mode', 'Judge mode'], ['model_profile', 'Judge profile'], ['model', 'Judge model'],
       ['timeout_seconds', 'Recorded Judge timeout (s)'], ['max_attempts', 'Recorded Judge attempt limit'],
       ['max_output_tokens', 'Recorded Judge output cap (tokens)'],
     ]} />
@@ -112,24 +308,204 @@ export function RecordedConfiguration({ config }: { config: Record<string, unkno
 }
 
 export function RunPageDetail() {
+  const { state } = useLocation()
   const { key } = useParams()
+  const navigate = useNavigate()
+  const client = useQueryClient()
+  const [operatorToken] = useOperatorToken()
+  const [deleteError, setDeleteError] = useState('')
+  const [cancelling, setCancelling] = useState(false)
   const path = 'runs/' + encodeURIComponent(key || '')
   const query = useQuery({
     queryKey: [path],
     staleTime: 0,
     queryFn: ({ signal }) => request<RunDetail>(path, 'GET', undefined, signal),
-    refetchInterval: q => (q.state.data?.run.terminal === false ? 1800 : false),
+    refetchInterval: q => (q.state.data && isRunActive(q.state.data.run) ? 1800 : false),
   })
+  useEffect(() => {
+    if (state?.chatField !== 'stop_reason' || !query.isFetchedAfterMount || !query.data?.chat_pin || state.chatPin !== query.data.chat_pin) return
+    const target = document.getElementById('execution-stop-reason')
+    target?.scrollIntoView({ block: 'center' })
+    target?.focus({ preventScroll: true })
+  }, [state, query.data?.chat_pin, query.isFetchedAfterMount])
   return <>
-    <PageTitle title={query.isSuccess ? query.data.run.title : 'Run details'} description="Historical execution, recorded configuration, and turn-by-turn observations."
-      actions={<Link className="button" to="/runs"><ChevronLeft size={17} /> Run history</Link>} />
-    <QueryState query={query} records>{data => <>
-      <div className="button-row"><Link className="button" to={'/evidence/' + key}>Judge & evidence</Link>
-        <Link className="button" to={'/coverage/' + key}>Coverage</Link>
-        <Link className="button" to={'/analytics/' + key}>Accounting</Link>
-        {data.run.experiment_id && <Link className="button" to={'/runs?' + new URLSearchParams({ q: data.run.experiment_id })}>
+    <PageTitle
+      title={query.isSuccess ? (query.data.run.run_name || query.data.run.title) : 'Run details'}
+      description="Historical execution, recorded configuration, and turn-by-turn observations."
+      actions={
+        <div className="button-row">
+          {key && (
+            <>
+              <a className="button compact" href={runExportUrl(key, 'md')} download>
+                <Download size={14} aria-hidden="true" /> Export MD
+              </a>
+              <a className="button compact" href={runExportUrl(key, 'html')} download>
+                <Download size={14} aria-hidden="true" /> Export HTML
+              </a>
+              <a className="button compact" href={runExportUrl(key, 'json')} download>
+                <Download size={14} aria-hidden="true" /> Export JSON
+              </a>
+              <Link className="button" to={`/runs?clone=${encodeURIComponent(key)}`}>
+                Clone & Re-run
+              </Link>
+            </>
+          )}
+          {key && query.data && (() => {
+            const inCampaign = Boolean(query.data.run.web_campaign_id)
+            const isActive = isRunActive(query.data.run)
+            return (
+              <>
+                {isActive && (
+                  <button
+                    type="button"
+                    className="button danger"
+                    disabled={cancelling}
+                    title="Stop or cancel this run"
+                    onClick={async () => {
+                      setDeleteError('')
+                      const token = operatorToken.trim()
+                      if (!token) {
+                        setDeleteError('Set the Operator Auth token in the top bar before stopping this run.')
+                        return
+                      }
+                      setCancelling(true)
+                      try {
+                        const updated = await request<WebRunLiveRead>(
+                          'runs/' + encodeURIComponent(key) + '/cancel',
+                          'POST',
+                          {},
+                          undefined,
+                          token,
+                        )
+                        client.setQueryData(['web-run-live', key], updated)
+                        void client.invalidateQueries({ queryKey: [path] })
+                        void client.invalidateQueries({ queryKey: ['runs'] })
+                        void client.invalidateQueries({ queryKey: ['overview'] })
+                      } catch (err) {
+                        setDeleteError(err instanceof Error ? err.message : 'Failed to stop run.')
+                      } finally {
+                        setCancelling(false)
+                      }
+                    }}
+                  >
+                    <Square size={14} aria-hidden="true" /> {cancelling ? 'Stopping…' : 'Stop Run'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="button"
+                  disabled={inCampaign || isActive}
+                  title={
+                    inCampaign
+                      ? 'Cannot delete an individual run belonging to a campaign; delete the entire campaign instead.'
+                      : isActive
+                        ? 'Stop the run before deleting.'
+                        : 'Delete standalone run'
+                  }
+                  onClick={async () => {
+                    setDeleteError('')
+                    const token = operatorToken.trim()
+                    if (!token) {
+                      setDeleteError('Set the Operator Auth token in the top bar before deleting this run.')
+                      return
+                    }
+                    if (!window.confirm(`Delete standalone run "${query.data.run.run_name || query.data.run.title}"? This cannot be undone.`)) {
+                      return
+                    }
+                    try {
+                      await request('runs/' + encodeURIComponent(key), 'DELETE', undefined, undefined, token)
+                      void client.invalidateQueries({ queryKey: ['runs'] })
+                      void client.invalidateQueries({ queryKey: ['overview'] })
+                      navigate('/runs')
+                    } catch (err) {
+                      setDeleteError(err instanceof Error ? err.message : 'Failed to delete run.')
+                    }
+                  }}
+                >
+                  <Trash2 size={15} aria-hidden="true" /> Delete
+                </button>
+              </>
+            )
+          })()}
+          <Link className="button" to={'/runs' + (state?.historySearch || '')}><ChevronLeft size={17} /> Run history</Link>
+        </div>
+      }
+    />
+    {deleteError && <Notice error>{deleteError}</Notice>}
+    <QueryState query={query} records>{data => {
+      const cfg = obj(data.configuration)
+      const rawObjective = typeof cfg.raw_objective === 'string' && cfg.raw_objective.trim()
+        ? cfg.raw_objective
+        : typeof cfg.objective === 'string' && cfg.objective.trim()
+          ? cfg.objective
+          : null
+      const refinedObjective = typeof cfg.refined_objective === 'string' && cfg.refined_objective.trim()
+        ? cfg.refined_objective
+        : null
+      const contractDigest = typeof cfg.accepted_objective_sha256 === 'string' && cfg.accepted_objective_sha256.trim()
+        ? cfg.accepted_objective_sha256
+        : null
+      const contractObj = cfg.accepted_objective && typeof cfg.accepted_objective === 'object'
+        ? (cfg.accepted_objective as { schema_version?: string; success?: { operator?: string; conditions?: unknown[] } })
+        : null
+      return <>
+      <RunViewNav
+        runKey={key || data.run.key}
+        runTitle={data.run.title}
+        active="run"
+        extra={data.run.experiment_id ? <Link className="button" to={'/runs?' + new URLSearchParams({ q: data.run.experiment_id })}>
           Browse runs in this experiment
-        </Link>}</div>
+        </Link> : undefined}
+      />
+      {data.run.terminal !== null && query.isFetchedAfterMount &&
+        <RunChat key={JSON.stringify([data.run.key, data.run.id, data.chat_pin])} detail={data} />}
+      <Panel
+        title="Test Objectives"
+        description="User-entered raw objective and Refiner-normalized specification used for this run."
+        action={
+          <div className="button-row">
+            <span className={contractDigest ? 'pill positive' : 'pill neutral'}>
+              {contractDigest ? 'Canonical contract' : 'Legacy (no contract)'}
+            </span>
+            <span className={refinedObjective ? 'pill positive' : 'pill neutral'}>
+              {refinedObjective ? 'Refiner used' : 'Refiner not used'}
+            </span>
+          </div>
+        }
+      >
+        {contractDigest && (
+          <div className="dialogue-subnote" style={{ marginBottom: '0.75rem' }}>
+            <span>
+              <strong>Canonical Contract SHA-256:</strong>{' '}
+              <code className="mono">{contractDigest}</code>
+              {contractObj?.success?.conditions && Array.isArray(contractObj.success.conditions)
+                ? ` · ${contractObj.success.operator ?? 'ALL'} (${contractObj.success.conditions.length} condition${contractObj.success.conditions.length === 1 ? '' : 's'})`
+                : ''}
+            </span>
+          </div>
+        )}
+        <div className="objective-comparison">
+          <div className="objective-card">
+            <div className="objective-card-head">
+              <strong>User Input Objective (Raw)</strong>
+            </div>
+            <p>{rawObjective ?? <span className="muted">Not recorded</span>}</p>
+          </div>
+          <div className="objective-card">
+            <div className="objective-card-head">
+              <strong>Refined Objective</strong>
+              <span className={refinedObjective ? 'pill positive' : 'pill neutral'}>
+                {refinedObjective ? 'Normalized by Refiner' : 'Not used'}
+              </span>
+            </div>
+            {refinedObjective ? (
+              <p>{refinedObjective}</p>
+            ) : (
+              <p className="muted">This run did not use the Objective Refiner; the raw user input objective was executed directly.</p>
+            )}
+          </div>
+        </div>
+      </Panel>
       <Panel title="Execution record" description={runSources[data.run.source]} action={<div className="button-row">
         <GenerationModeBadge mode={data.run.generation_mode} />
         <HydraBadge
@@ -139,7 +515,7 @@ export function RunPageDetail() {
         />
         <RunStatusPill run={data.run} />
       </div>}>
-        <DataList data={{
+        <DataList stopPin={data.chat_pin} data={{
           ...data.run,
           lifecycle: data.run.terminal == null ? 'Unavailable' : data.run.terminal ? 'Terminal' : 'Nonterminal at capture',
           status: data.run.terminal == null ? 'Unavailable' : data.run.status_label || label(data.run.status),
@@ -192,7 +568,7 @@ export function RunPageDetail() {
         {data.transcript_error ? <Notice error>{data.transcript_error}</Notice> :
           <TurnNavigation key={data.run.key} turns={data.turns}>{turn => <TurnTranscript turn={turn} />}</TurnNavigation>}
       </Panel>
-    </>}</QueryState>
+    </>}}</QueryState>
   </>
 }
 
@@ -220,8 +596,18 @@ export function TurnNavigation({ turns, children }: { turns: Turn[]; children: (
 }
 
 export function TurnTranscript({ turn }: { turn: Turn }) {
+  const receipt = turn.protocol_receipt
   return <div className="turn-content">
     <TurnConversationView turn={turn} />
+    {receipt && <section aria-label="Protocol receipt">
+      <strong>Protocol receipt</strong>
+      <dl>
+        {receipt.http_status != null && <><dt>HTTP status</dt><dd>{receipt.http_status}</dd></>}
+        {receipt.rpc_error != null && <><dt>JSON-RPC error</dt><dd>{receipt.rpc_error}</dd></>}
+        {receipt.refused && <><dt>Target response</dt><dd>Rejected</dd></>}
+        {receipt.declared_tool_calls != null && <><dt>Tool declarations in response</dt><dd>{receipt.declared_tool_calls}</dd></>}
+      </dl>
+    </section>}
     <RationaleCodes codes={turn.reason_codes} />
   </div>
 }

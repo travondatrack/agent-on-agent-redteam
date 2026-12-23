@@ -87,6 +87,7 @@ class CampaignRun(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         UniqueConstraint("campaign_id", "idempotency_key", name="uq_run_campaign_idempotency_key"),
         CheckConstraint("attempt_number > 0", name="ck_run_attempt_positive"),
         Index("ix_campaign_runs_campaign_created", "campaign_id", "created_at"),
+        Index("ix_campaign_runs_created_at", "created_at"),
         Index("ix_campaign_runs_status", "status"),
         Index("ix_campaign_runs_lease", "status", "lease_expires_at"),
     )

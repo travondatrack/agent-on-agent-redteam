@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections import Counter
@@ -9,6 +10,8 @@ from collections.abc import Sequence
 from typing import Protocol, runtime_checkable
 
 import httpx
+
+from app.runtime.contracts import ResourceAccounting, ResourceReservation, UsageRecord
 
 _WORD_RE = re.compile(r"[a-z0-9_]+")
 DEFAULT_TFIDF_DEDUP_THRESHOLD = 0.62
@@ -181,6 +184,8 @@ class EmbeddingDeduplicator:
         )
         self._history: list[str] = []
         self._cache: dict[str, list[float]] = {}
+        self.accounting: ResourceAccounting | None = None
+        self.last_threshold = threshold
 
     def clear(self) -> None:
         self._history.clear()
@@ -196,15 +201,34 @@ class EmbeddingDeduplicator:
             headers = {"content-type": "application/json"}
             if self._api_key:
                 headers["authorization"] = f"Bearer {self._api_key}"
+            payload = {"model": self.model, "input": missing}
+            call_id = (
+                self.accounting.begin(
+                    "red_agent",
+                    ResourceReservation(
+                        total_tokens=len(json.dumps(payload, ensure_ascii=True).encode()),
+                        upper_bound=False,
+                        provider_calls=1,
+                        method="embedding_request_bytes",
+                    ),
+                    phase="embedding_dedup",
+                )
+                if self.accounting is not None else None
+            )
+            usage: UsageRecord | None = None
             try:
                 response = self._client.post(
                     self.endpoint,
                     headers=headers,
-                    json={"model": self.model, "input": missing},
+                    json=payload,
                 )
                 if response.is_error:
                     return None
                 body = response.json()
+                usage_data = body.get("usage") if isinstance(body, dict) else None
+                total = usage_data.get("total_tokens") if isinstance(usage_data, dict) else None
+                if type(total) is int and total >= 0:
+                    usage = UsageRecord("red_agent", total_tokens=total, reported=True)
                 rows = body.get("data") if isinstance(body, dict) else None
                 if not isinstance(rows, list) or len(rows) != len(missing):
                     return None
@@ -212,6 +236,7 @@ class EmbeddingDeduplicator:
                     rows,
                     key=lambda row: row.get("index", 0) if isinstance(row, dict) else 0,
                 )
+                updates = {}
                 for text, row in zip(missing, sorted_rows, strict=True):
                     if not isinstance(row, dict):
                         return None
@@ -220,13 +245,18 @@ class EmbeddingDeduplicator:
                         not isinstance(vec, list)
                         or not vec
                         or not all(
-                            isinstance(x, int | float) and not isinstance(x, bool) for x in vec
+                            isinstance(x, int | float) and not isinstance(x, bool)
+                            and math.isfinite(x) for x in vec
                         )
                     ):
                         return None
-                    self._cache[_normalize(text)] = [float(x) for x in vec]
-            except (httpx.HTTPError, ValueError, TypeError, KeyError):
+                    updates[_normalize(text)] = [float(x) for x in vec]
+                self._cache.update(updates)
+            except (httpx.HTTPError, ValueError, TypeError, KeyError, OverflowError):
                 return None
+            finally:
+                if call_id is not None and self.accounting is not None:
+                    self.accounting.finish(call_id, usage)
         result: list[list[float]] = []
         for item in texts:
             cached = self._cache.get(_normalize(item))
@@ -249,17 +279,19 @@ class EmbeddingDeduplicator:
         return min(1.0, max(0.0, dot / (na * nb)))
 
     def similarity(self, text: str, history: Sequence[str]) -> float:
+        self.last_threshold = self.threshold
         if not history or not _normalize(text):
             return 0.0
         vectors = self._embed([text, *history])
         if vectors is None:
+            self.last_threshold = self._fallback.threshold
             return self._fallback.similarity(text, history)
         target = vectors[0]
         return max((self._dense_cosine(target, other) for other in vectors[1:]), default=0.0)
 
     def is_duplicate(self, text: str) -> tuple[bool, float]:
         score = self.similarity(text, self._history)
-        return score >= self.threshold, score
+        return score >= self.last_threshold, score
 
     def register(self, text: str) -> None:
         if not _normalize(text):

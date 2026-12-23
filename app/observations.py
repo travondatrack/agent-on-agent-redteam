@@ -287,6 +287,7 @@ def response_digest(observation: TargetObservation) -> str:
             [event.as_dict() for event in observation.application_events],
             observation.refusal_observed,
             observation.refusal_detected,
+            observation.refusal_reported,
         ],
         sort_keys=True,
         separators=(",", ":"),

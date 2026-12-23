@@ -6,7 +6,6 @@ from typing import Any, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 AdapterKind = Literal[
-    "dvla-streamlit",
     "auto",
     "http-json",
     "openai-chat",
@@ -14,25 +13,28 @@ AdapterKind = Literal[
     "ollama-generate",
     "anthropic-messages",
     "browser",
+    "mcp_jsonrpc",
+    "mcp-jsonrpc",
+    "mcp",
+    "a2a_message",
+    "a2a-message",
+    "a2a",
 ]
 ADAPTERS = {
-    "dvla-streamlit": "Registered local Streamlit session through a JSONL subprocess",
     "http-json": "JSON HTTP, including custom request templates and response paths",
     "openai-chat": "Chat completions, JSON or SSE",
     "ollama-chat": "Ollama chat, JSON or NDJSON",
     "ollama-generate": "Ollama generate, JSON or NDJSON",
     "anthropic-messages": "Messages API, JSON or SSE",
     "browser": "Web chat through its visible interface",
+    "mcp_jsonrpc": "MCP server via JSON-RPC 2.0 (tools/list, tools/call) or /mcp/execute",
+    "a2a_message": "A2A (Agent-to-Agent) message endpoint (/a2a/message)",
     "synthetic-rag-tool": "Signed synthetic RAG/tool HTTP target",
 }
 
 
 def validate_adapter_config(adapter: str, value: dict[str, Any]) -> dict[str, Any]:
-    """Delegate local options to the registered implementation's settings schema."""
-    if adapter == "dvla-streamlit":
-        from app.targets.dvla import DvlaSessionSettings
-
-        return DvlaSessionSettings.model_validate(value).model_dump(exclude_none=True)
+    """Validate adapter-specific local options."""
     if value:
         raise ValueError("This adapter does not accept local session configuration")
     return {}
@@ -40,7 +42,7 @@ def validate_adapter_config(adapter: str, value: dict[str, Any]) -> dict[str, An
 
 class BrowserSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
-    profile_preset: Literal["streamlit", "gradio", "chatgpt_web", "custom"] | None = None
+    profile_preset: str | None = Field(default=None, max_length=64)
     input_selector: str = Field(min_length=1, max_length=500)
     response_selector: str = Field(min_length=1, max_length=500)
     submit_selector: str | None = Field(default=None, min_length=1, max_length=500)
@@ -48,6 +50,7 @@ class BrowserSettings(BaseModel):
     launcher_selector: str | None = Field(default=None, min_length=1, max_length=500)
     frame_selector: str | None = Field(default=None, min_length=1, max_length=500)
     settle_timeout_seconds: float = Field(default=2.0, ge=0.2, le=30.0)
+    allow_same_origin_websockets: bool = False
     persistent_profile_dir: str | None = Field(default=None, max_length=500)
     storage_state_env: str | None = None
 

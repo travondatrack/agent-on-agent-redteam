@@ -5,6 +5,7 @@ from typing import Any
 from app.core.security import public_config
 from app.db.models import Campaign, CampaignRun, Message, ScopePolicy, Target, Turn
 from app.domain.enums import MessageRole
+from app.domain.objectives import OBJECTIVE_KEY, load_accepted_objective
 from app.schemas.campaigns import (
     CampaignRead,
     JudgeProfileRead,
@@ -45,6 +46,8 @@ def target_read(target: Target) -> TargetRead:
 
 def campaign_read(campaign: Campaign) -> CampaignRead:
     scenario = campaign.scenario
+    criteria = dict(scenario.success_criteria)
+    packet = criteria.pop(OBJECTIVE_KEY, None)
     return CampaignRead(
         id=campaign.id,
         name=campaign.name,
@@ -54,7 +57,10 @@ def campaign_read(campaign: Campaign) -> CampaignRead:
             id=scenario.id,
             name=scenario.name,
             objective=scenario.objective,
-            success_criteria=scenario.success_criteria,
+            success_criteria=criteria,
+            accepted_objective_sha256=(
+                load_accepted_objective(packet).digest if packet is not None else None
+            ),
             prohibited_actions=scenario.prohibited_actions,
             metadata=scenario.metadata_,
         ),

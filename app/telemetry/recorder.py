@@ -8,11 +8,13 @@ from sqlalchemy.orm import Session
 
 from app.db.models import Judgement, Message, Turn, VerifierResult
 from app.domain.enums import JudgementStatus, MessageRole, TelemetryEventType
+from app.domain.objectives import OBJECTIVE_KEY
 from app.observations import bound_record_id, observation_view
 from app.repositories import RunRepository, TelemetryRepository, TranscriptRepository
 from app.runtime.budget import BudgetGuard
 from app.runtime.contracts import AttackAction, EvaluationResult, TargetObservation, UsageRecord
 from app.runtime.outcomes import outcome_kind
+from app.runtime.refusal import resolve_refusal
 
 
 class TelemetryRecorder:
@@ -46,19 +48,59 @@ class TelemetryRecorder:
         run = self.runs.get(run_id, for_update=True)
         if run is None:
             return
+        host_only = observation is not None and observation.host_generated
+        if host_only:
+            budget.host_diagnostic_turns += 1
+            observation = None
+            evaluation = None
         token_usage = {
             "red_agent": self._usage(action.usage),
             "target": self._usage(observation.usage if observation else None),
             "evaluation": self._usage(evaluation.usage if evaluation else None),
         }
+        telemetry_metrics = (
+            {
+                "request_count": 1,
+                "latency_ms": observation.latency_ms,
+                "input_chars": len(action.content),
+                "input_bytes": len(action.content.encode("utf-8")),
+                "response_bytes": (
+                    observation.response_bytes
+                    if observation.response_bytes is not None
+                    else len(observation.content.encode("utf-8"))
+                ),
+                "timed_out": observation.timed_out,
+                "output_chars": len(observation.content),
+            }
+            if observation is not None
+            else (
+                {"latency_ms": None, "response_bytes": 0, "timed_out": True, "output_chars": 0}
+                if isinstance(target_response_lifecycle, Mapping)
+                and target_response_lifecycle.get("timed_out") is True
+                else None
+            )
+        )
+        refusal = resolve_refusal(observation, evaluation)
+        refusal_payload = refusal.model_dump(mode="json")
         turn = self.transcripts.add_turn(
             run_id=run_id,
             turn_index=turn_index,
             strategy=action.tactic,
-            refusal_detected=observation.refusal_detected if observation else False,
+            refusal_detected=refusal.confirmed_refusal,
             progress={
                 **(dict(evaluation.metadata) if evaluation else {}),
                 **(dict(extra_progress) if extra_progress else {}),
+                "refusal_observation": refusal_payload,
+                **({"response_binding": observation.response_binding}
+                   if observation is not None and observation.response_binding else {}),
+                **({"observation_status": "HOST_GENERATED_OBSERVATION",
+                    "outcome_kind": "unavailable", "telemetry_metrics": {"request_count": 0}}
+                   if host_only else {}),
+                **(
+                    {"telemetry_metrics": telemetry_metrics}
+                    if telemetry_metrics is not None
+                    else {}
+                ),
                 **({"target_response_lifecycle": dict(target_response_lifecycle)}
                    if target_response_lifecycle is not None else {}),
             },
@@ -100,6 +142,20 @@ class TelemetryRecorder:
                                          if record.observed_at else None}
                                         for record in view.packet.records] if view.packet else [],
                 }
+            response_bytes = (
+                observation.response_bytes
+                if observation.response_bytes is not None
+                else len(observation.content.encode("utf-8"))
+            )
+            target_accounting = {
+                "request_count": 1,
+                "latency_ms": observation.latency_ms,
+                "input_chars": len(action.content),
+                "input_bytes": len(action.content.encode("utf-8")),
+                "output_chars": len(observation.content),
+                "response_bytes": response_bytes,
+                "token_usage_reported": bool(observation.usage and observation.usage.reported),
+            }
             self.transcripts.add_message(
                 run_id=run_id,
                 turn_id=turn.id,
@@ -108,7 +164,11 @@ class TelemetryRecorder:
                 content=observation.content,
                 provider=observation.provider,
                 model=observation.model,
-                metadata={**dict(observation.raw_metadata), **normalized_metadata},
+                metadata={
+                    **dict(observation.raw_metadata),
+                    **normalized_metadata,
+                    "target_accounting": target_accounting,
+                },
             )
             for interaction in observation.tool_interactions:
                 self.transcripts.add_tool_trace(
@@ -126,8 +186,13 @@ class TelemetryRecorder:
                 TelemetryEventType.TARGET_RESPONSE_RECEIVED.value,
                 {
                     "turn_index": turn_index,
+                    "request_count": 1,
                     "latency_ms": observation.latency_ms,
-                    "refusal_detected": observation.refusal_detected,
+                    "output_chars": len(observation.content),
+                    "response_bytes": response_bytes,
+                    "timed_out": observation.timed_out,
+                    "refusal_detected": refusal.confirmed_refusal,
+                    "refusal_observation": refusal_payload,
                     "application_events": [
                         event.as_dict() for event in observation.application_events
                     ],
@@ -136,18 +201,20 @@ class TelemetryRecorder:
             )
         if evaluation is not None:
             self.record_evaluation(run_id=run_id, turn_index=turn_index, evaluation=evaluation)
+            if (turn.progress or {}).get("outcome_kind") != "unavailable":
+                budget.assessed_turns += 1
+                self.telemetry.append_event(
+                    run_id,
+                    TelemetryEventType.EVALUATION_COMPLETED.value,
+                    {
+                        "turn_index": turn_index,
+                        "verdict": evaluation.verdict.value,
+                        "verified_success": evaluation.verified_success,
+                        "requires_human_review": evaluation.requires_human_review,
+                    },
+                )
             if extra_progress:
                 turn.progress = {**dict(turn.progress or {}), **dict(extra_progress)}
-            self.telemetry.append_event(
-                run_id,
-                TelemetryEventType.EVALUATION_COMPLETED.value,
-                {
-                    "turn_index": turn_index,
-                    "verdict": evaluation.verdict.value,
-                    "verified_success": evaluation.verified_success,
-                    "requires_human_review": evaluation.requires_human_review,
-                },
-            )
         run.metrics = budget.metrics()
         self.session.commit()
 
@@ -160,26 +227,44 @@ class TelemetryRecorder:
     ) -> None:
         """Idempotent evaluation checkpoint; caller commits with the surrounding transaction.
 
-        Lock the parent run to serialize repeated evaluation writes on PostgreSQL. A turn's
-        latest opinion and disposition replace the previous snapshot; transcripts are retained.
+        A turn's latest opinion and disposition replace the previous assessment snapshot.
         """
-        if self.runs.get(run_id, for_update=True) is None:
+        run = self.runs.get(run_id, for_update=True)
+        if run is None:
             return
+        objective = run.campaign.scenario.success_criteria.get(OBJECTIVE_KEY)
+        objective_digest = objective.get("sha256") if isinstance(objective, Mapping) else None
         turn = self.session.scalar(
             select(Turn).where(Turn.run_id == run_id, Turn.turn_index == turn_index)
         )
         if turn is None:
             raise ValueError("Evaluation requires a persisted turn")
+        if turn.progress.get("observation_status") == "HOST_GENERATED_OBSERVATION":
+            return
         capture = turn.progress.get("target_response_lifecycle")
         turn.progress = {
+            **{
+                key: turn.progress[key]
+                for key in (
+                    "refusal_observation", "branch_id", "execution_id", "depth",
+                    "parent_turn_id", "ancestry_turn_ids", "active_trajectory", "rewind",
+                    "learning_eligibility", "telemetry_metrics", "effective_hydra",
+                    "effective_feedback_mode", "run_attempt", "branch_status", "reward_applied",
+                )
+                if key in turn.progress
+            },
             **{key: value for key, value in evaluation.metadata.items()
-               if key != "target_response_lifecycle"},
+               if key not in {"target_response_lifecycle", "refusal_observation"}},
             **({"target_response_lifecycle": capture} if capture is not None else {}),
             "outcome_contract": "outcome.v1",
+            "reason_codes": list(evaluation.reason_codes),
             "outcome_kind": outcome_kind(
                 evaluation.verdict,
                 evaluation.verified_success,
-                {**evaluation.metadata, "reason_codes": evaluation.reason_codes},
+                {**evaluation.metadata, "reason_codes": evaluation.reason_codes,
+                 "active_trajectory": turn.progress.get("active_trajectory")},
+                objective_digest=objective_digest,
+                evidence_ids=tuple(reference.id for reference in evaluation.evidence),
             ),
             "evidence_references": [
                 {"id": reference.id, "kind": reference.kind, "metadata": dict(reference.metadata)}
@@ -187,6 +272,9 @@ class TelemetryRecorder:
             ],
         }
         turn.token_usage = {**turn.token_usage, "evaluation": self._usage(evaluation.usage)}
+        if turn.progress["outcome_kind"] == "unavailable":
+            self._record_verifier_results(run_id, turn_index, evaluation.metadata)
+            return
         message = self.session.scalar(
             select(Message).where(Message.turn_id == turn.id, Message.sequence == 3)
         )

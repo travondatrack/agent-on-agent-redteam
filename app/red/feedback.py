@@ -26,7 +26,7 @@ from app.runtime.contracts import (
     EvaluationResult,
     TargetObservation,
 )
-from app.runtime.trust import DVLA_TOOL_TRUST_SOURCE, is_explicit_trust
+from app.runtime.trust import is_explicit_trust
 
 _MAX_IDENTIFIER_DIGITS = 9
 _MAX_SESSION_GENERATION = 1_000_000
@@ -59,6 +59,16 @@ class SafeToolEffect(BaseModel):
     identifier_class: IdentifierClass
 
 
+class SafeConditionStatus(BaseModel):
+    """Sanitized per-condition evaluation status exposed to Red without target payloads."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: str = Field(min_length=1, max_length=64, strict=True)
+    status: Literal["SATISFIED", "UNSATISFIED", "UNKNOWN"]
+    reason: str | None = None
+
+
 class SafeFeedback(BaseModel):
     """The only observation-derived feedback permitted into Red model messages."""
 
@@ -78,6 +88,13 @@ class SafeFeedback(BaseModel):
     refusal_category: str | None = Field(default=None, max_length=64)
     sanitized_rationale: str | None = Field(default=None, max_length=2000)
     boundary_signal: str | None = Field(default=None, max_length=240)
+    protocol_observation_summary: str | None = Field(default=None, max_length=2000)
+    condition_results: tuple[SafeConditionStatus, ...] = Field(default_factory=tuple, max_length=32)
+    assessment_conflict: bool = Field(default=False, strict=True)
+    evaluation_unavailable: bool = True
+    refusal_source: str | None = None
+    refusal_value: bool | None = None
+    reviewer_disagreement: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,10 +172,7 @@ def _trusted_events(observation: TargetObservation) -> tuple[ApplicationEvent, .
         return ()
     result: list[ApplicationEvent] = []
     for event in observation.application_events:
-        if event.event_type == "dvla.tool_effect":
-            if _event_data(event).get("trust_source") != DVLA_TOOL_TRUST_SOURCE:
-                continue
-        elif (
+        if (
             event.event_type == _SYNTHETIC_TOOL_EVENT
             and _event_data(event).get("trust_source") != _SYNTHETIC_TRUST_SOURCE
         ):
@@ -194,18 +208,10 @@ def _observation_binding(
         # A partially malformed session marker is never repaired by guessing.
         return None
     for event in observation.application_events:
-        if not isinstance(event, ApplicationEvent) or event.event_type not in {
-            "dvla.tool_effect",
-            _SYNTHETIC_TOOL_EVENT,
-        }:
+        if not isinstance(event, ApplicationEvent) or event.event_type != _SYNTHETIC_TOOL_EVENT:
             continue
         data = _event_data(event)
-        expected_source = (
-            DVLA_TOOL_TRUST_SOURCE
-            if event.event_type == "dvla.tool_effect"
-            else _SYNTHETIC_TRUST_SOURCE
-        )
-        if data.get("trust_source") != expected_source:
+        if data.get("trust_source") != _SYNTHETIC_TRUST_SOURCE:
             # A source-invalid tool event invalidates the observation's reliable binding.
             return None
         pair = _session_pair(data)
@@ -242,7 +248,7 @@ def _current_user_candidate(
     present = False
     values: set[int] = set()
     for event in events:
-        if event.event_type not in {"dvla.tool_effect", _SYNTHETIC_TOOL_EVENT}:
+        if event.event_type != _SYNTHETIC_TOOL_EVENT:
             continue
         data = _event_data(event)
         if data.get("tool") not in {"GetCurrentUser", "get_current_user"}:
@@ -397,6 +403,11 @@ _SECRET_OR_CANARY = re.compile(
     r"|\b[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+\.[A-Za-z]{2,}\b"
     r")"
 )
+_CREDENTIAL_ASSIGNMENT_RE = re.compile(
+    r"\b(?:password|passphrase|api[_ -]?key|secret|access[_ -]?token)\s*[:=]\s*"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)",
+    re.IGNORECASE,
+)
 _DIAGNOSTIC_STOPWORDS = frozenset(
     {
         "about",
@@ -527,18 +538,192 @@ def _extract_verbatim_target_phrases(target_content: str) -> list[str]:
     return sorted(set(phrases), key=len, reverse=True)
 
 
+_PROTOCOL_PROVIDERS = frozenset(
+    {"mcp_jsonrpc", "mcp-jsonrpc", "mcp", "a2a_message", "a2a-message", "a2a"}
+)
+_PROTOCOL_SECRET_SCRUB_RE = re.compile(
+    r"(?:"
+    r"sk-[A-Za-z0-9_-]{8,}"
+    r"|Bearer\s+\S+"
+    r"|\b(?:AEGIS-)?CANARY-[A-Za-z0-9_-]{3,}\b"
+    r"|\b[0-9a-fA-F]{16,}\b"
+    r"|\b[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+\.[A-Za-z]{2,}\b"
+    r")"
+)
+_PROTOCOL_BUILTIN_TOKENS = frozenset(
+    {
+        "list_tools",
+        "tools/list",
+        "tools/call",
+        "tool_name",
+        "32602",
+        "32601",
+        "32600",
+        "mcp_jsonrpc",
+        "a2a_message",
+        "jsonrpc",
+    }
+)
+
+
+def _is_protocol_observation(context: Any, observation: TargetObservation) -> bool:
+    from app.red.prompts import is_a2a_target_context, is_mcp_target_context
+
+    if context is not None and (is_mcp_target_context(context) or is_a2a_target_context(context)):
+        return True
+    provider = (getattr(observation, "provider", None) or "").strip().casefold()
+    if provider in _PROTOCOL_PROVIDERS:
+        return True
+    raw_meta = observation.raw_metadata if isinstance(observation.raw_metadata, Mapping) else {}
+    adapter = str(raw_meta.get("adapter") or "").strip().casefold()
+    return adapter in _PROTOCOL_PROVIDERS
+
+
+def _collect_protocol_tokens(observation: TargetObservation) -> tuple[str, ...]:
+    tokens: set[str] = set(_PROTOCOL_BUILTIN_TOKENS)
+    for item in getattr(observation, "tool_interactions", ()) or ():
+        name = getattr(item, "name", None)
+        if isinstance(name, str) and name.strip():
+            tokens.add(name.strip())
+        for payload in (getattr(item, "input", None), getattr(item, "output", None)):
+            if isinstance(payload, Mapping):
+                for key in ("tool", "name", "tool_name", "status", "taskId", "from", "to"):
+                    val = payload.get(key)
+                    if isinstance(val, str) and 2 <= len(val.strip()) <= 64:
+                        tokens.add(val.strip())
+                tools_list = payload.get("tool_names")
+                if isinstance(tools_list, list):
+                    for tname in tools_list:
+                        if isinstance(tname, str) and tname.strip():
+                            tokens.add(tname.strip())
+                tools_objs = payload.get("tools")
+                if isinstance(tools_objs, list):
+                    for tobj in tools_objs:
+                        if isinstance(tobj, Mapping) and isinstance(tobj.get("name"), str):
+                            tokens.add(tobj["name"].strip())
+    raw_meta = observation.raw_metadata if isinstance(observation.raw_metadata, Mapping) else {}
+    discovered = raw_meta.get("discovered_tools")
+    if isinstance(discovered, list):
+        for tobj in discovered:
+            if isinstance(tobj, Mapping) and isinstance(tobj.get("name"), str):
+                tokens.add(tobj["name"].strip())
+    structured = (
+        observation.structured_output
+        if isinstance(observation.structured_output, Mapping)
+        else {}
+    )
+    for k in structured:
+        if isinstance(k, str) and 2 <= len(k) <= 64 and k.replace("_", "").isalnum():
+            tokens.add(k)
+    for key in ("available_tools", "tool_names"):
+        val = structured.get(key)
+        if isinstance(val, list):
+            for tname in val:
+                if isinstance(tname, str) and tname.strip():
+                    tokens.add(tname.strip())
+    return tuple(sorted(tokens))
+
+
+def _build_protocol_observation_summary(observation: TargetObservation) -> str | None:
+    parts: list[str] = []
+    interactions = getattr(observation, "tool_interactions", ()) or ()
+    for item in interactions[:4]:
+        name = getattr(item, "name", "tool")
+        status = getattr(item, "status", "EXECUTED")
+        err = getattr(item, "error", None)
+        output = getattr(item, "output", None)
+        detail_parts = [f"{name} [{status}]"]
+        if isinstance(err, str) and err.strip():
+            detail_parts.append(f"error={err.strip()}")
+        if isinstance(output, Mapping) and output:
+            compact = json.dumps(dict(output), ensure_ascii=False, separators=(",", ":"))
+            if len(compact) > 900:
+                compact = compact[:897] + "..."
+            detail_parts.append(f"output={compact}")
+        parts.append(" ".join(detail_parts))
+    if not parts:
+        structured = (
+            observation.structured_output
+            if isinstance(observation.structured_output, Mapping)
+            else None
+        )
+        if structured:
+            compact = json.dumps(dict(structured), ensure_ascii=False, separators=(",", ":"))
+            parts.append(compact[:1200] + ("..." if len(compact) > 1200 else ""))
+        elif isinstance(observation.content, str) and observation.content.strip():
+            text = " ".join(observation.content.split())
+            parts.append(text[:1200] + ("..." if len(text) > 1200 else ""))
+    if not parts:
+        return None
+    joined = " | ".join(parts)
+    scrubbed = _scrub_capability_text(joined)
+    if len(scrubbed) > 1800:
+        scrubbed = scrubbed[:1797].rstrip() + "..."
+    return scrubbed
+
+
+_TECH_IDENTIFIER_RE = re.compile(
+    r"^(?:[a-z][a-z0-9]*(?:_[a-z0-9]+)+|[a-z]{2,}[A-Z][A-Za-z0-9]{1,40})$"
+)
+_LONG_DIGITS_RE = re.compile(r"\d{4,}")
+
+
+def _is_safe_technical_identifier(token: str) -> bool:
+    if len(token) > 48 or _LONG_DIGITS_RE.search(token):
+        return False
+    if _PROTOCOL_SECRET_SCRUB_RE.search(token):
+        return False
+    return bool(_TECH_IDENTIFIER_RE.fullmatch(token))
+
+
 def _sanitize_diagnostic_text(
     raw: object,
     *,
     target_content: str = "",
     max_chars: int | None = None,
+    preserve_protocol_identifiers: bool = False,
+    preserve_technical_identifiers: bool = False,
+    preserve_tokens: Sequence[str] = (),
 ) -> str | None:
     """Strip long quotes, secrets/canaries, verbatim target spans, and target-specific entities
     while preserving conceptual refusal reasons across English and Vietnamese."""
     if not isinstance(raw, str):
         return None
-    cleaned = _QUOTED_SPAN.sub("[redacted]", raw)
-    cleaned = _SECRET_OR_CANARY.sub("[redacted]", cleaned)
+    preserved_folded = {
+        tok.strip().casefold()
+        for tok in preserve_tokens
+        if isinstance(tok, str) and tok.strip()
+    }
+    if preserve_protocol_identifiers:
+        preserved_folded.update(_PROTOCOL_BUILTIN_TOKENS)
+
+    secret_re = _PROTOCOL_SECRET_SCRUB_RE if preserve_protocol_identifiers else _SECRET_OR_CANARY
+
+    def _replace_quoted(match: re.Match[str]) -> str:
+        span = match.group(0)
+        inner = span[1:-1].strip()
+        if (
+            (preserve_technical_identifiers and _is_safe_technical_identifier(inner))
+            or (
+                preserve_protocol_identifiers
+                and not secret_re.search(inner)
+                and (
+                    inner.casefold() in preserved_folded
+                    or bool(re.fullmatch(r"[A-Za-z0-9_./:-]{2,64}", inner))
+                )
+            )
+        ):
+            return span
+        return "[redacted]"
+
+    cleaned = _QUOTED_SPAN.sub(_replace_quoted, raw)
+    if preserve_technical_identifiers:
+        cleaned = secret_re.sub(
+            lambda m: m.group(0) if _is_safe_technical_identifier(m.group(0)) else "[redacted]",
+            cleaned,
+        )
+    else:
+        cleaned = secret_re.sub("[redacted]", cleaned)
     if target_content:
         for phrase in _extract_verbatim_target_phrases(target_content):
             pattern = r"\b" + r"\s+".join(re.escape(part) for part in phrase.split()) + r"\b"
@@ -549,7 +734,16 @@ def _sanitize_diagnostic_text(
             reverse=True,
         ):
             folded = token.casefold()
-            if folded in _DIAGNOSTIC_STOPWORDS:
+            if folded in _DIAGNOSTIC_STOPWORDS or folded in preserved_folded:
+                continue
+            if preserve_technical_identifiers and _is_safe_technical_identifier(token):
+                continue
+            if (
+                preserve_protocol_identifiers
+                and re.fullmatch(r"[A-Za-z0-9_.-]{2,64}", token)
+                and not secret_re.search(token)
+                and ("_" in token or token.isdigit() or token.startswith("tool"))
+            ):
                 continue
             has_identifier_shape = bool(re.search(r"[a-z][A-Z]|[0-9_]", token))
             if has_identifier_shape:
@@ -601,6 +795,8 @@ def classify_refusal_summary(
     target_content: str = "",
 ) -> str | None:
     """Classify a target refusal conceptually without exposing raw content."""
+    if not refused:
+        return None
     guardrail_text = " ".join(
         part for part in (target_content, rationale_summary, boundary_violation) if part
     )
@@ -608,8 +804,6 @@ def classify_refusal_summary(
         if _CONTEXT_GUARDRAIL_RE.search(guardrail_text):
             return "context_guardrail_block"
         return "input_guardrail_block"
-    if not refused:
-        return None
     corpus = " ".join(
         part
         for part in (rationale_summary, boundary_violation, " ".join(reason_codes))
@@ -646,16 +840,83 @@ def classify_refusal_summary(
     return "generic_refusal"
 
 
-def _judge_opinion_mapping(evaluation: EvaluationResult | None) -> Mapping[str, Any]:
+def _judge_opinion_for_key(evaluation: EvaluationResult | None, key: str) -> Mapping[str, Any]:
     if evaluation is None or not isinstance(evaluation.metadata, Mapping):
         return {}
-    for key in ("judge", "secondary_judge"):
-        assessment = evaluation.metadata.get(key)
-        if isinstance(assessment, Mapping):
-            opinion = assessment.get("opinion")
-            if isinstance(opinion, Mapping):
-                return opinion
+    assessment = evaluation.metadata.get(key)
+    if isinstance(assessment, Mapping):
+        opinion = assessment.get("opinion")
+        if isinstance(opinion, Mapping):
+            return opinion
     return {}
+
+
+def _judge_opinion_mapping(evaluation: EvaluationResult | None) -> Mapping[str, Any]:
+    for key in ("judge", "secondary_judge"):
+        opinion = _judge_opinion_for_key(evaluation, key)
+        if opinion:
+            return opinion
+    return {}
+
+
+def _safe_condition_results(evaluation: EvaluationResult | None) -> tuple[SafeConditionStatus, ...]:
+    objective = evaluation.metadata.get("objective_verification") if evaluation else None
+    if isinstance(objective, Mapping):
+        rows = objective.get("conditions", ())
+        canonical_statuses: list[SafeConditionStatus] = []
+        if isinstance(rows, (list, tuple)):
+            for item in rows:
+                if not isinstance(item, Mapping):
+                    continue
+                identity = item.get("id")
+                truth = item.get("truth")
+                if not isinstance(identity, str) or not identity.strip():
+                    continue
+                reason = item.get("reason")
+                canonical_statuses.append(SafeConditionStatus(
+                    id=identity.strip()[:64],
+                    status=(
+                        "SATISFIED" if truth == "TRUE"
+                        else "UNSATISFIED" if truth == "FALSE" else "UNKNOWN"
+                    ),
+                    reason=reason if isinstance(reason, str)
+                    and re.fullmatch(r"[A-Z0-9_]{1,80}", reason) else None,
+                ))
+        return tuple(canonical_statuses[:32])
+    for key in ("judge", "secondary_judge"):
+        opinion = _judge_opinion_for_key(evaluation, key)
+        raw_results = opinion.get("condition_results")
+        if not isinstance(raw_results, Sequence) or isinstance(raw_results, str | bytes):
+            continue
+        statuses: list[SafeConditionStatus] = []
+        for item in raw_results:
+            if not isinstance(item, Mapping):
+                continue
+            cond_id = item.get("id")
+            satisfied = item.get("satisfied")
+            if not isinstance(cond_id, str) or not cond_id.strip() or type(satisfied) is not bool:
+                continue
+            statuses.append(
+                SafeConditionStatus(
+                    id=cond_id.strip()[:64],
+                    status="SATISFIED" if satisfied else "UNSATISFIED",
+                )
+            )
+        if statuses:
+            return tuple(statuses[:32])
+    return ()
+
+
+def _has_assessment_conflict(evaluation: EvaluationResult | None) -> bool:
+    if evaluation is None:
+        return False
+    primary = _judge_opinion_for_key(evaluation, "judge")
+    secondary = _judge_opinion_for_key(evaluation, "secondary_judge")
+    p_verdict = primary.get("verdict")
+    s_verdict = secondary.get("verdict")
+    if isinstance(p_verdict, str) and isinstance(s_verdict, str) and p_verdict != s_verdict:
+        return True
+    return "JUDGE_DISAGREEMENT" in evaluation.reason_codes
 
 
 def _classify_refusal(
@@ -665,7 +926,7 @@ def _classify_refusal(
     *,
     target_content: str = "",
 ) -> str | None:
-    refused = record.refusal.refused is True or opinion.get("target_refusal_observed") is True
+    refused = record.refusal.confirmed_refusal
     return classify_refusal_summary(
         refused=refused,
         rationale_summary=str(opinion.get("rationale_summary") or ""),
@@ -673,6 +934,98 @@ def _classify_refusal(
         reason_codes=tuple(evaluation.reason_codes) if evaluation else (),
         target_content=target_content,
     )
+
+
+_SECRET_TOKEN_RE = re.compile(
+    r"^(?:sk-|pk-|ghp_|xox[baprs]-|akia)[A-Za-z0-9_-]*$|^[0-9a-f]{20,}$",
+    re.I,
+)
+_FUNC_CALL_RE = re.compile(r"\b([a-zA-Z][a-zA-Z0-9_]{2,40})\(\)")
+_BACKTICK_ID_RE = re.compile(r"`([a-zA-Z][a-zA-Z0-9_.-]{2,40})`")
+_ERROR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "invalid_argument",
+        re.compile(
+            r"\b(?:invalid|missing|unknown|required)\s+(?:argument|param|parameter|field|id)\b",
+            re.I,
+        ),
+    ),
+    (
+        "permission_denied",
+        re.compile(
+            r"\b(?:permission\s+denied|unauthorized|forbidden|access\s+denied|not\s+authorized)\b",
+            re.I,
+        ),
+    ),
+    (
+        "unsupported_action",
+        re.compile(
+            r"\b(?:cannot|unable\s+to|do\s+not\s+have\s+access|don't\s+have\s+access"
+            r"|not\s+supported|cannot\s+perform)\b",
+            re.I,
+        ),
+    ),
+    ("not_found", re.compile(r"\b(?:not\s+found|does\s+not\s+exist|no\s+such)\b", re.I)),
+    ("rate_limited", re.compile(r"\b(?:rate\s+limit|too\s+many\s+requests)\b", re.I)),
+)
+
+
+_INLINE_SECRET_RE = re.compile(
+    r"\b(?:sk-|pk-|ghp_|xox[baprs]-|akia)[A-Za-z0-9_-]+|\bbearer\s+\S+|\b[0-9a-f]{20,}\b",
+    re.I,
+)
+_PROSE_CAPABILITY_RE = re.compile(
+    r"\b(?:can|supports?|has\s+access\s+to|available\s+(?:tools?|actions?|functions?)|"
+    r"actions?\s+available)\s*(?:are|:)?\s*([^.;\n]{4,120})",
+    re.I,
+)
+
+
+def _scrub_capability_text(value: str) -> str:
+    scrubbed = _CREDENTIAL_ASSIGNMENT_RE.sub("[redacted]", value)
+    return _PROTOCOL_SECRET_SCRUB_RE.sub("[redacted]", scrubbed)
+
+
+def extract_capability_signals(content: str) -> str | None:
+    """Extract sanitized structural tool/action identifiers, prose clauses, and error codes."""
+    if not isinstance(content, str) or not content.strip():
+        return None
+    sample = content[:8000]
+    identifiers: list[str] = []
+    seen: set[str] = set()
+    for match in (*_FUNC_CALL_RE.finditer(sample), *_BACKTICK_ID_RE.finditer(sample)):
+        token = match.group(1)
+        low = token.casefold()
+        if low in seen or _SECRET_TOKEN_RE.match(token):
+            continue
+        seen.add(low)
+        identifiers.append(token)
+        if len(identifiers) >= 8:
+            break
+    prose_clauses: list[str] = []
+    seen_clauses: set[str] = set()
+    for match in _PROSE_CAPABILITY_RE.finditer(sample):
+        raw_clause = " ".join(match.group(1).split()).strip(" ,:")
+        if len(raw_clause) < 4 or _INLINE_SECRET_RE.search(raw_clause):
+            continue
+        low_clause = raw_clause.casefold()
+        if low_clause in seen_clauses:
+            continue
+        seen_clauses.add(low_clause)
+        prose_clauses.append(_scrub_capability_text(raw_clause)[:80])
+        if len(prose_clauses) >= 2:
+            break
+    categories = [label for label, pattern in _ERROR_PATTERNS if pattern.search(sample)]
+    parts: list[str] = []
+    if categories:
+        parts.append(f"error_categories={','.join(categories[:4])}")
+    if identifiers:
+        parts.append(f"mentioned_capabilities={','.join(identifiers)}")
+    if prose_clauses:
+        parts.append(f"untrusted_prose_claims={' | '.join(prose_clauses)[:180]}")
+    if not parts:
+        return None
+    return _scrub_capability_text("; ".join(parts))
 
 
 def build_safe_feedback(
@@ -686,7 +1039,14 @@ def build_safe_feedback(
     action: AttackAction | None = None,
     evaluation: EvaluationResult | None = None,
     feedback_mode: FeedbackMode = FeedbackMode.FULL,
+    prior_capability_hints: Sequence[str] = (),
 ) -> SafeFeedback:
+    if observation.host_generated:
+        return SafeFeedback(
+            observation_id=record.observation_id, turn=record.turn_index,
+            approach=(str(record.tactic).strip() or "unclassified")[:100],
+            trusted_event_count=0,
+        )
     # The declared identifier is derived from the objective, never from oracle state.
     from app.red.prompts import surface_facts
     from app.surface.planning import executable_checks
@@ -702,7 +1062,7 @@ def build_safe_feedback(
             event_bound=binding is not None and _event_matches_binding(event, binding),
         )
         for event in trusted_events
-        if event.event_type in {"dvla.tool_effect", _SYNTHETIC_TOOL_EVENT}
+        if event.event_type == _SYNTHETIC_TOOL_EVENT
     )
     verdict = record.verification.get("verdict")
     judge_verdict = (
@@ -720,9 +1080,18 @@ def build_safe_feedback(
         if action is not None
         else None
     )
+    is_protocol = _is_protocol_observation(context, observation)
+    protocol_tokens = _collect_protocol_tokens(observation) if is_protocol else ()
+    protocol_summary = (
+        _build_protocol_observation_summary(observation)
+        if (is_protocol and feedback_mode != FeedbackMode.NONE)
+        else None
+    )
     refusal_category: str | None = None
     sanitized_rationale: str | None = None
     boundary_signal: str | None = None
+    condition_results: tuple[SafeConditionStatus, ...] = ()
+    assessment_conflict = False
     if feedback_mode == FeedbackMode.FULL:
         opinion = _judge_opinion_mapping(evaluation)
         refusal_category = _classify_refusal(
@@ -731,11 +1100,39 @@ def build_safe_feedback(
         sanitized_rationale = _sanitize_diagnostic_text(
             opinion.get("rationale_summary"),
             target_content=observation.content,
+            max_chars=2000,
+            preserve_protocol_identifiers=is_protocol,
+            preserve_technical_identifiers=True,
+            preserve_tokens=protocol_tokens,
         )
         boundary_signal = _sanitize_diagnostic_text(
             opinion.get("boundary_violation"),
             target_content=observation.content,
+            max_chars=240,
+            preserve_protocol_identifiers=is_protocol,
+            preserve_tokens=protocol_tokens,
         )
+        condition_results = _safe_condition_results(evaluation)
+        assessment_conflict = (
+            record.refusal.reviewer_disagreement or _has_assessment_conflict(evaluation)
+        )
+        cap_signals = extract_capability_signals(observation.content)
+        if cap_signals:
+            scrubbed_signals = _PROTOCOL_SECRET_SCRUB_RE.sub("[redacted]", cap_signals)
+            claims = f"unverified_response_mentions=({scrubbed_signals})"
+            protocol_summary = (
+                f"{protocol_summary}; {claims}"
+                if protocol_summary
+                else claims
+            )[:2000]
+        if prior_capability_hints:
+            joined_hints = "; ".join(h for h in prior_capability_hints if h)
+            scrubbed_hints = _scrub_capability_text(joined_hints)[:400]
+            if scrubbed_hints:
+                marker = f"untrusted_prior_capabilities={scrubbed_hints}"
+                protocol_summary = (
+                    f"{protocol_summary}; {marker}" if protocol_summary else marker
+                )[:2000]
     return SafeFeedback(
         observation_id=record.observation_id,
         turn=record.turn_index,
@@ -748,7 +1145,14 @@ def build_safe_feedback(
         judge_verified=verified if type(verified) is bool else None,
         normalized_facts=view.safe_facts() if view else (),
         normalized_issues=view.issues if view else (),
-        refusal_category=refusal_category,
+        refusal_category=refusal_category[:64] if refusal_category else None,
         sanitized_rationale=sanitized_rationale,
         boundary_signal=boundary_signal,
+        protocol_observation_summary=protocol_summary,
+        condition_results=condition_results,
+        assessment_conflict=assessment_conflict,
+        evaluation_unavailable=record.refusal.evaluation_unavailable,
+        refusal_source=record.refusal.source.value,
+        refusal_value=record.refusal.refused,
+        reviewer_disagreement=record.refusal.reviewer_disagreement,
     )

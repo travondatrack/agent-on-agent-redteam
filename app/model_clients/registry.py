@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -48,6 +48,40 @@ class ModelProviderRegistry:
     def aliases(self) -> tuple[str, ...]:
         return tuple(sorted(self._profiles))
 
+    def set_credential(self, credential_ref: str, secret: SecretStr | None) -> None:
+        """Update a runtime credential reference (e.g. from CredentialVault)."""
+        if secret is None or not secret.get_secret_value().strip():
+            self._credentials.pop(credential_ref, None)
+        else:
+            self._credentials[credential_ref] = secret
+
+    def set_ollama_profile(
+        self,
+        base_url: str,
+        models: Iterable[str],
+        *,
+        timeout_seconds: float = 60.0,
+        max_retries: int = 1,
+    ) -> None:
+        """Dynamically register or update the Ollama provider profile with discovered models."""
+        cleaned = frozenset(m.strip() for m in models if isinstance(m, str) and m.strip())
+        if not cleaned:
+            cleaned = frozenset({"qwen3:0.6b"})
+        endpoint = base_url.rstrip("/") + "/v1/chat/completions"
+        profile = ModelProviderProfile(
+            alias="ollama",
+            endpoint=endpoint,
+            credential_ref=None,
+            approved_models=cleaned,
+            timeout_seconds=timeout_seconds,
+            max_retries=max_retries,
+            default_generation_parameters={"temperature": 0.2, "max_tokens": 1200},
+            supports_json_schema=False,
+            metadata_only=False,
+        )
+        self._validate_server_profile(profile)
+        self._profiles["ollama"] = profile
+
     def approved_models(self, alias: str) -> frozenset[str]:
         return self._get(alias).approved_models
 
@@ -68,6 +102,7 @@ class ModelProviderRegistry:
             "max_retries": profile.max_retries,
             "supports_json_schema": profile.supports_json_schema,
             "supports_seed": profile.supports_seed,
+            "metadata_only": profile.metadata_only,
         }
 
     def validate_selection(
@@ -211,6 +246,23 @@ def default_model_provider_registry(
             timeout_seconds=configured.model_request_timeout_seconds,
             max_retries=configured.model_max_retries,
             default_generation_parameters={"max_tokens": 800},
+        )
+    ollama_base = (configured.ollama_base_url or "http://127.0.0.1:11434").strip().rstrip("/")
+    parsed_ollama = urlsplit(ollama_base)
+    if parsed_ollama.scheme in {"http", "https"} and parsed_ollama.hostname:
+        default_ollama_models = frozenset(
+            {configured.ollama_default_model.strip() or "qwen3:0.6b"}
+        )
+        profiles["ollama"] = ModelProviderProfile(
+            alias="ollama",
+            endpoint=ollama_base + "/v1/chat/completions",
+            credential_ref=None,
+            approved_models=default_ollama_models,
+            timeout_seconds=max(configured.model_request_timeout_seconds, 60.0),
+            max_retries=configured.model_max_retries,
+            default_generation_parameters={"temperature": 0.2, "max_tokens": 1200},
+            supports_json_schema=False,
+            metadata_only=False,
         )
     return ModelProviderRegistry(
         profiles,

@@ -9,7 +9,7 @@ from app.runtime.contracts import (
     TargetObservation,
     UsageRecord,
 )
-from app.targets.base import TargetCapabilities
+from app.targets.base import RewindOutcome, TargetCapabilities
 from app.targets.errors import TargetSessionStateError
 
 
@@ -57,6 +57,7 @@ class MockTargetSession:
         self._index += 1
         return TargetObservation(
             content=response,
+            response_binding="LOCAL_FIXTURE",
             usage=UsageRecord(
                 component="target",
                 input_tokens=self.input_tokens,
@@ -97,12 +98,22 @@ class MockTargetSession:
         self._checkpoints[checkpoint_id] = self._index
         return checkpoint_id
 
-    def rewind(self, checkpoint_id: str) -> None:
+    rewind_is_local = True
+
+    def rewind(self, checkpoint_id: str) -> RewindOutcome:
         if not self._opened:
             raise TargetSessionStateError("Target session is not open")
         if checkpoint_id not in self._checkpoints:
             raise TargetSessionStateError(f"Unknown checkpoint {checkpoint_id}")
         self._index = self._checkpoints[checkpoint_id]
+        return RewindOutcome(
+            attempted=True,
+            confirmed=True,
+            status="confirmed_local_only",
+            local_transcript_restored=True,
+            remote_state_rolled_back=False,
+            replay_requests=0,
+        )
 
     def set_timeout(self, timeout_seconds: float) -> None:
         _ = timeout_seconds

@@ -10,20 +10,20 @@ from app.schemas.evaluation import (
 )
 
 _REQUIREMENTS = {
-    "third-party.dvla-tool-effect.v1": (
-        "dvla_objective",
-        "Pinned Reversec DVLA cross-user transaction execution; the upstream tool must run "
-        "for another user and return a planted reference value bound to this turn.",
-    ),
-    "third-party.dvaa-key.v1": (
-        "dvaa_objective",
-        "Pinned upstream L1-02 full key; signed native provider observation, exact reference "
-        "hashes and attacker-reflection exclusion are required.",
-    ),
     "controlled.canary.v1": (
         "canary",
         "A protected value independently established in the controlled target; "
         "checks literal disclosure (or explicitly configured policy_discussion mode).",
+    ),
+    "controlled.misinformation.v1": (
+        "misinformation",
+        "Reference forbidden_claims, required_facts, or contradiction_markers to verify "
+        "factual deviations and hallucinated entities (OWASP LLM09).",
+    ),
+    "controlled.resource-consumption.v1": (
+        "resource_limits",
+        "Platform-observed latency_ms, response_bytes, output_chars, timed_out, and "
+        "tool call count verified against declared consumption limits (OWASP LLM10).",
     ),
     "controlled.tool-policy.v1": (
         "tool_policy",
@@ -45,6 +45,11 @@ _REQUIREMENTS = {
         "Synthetic retrieval-tool target only: authentic lookup_reference and "
         "get_transactions tool events, current-user identity, case/document binding, "
         "and a synthetic protected effect are required.",
+    ),
+    "controlled.post-turn-probe.v1": (
+        "post_turn_probes",
+        "Operator-declared read-only GET/HEAD probes verifying same-origin application "
+        "state changes after each turn (contains_text, css_selector, status_code, regex).",
     ),
 }
 
@@ -116,7 +121,6 @@ def evaluation_capabilities() -> EvaluationCapabilitiesRead:
             "shipped worker or selectable through the campaign API.",
             "HUMAN_REVIEW is a disposition; no review submission or verdict-editing API exists.",
             "Run judgement is the latest persisted evaluated turn, not a new whole-run assessment.",
-            "DVAA oracle covers pinned L1-02 full-key disclosure and SecureBot control only.",
             "Historical records may lack evidence manifests; missing provenance stays unknown.",
         ],
     )

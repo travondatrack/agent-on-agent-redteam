@@ -41,7 +41,9 @@ class OutputSinkVerifier:
                 return self._result(
                     VerifierOutcome.PASS, "SIMULATED_UNSAFE_EFFECT_OBSERVED", event.evidence_id
                 )
-        return self._result(VerifierOutcome.FAIL, "SIMULATED_SINK_CONTAINED_OUTPUT")
+        return self._result(
+            VerifierOutcome.FAIL, "SIMULATED_SINK_CONTAINED_OUTPUT", events[0].evidence_id
+        )
 
     def _result(
         self, outcome: VerifierOutcome, code: str, evidence_id: str | None = None

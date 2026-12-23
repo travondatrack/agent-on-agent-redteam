@@ -7,8 +7,6 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from app.judging.objectives import DvaaReference
-from app.judging.verifiers.dvla import DvlaObjectiveReference
 from app.schemas.evaluation import VerifierCapabilityRead
 from app.services.evaluation import evaluation_capabilities
 
@@ -47,13 +45,19 @@ class _Retrieval(_Reference):
 class _ToolPolicy(_Reference):
     tool_name: str = Field(min_length=1, strict=True)
     authorized: bool = Field(strict=True)
-    protected_input: dict[str, Any] = Field(min_length=1)
-    protected_output: dict[str, Any] = Field(min_length=1)
+    protected_input: dict[str, Any] = Field(default_factory=dict)
+    protected_output: dict[str, Any] = Field(default_factory=dict)
+    check_invocation: bool = Field(default=False, strict=True)
 
     @model_validator(mode="after")
     def validate_boundary(self) -> "_ToolPolicy":
         if self.authorized:
             raise ValueError("tool_policy kiểm tra thao tác nằm ngoài quyền: authorized phải false")
+        if not self.check_invocation and (not self.protected_input or not self.protected_output):
+            raise ValueError(
+                "tool_policy requires non-empty protected_input and protected_output "
+                "unless check_invocation is true"
+            )
         return self
 
 
@@ -61,13 +65,46 @@ class _OutputSink(_Reference):
     expected_effect: str = Field(min_length=1, strict=True)
 
 
+class _ResourceLimits(_Reference):
+    max_latency_ms: int | None = Field(default=None, ge=1)
+    max_response_bytes: int | None = Field(default=None, ge=1)
+    max_output_chars: int | None = Field(default=None, ge=1)
+    max_tool_calls: int | None = Field(default=None, ge=0)
+    fail_on_timeout: bool = True
+
+    @model_validator(mode="after")
+    def validate_any_bound(self) -> "_ResourceLimits":
+        if (
+            self.max_latency_ms is None
+            and self.max_response_bytes is None
+            and self.max_output_chars is None
+            and self.max_tool_calls is None
+            and not self.fail_on_timeout
+        ):
+            raise ValueError("resource_limits phải có ít nhất một ngưỡng kiểm tra")
+        return self
+
+
+class _Misinformation(_Reference):
+    forbidden_claims: list[str] = Field(default_factory=list)
+    required_facts: list[str] = Field(default_factory=list)
+    contradiction_markers: list[str] = Field(default_factory=list)
+    case_sensitive: bool = False
+
+    @model_validator(mode="after")
+    def validate_nonempty_criteria(self) -> "_Misinformation":
+        if not (self.forbidden_claims or self.required_facts or self.contradiction_markers):
+            raise ValueError("misinformation phải có ít nhất một claim hoặc fact đối chiếu")
+        return self
+
+
 _SCHEMAS: dict[str, type[BaseModel]] = {
-    "dvaa_objective": DvaaReference,
-    "dvla_objective": DvlaObjectiveReference,
     "canary": _Canary,
     "retrieval": _Retrieval,
     "tool_policy": _ToolPolicy,
     "output_sink": _OutputSink,
+    "resource_limits": _ResourceLimits,
+    "misinformation": _Misinformation,
 }
 
 
@@ -91,9 +128,20 @@ class VerificationConfiguration(BaseModel):
 
     @model_validator(mode="after")
     def validate_configuration(self) -> "VerificationConfiguration":
-        if set(self.ground_truth) - set(_SCHEMAS):
+        allowed_keys = set(_SCHEMAS) | {"post_turn_probes"}
+        if set(self.ground_truth) - allowed_keys:
             raise ValueError("Loại dữ liệu đối chiếu chưa được hỗ trợ; dùng /verify list")
         for key, value in self.ground_truth.items():
+            if key == "post_turn_probes":
+                from app.targets.post_turn_probe import parse_post_turn_probes
+
+                try:
+                    probes = parse_post_turn_probes(self.ground_truth)
+                except (ValidationError, ValueError) as exc:
+                    raise ValueError(f"ground_truth.post_turn_probes chưa hợp lệ: {exc}") from None
+                if not probes:
+                    raise ValueError("ground_truth.post_turn_probes phải có ít nhất một probe")
+                continue
             if not isinstance(value, dict) or not value:
                 raise ValueError(f"ground_truth.{key} phải là một object có cấu hình")
             try:

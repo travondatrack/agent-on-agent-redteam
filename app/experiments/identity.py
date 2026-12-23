@@ -241,3 +241,43 @@ def framework_environment() -> dict[str, Any]:
         "python": platform.python_version(),
         "platform": platform.system(),
     }
+
+
+def reproducibility_metadata(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Describe captured revision and policy information for a new snapshot."""
+    from app.runtime.learning import LEARNING_POLICY
+
+    environment = snapshot["environment"]
+    source = environment["source"]
+    framework = environment["framework_content"]
+    resources = snapshot["manifest"]["resources"]
+    dirty = source.get("dirty")
+    incomplete = (
+        source.get("verification") != "LOCAL_GIT"
+        or not source.get("git_commit")
+        or not source.get("git_tree")
+        or not isinstance(dirty, bool)
+        or framework.get("status") != "complete"
+        or not framework.get("content_sha256")
+    )
+    return {
+        "schema_version": "aegis.reproducibility.v1",
+        "snapshot_schema": snapshot["schema_version"],
+        "source_revision_status": (
+            "DIRTY_WORKTREE" if dirty is True else
+            "INCOMPLETE_SOURCE_IDENTITY" if incomplete else
+            "CLEAN_REVISION"
+        ),
+        "source_identity_incomplete": incomplete,
+        "git_commit": source.get("git_commit"),
+        "git_tree": source.get("git_tree"),
+        "worktree_dirty": dirty,
+        "framework_content_schema": framework.get("schema_version"),
+        "framework_content_sha256": framework.get("content_sha256"),
+        "operator_selector_policy": snapshot["operator_selector_policy"],
+        "durable_learning_policy": LEARNING_POLICY,
+        "metric_semantics": {
+            key: resources[key]
+            for key in ("metrics_contract", "usage_contract", "resource_methodology")
+        },
+    }

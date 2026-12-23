@@ -3,17 +3,21 @@ import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
   Activity, Archive, ChevronRight, CircleHelp, KeyRound,
-  LayoutDashboard, Menu, Moon, PanelLeftClose, Settings,
+  LayoutDashboard, Layers, Menu, MessageSquare, Moon, PanelLeftClose, Settings,
   Shield, Sun, X,
 } from 'lucide-react'
-import { createBrowserRouter, createRoutesFromElements, Link, Navigate, NavLink, Outlet, Route, RouterProvider, useLocation } from 'react-router-dom'
+import { createBrowserRouter, createRoutesFromElements, Link, Navigate, NavLink, Outlet, Route, RouterProvider, ScrollRestoration, useLocation } from 'react-router-dom'
 import { useOperatorToken, useRecordedData, type Workspace } from './api'
 import { OverviewPage } from './overview'
 import { RunHistory, RunPageDetail } from './research'
+import { CampaignDetailPage, CampaignsPage } from './campaigns'
 import { Inspection } from './inspection'
 import { Configuration, Models, ProfilesPage, SettingsPage, Help } from './preferences'
 import { ApiProviders } from './provider-management'
 import { CustomTargetsPanel } from './custom-targets'
+import { BrowserPresetsPage } from './browser-presets'
+import { ChatPage } from './chat'
+import { ChatScope, useChatStatus } from './chat-api'
 import { Empty } from './ui'
 import './styles.css'
 
@@ -21,13 +25,15 @@ const primaryNavigation = [
   { title: 'Workspace', items: [
     ['/', 'Overview', LayoutDashboard],
     ['/runs', 'Runs & Execution', Archive],
+    ['/campaigns', 'Campaigns', Layers],
     ['/api-providers', 'Models & Providers', Shield],
+    ['/chat', 'Chat', MessageSquare],
     ['/settings', 'Settings', Settings],
   ] },
 ] as const
 
-function ModelsAndProvidersPage({ initialTab = 'providers' }: { initialTab?: 'providers' | 'targets' | 'models' | 'configuration' }) {
-  const [tab, setTab] = useState<'providers' | 'targets' | 'models' | 'configuration'>(initialTab)
+function ModelsAndProvidersPage({ initialTab = 'providers' }: { initialTab?: 'providers' | 'targets' | 'browser-presets' | 'models' | 'configuration' }) {
+  const [tab, setTab] = useState<'providers' | 'targets' | 'browser-presets' | 'models' | 'configuration'>(initialTab)
   useEffect(() => {
     setTab(initialTab)
   }, [initialTab])
@@ -39,6 +45,9 @@ function ModelsAndProvidersPage({ initialTab = 'providers' }: { initialTab?: 'pr
       <button type="button" role="tab" aria-selected={tab === 'targets'}
         className={'button' + (tab === 'targets' ? ' selected-button' : '')}
         onClick={() => setTab('targets')}>Targets</button>
+      <button type="button" role="tab" aria-selected={tab === 'browser-presets'}
+        className={'button' + (tab === 'browser-presets' ? ' selected-button' : '')}
+        onClick={() => setTab('browser-presets')}>Browser Presets</button>
       <button type="button" role="tab" aria-selected={tab === 'models'}
         className={'button' + (tab === 'models' ? ' selected-button' : '')}
         onClick={() => setTab('models')}>Models</button>
@@ -48,6 +57,7 @@ function ModelsAndProvidersPage({ initialTab = 'providers' }: { initialTab?: 'pr
     </div>
     {tab === 'providers' && <ApiProviders />}
     {tab === 'targets' && <CustomTargetsPanel />}
+    {tab === 'browser-presets' && <BrowserPresetsPage />}
     {tab === 'models' && <Models />}
     {tab === 'configuration' && <Configuration />}
   </div>
@@ -94,23 +104,28 @@ function Shell() {
   const status = useRecordedData<Workspace>('status')
   const degraded = status.data?.status === 'degraded'
   const badgeState = status.isError || status.isPaused ? ' offline' : degraded ? ' degraded' : ''
-  const navGroups = primaryNavigation
+  const available = useChatStatus()
+  const navGroups = primaryNavigation.map(group => ({ ...group, items: group.items.filter(([path]) => path !== '/chat' || available.data) }))
   const parent = navGroups.flatMap(group => [...group.items]).find(([path]) =>
     path === '/' ? location.pathname === path : location.pathname.startsWith(path))
     ?? (location.pathname.startsWith('/evidence') || location.pathname.startsWith('/coverage') || location.pathname.startsWith('/analytics')
       ? ['/runs', 'Runs & Execution', Activity] as const
-      : location.pathname.startsWith('/models') || location.pathname.startsWith('/configuration')
+      : location.pathname.startsWith('/models') || location.pathname.startsWith('/configuration') || location.pathname.startsWith('/browser-presets')
         ? ['/api-providers', 'Models & Providers', Shield] as const
         : location.pathname.startsWith('/help')
           ? ['/settings', 'Settings', Settings] as const
-          : undefined)
+          : location.pathname.startsWith('/profiles')
+            ? ['/profiles', 'Profiles', Settings] as const
+            : location.pathname.startsWith('/chat')
+              ? ['/chat', 'Chat', MessageSquare] as const
+              : undefined)
   useEffect(() => {
     document.documentElement.dataset.theme = theme
     persist('aegis-theme', theme)
   }, [theme])
   useEffect(() => {
     setMobile(false)
-    window.scrollTo(0, 0)
+
   }, [location.pathname])
   useEffect(() => {
     if (!mobile) {
@@ -148,7 +163,7 @@ function Shell() {
     <aside className="sidebar" id="sidebar" ref={sidebar}>
       <div className="brand"><Link to="/" className="brand-link" aria-label="AEGIS overview">
         <span className="brand-icon"><Shield size={21} strokeWidth={2.3} /></span>
-        <span className="brand-copy"><strong>AEGIS</strong><span>Research Workbench</span></span></Link>
+        <span className="brand-copy"><strong>AEGIS</strong></span></Link>
         <button ref={mobileClose} className="icon only-mobile" type="button" aria-label="Close navigation" onClick={() => setMobile(false)}><X size={20} /></button>
       </div>
       <nav aria-label="Main navigation">
@@ -156,9 +171,7 @@ function Shell() {
           {group.items.map(([path, title, Icon]) => <NavLink to={path} key={path} end={path === '/'} title={title}>
             <Icon size={18} strokeWidth={1.8} aria-hidden="true" /><span>{title}</span></NavLink>)}</div>)}
       </nav>
-      <div className="sidebar-footer"><span className="environment-mark"><Shield size={15} /></span>
-        <span><strong>Local workspace</strong><small>{status.data?.clean_research ? 'Clean research' :
-          status.data?.mode === 'demo' ? 'Neutral demonstration' : 'Historical research'}</small></span></div>
+      <div className="sidebar-footer"><span>@2026</span></div>
     </aside>
     {mobile && <button className="scrim" aria-label="Dismiss navigation" tabIndex={-1} onClick={() => setMobile(false)} />}
     <div className="workspace" inert={mobile}>
@@ -195,7 +208,7 @@ function Shell() {
         </div>
       </div>
       {authDialogOpen && (
-        <div className="panel" style={{ margin: '10px 18px 0', padding: '12px 16px' }} role="region" aria-label="Operator token setup">
+        <div className="panel operator-auth-panel" role="region" aria-label="Operator token setup">
           <form className="button-row" onSubmit={event => {
             event.preventDefault()
             setOperatorToken(tokenInput.trim())
@@ -204,6 +217,7 @@ function Shell() {
             <label style={{ flex: '1 1 260px' }}>
               Workbench Operator Token (stored in sessionStorage for this tab)
               <input
+                autoFocus
                 type="password"
                 autoComplete="off"
                 spellCheck={false}
@@ -224,7 +238,10 @@ function Shell() {
           </form>
         </div>
       )}
-      <main id="main" tabIndex={-1}><Outlet context={{ workspace: status.data, theme, setTheme }} /></main>
+      <main id="main" tabIndex={-1}><ChatScope key={operatorToken} token={operatorToken} openAuth={() => {
+        setTokenInput(operatorToken)
+        setAuthDialogOpen(true)
+      }}><Outlet context={{ workspace: status.data, theme, setTheme }} /></ChatScope><ScrollRestoration /></main>
     </div>
   </div>
 }
@@ -236,8 +253,11 @@ const router = createBrowserRouter(createRoutesFromElements(
     <Route path="configuration" element={<ModelsAndProvidersPage initialTab="configuration" />} />
     <Route path="models" element={<ModelsAndProvidersPage initialTab="models" />} />
     <Route path="api-providers" element={<ModelsAndProvidersPage initialTab="providers" />} />
+    <Route path="browser-presets" element={<ModelsAndProvidersPage initialTab="browser-presets" />} />
+    <Route path="chat/:sid?" element={<ChatPage />} />
     <Route path="runs" element={<RunHistory />} />
-    <Route path="campaigns/:id?" element={<Navigate to="/runs" replace />} />
+    <Route path="campaigns" element={<CampaignsPage />} />
+    <Route path="campaigns/:campaignId" element={<CampaignDetailPage />} />
     <Route path="experiments/:id?" element={<Navigate to="/runs" replace />} />
     <Route path="runs/:key" element={<RunPageDetail />} />
     <Route path="evidence/:key?" element={<Inspection view="evidence" />} />

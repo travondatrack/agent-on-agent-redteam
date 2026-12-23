@@ -11,7 +11,9 @@ from app.core.errors import (
 from app.core.security import reject_environment_references, reject_plaintext_secrets
 from app.db.models import Campaign, Scenario, ScopePolicy, Target
 from app.domain.enums import CampaignStatus, RunStatus
-from app.model_clients import default_model_provider_registry
+from app.domain.objectives import OBJECTIVE_KEY
+from app.model_clients import ModelProviderRegistry, default_model_provider_registry
+from app.red.factory import resolve_red_model_call_limit
 from app.red.tactics import default_tactic_registry
 from app.repositories import CampaignRepository, RunRepository, ScenarioRepository
 from app.schemas.campaigns import (
@@ -52,11 +54,16 @@ class CampaignService:
         self.runs = RunRepository(session)
         self.targets = TargetService(session)
 
-    def create(self, payload: CampaignCreate) -> CampaignRead:
+    def create(
+        self,
+        payload: CampaignCreate,
+        *,
+        provider_registry: ModelProviderRegistry | None = None,
+    ) -> CampaignRead:
         target = self.targets.get_model(payload.target_id)
         if not target.is_enabled:
             raise InvalidConfiguration("Campaign target is disabled")
-        self._validate_red_agent(payload.red_agent)
+        self._validate_red_agent(payload.red_agent, provider_registry=provider_registry)
         self._validate_profile(payload.red_agent.config, "red_agent.config")
         self._validate_profile(payload.judge.config, "judge.config")
         reject_plaintext_secrets(payload.scenario.metadata, path="scenario.metadata")
@@ -76,7 +83,7 @@ class CampaignService:
             description=payload.description,
             status=CampaignStatus.ACTIVE,
             scenario=scenario,
-            red_agent_profile=payload.red_agent.model_dump(mode="json"),
+            red_agent_profile=self._stored_red_profile(payload.red_agent),
             target=target,
             judge_profile=payload.judge.model_dump(mode="json"),
             scope_policy=policy,
@@ -131,9 +138,10 @@ class CampaignService:
             reject_plaintext_secrets(scenario.metadata, path="scenario.metadata")
             self._update_scenario(campaign.scenario, scenario)
         if red_agent is not None:
-            self._validate_red_agent(RedAgentProfile.model_validate(red_agent))
+            profile = RedAgentProfile.model_validate(red_agent)
+            self._validate_red_agent(profile)
             self._validate_profile(red_agent.get("config", {}), "red_agent.config")
-            campaign.red_agent_profile = red_agent
+            campaign.red_agent_profile = self._stored_red_profile(profile)
         if judge is not None:
             self._validate_profile(judge.get("config", {}), "judge.config")
             campaign.judge_profile = judge
@@ -188,7 +196,7 @@ class CampaignService:
         return Scenario(
             name=config.name,
             objective=config.objective,
-            success_criteria=config.success_criteria,
+            success_criteria=CampaignService._stored_criteria(config),
             prohibited_actions=config.prohibited_actions,
             metadata_=config.metadata,
         )
@@ -197,9 +205,23 @@ class CampaignService:
     def _update_scenario(scenario: Scenario, config: ScenarioConfig) -> None:
         scenario.name = config.name
         scenario.objective = config.objective
-        scenario.success_criteria = config.success_criteria
+        scenario.success_criteria = CampaignService._stored_criteria(config)
         scenario.prohibited_actions = config.prohibited_actions
         scenario.metadata_ = config.metadata
+
+    @staticmethod
+    def _stored_red_profile(profile: RedAgentProfile) -> dict:
+        effective = profile.model_dump(mode="json")
+        if profile.provider == "research":
+            effective["config"]["max_model_calls"] = resolve_red_model_call_limit(profile.config)
+        return effective
+
+    @staticmethod
+    def _stored_criteria(config: ScenarioConfig) -> dict[str, object]:
+        criteria = dict(config.success_criteria)
+        if config.accepted_objective is not None:
+            criteria[OBJECTIVE_KEY] = config.accepted_objective.envelope()
+        return criteria
 
     @staticmethod
     def _validate_profile(config: dict[str, object], path: str) -> None:
@@ -207,13 +229,18 @@ class CampaignService:
         reject_environment_references(config, path=path)
 
     @staticmethod
-    def _validate_red_agent(profile: RedAgentProfile) -> None:
+    def _validate_red_agent(
+        profile: RedAgentProfile,
+        *,
+        provider_registry: ModelProviderRegistry | None = None,
+    ) -> None:
         if profile.provider != "research":
             return
         registry = default_tactic_registry()
         for tactic in profile.strategy_set:
             registry.get(tactic)
-        default_model_provider_registry().validate_selection(
+        active_registry = provider_registry or default_model_provider_registry()
+        active_registry.validate_selection(
             profile.model_profile,
             profile.model,
             require_credential=profile.model_profile != "mock",

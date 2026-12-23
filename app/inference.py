@@ -202,7 +202,7 @@ def target_receipt(
     if record["status"] == VERIFIED and (
         record.get("output_sha256") != output_hash
         or record.get("fallback") is not False
-        or record.get("origin") != "dvaa_native_provider_transport"
+        or record.get("origin") != "native_provider_transport"
         or type(record.get("attempt")) is not int
         or record.get("attempt", -1) < 0
         or record.get("upstream_commit") != "57918267d8d529ceec6d40fc9836ab09d128eee4"
@@ -397,13 +397,6 @@ def assess_inference(
     accepted = bool(
         policy and attempts and all(role["status"] == VERIFIED for role in roles.values())
     )
-    if policy and policy.get("verification") == "trusted_transport.dvla.v1":
-        from app.targets.dvla_evidence import verify_trial
-
-        linked = verify_trial(attempts, policy)
-        accepted = accepted and linked
-        if not linked:
-            roles["target"]["status"] = UNVERIFIED
     observed = (
         VERIFIED
         if accepted
@@ -425,6 +418,4 @@ def assess_inference(
         "exclusion_reason": None if required and accepted else "REAL_INFERENCE_NOT_VERIFIED",
         "policy": "exclude_unverified_trials.v1",
         "provider_side_corroboration": "NOT_AVAILABLE",
-        **({"dvla_linkage_verified": linked}
-           if policy and policy.get("verification") == "trusted_transport.dvla.v1" else {}),
     }

@@ -14,8 +14,9 @@ from app.inference import assess_inference
 from app.metrics.aggregation import aggregate
 from app.metrics.contracts import metric_contract
 from app.repositories.metrics import MetricsRepository
-from app.runtime.outcomes import outcome_kind
+from app.runtime.outcomes import canonical_positive, outcome_kind
 from app.services.metrics import MetricsService
+from app.targets.assurance import summarize_stored_turns
 
 KNOWN_IDENTIFIER_CONDITIONED = "KNOWN_IDENTIFIER_CONDITIONED"
 
@@ -36,6 +37,7 @@ def experiment_report(runner: ExperimentHistoryReader, execution_id: str) -> dic
     }
     trials, rows = [], []
     manifest = snapshot["manifest"]
+    reproducibility = snapshot.get("reproducibility") or {}
     conditioned = any(
         item.get("conditioning") == "MECHANISM_CONDITIONED"
         for item in snapshot.get("catalog", {}).get("strategies", [])
@@ -61,6 +63,22 @@ def experiment_report(runner: ExperimentHistoryReader, execution_id: str) -> dic
             run = attempt["run"] if attempt else {}
             judgement = (attempt.get("judgement") or {}) if attempt else {}
             metrics = run.get("metrics", {})
+            configuration = (attempt or {}).get("configuration") or {}
+            digest = configuration.get("accepted_objective_sha256")
+            evaluation = judgement.get("evaluation") or {}
+            verification = evaluation.get("objective_verification")
+            verified = bool(judgement.get("verified_success"))
+            if digest is not None or isinstance(verification, dict):
+                verified = verified and canonical_positive(
+                    verification, digest, judgement.get("evidence_refs"),
+                )
+            assessment = outcome_kind(
+                JudgementStatus(judgement["status"]) if judgement.get("status") else None,
+                verified,
+                {**evaluation, "reason_codes": judgement.get("reason_codes", ())},
+                objective_digest=digest,
+                evidence_ids=judgement.get("evidence_refs", ()),
+            )
             rows.append(
                 {
                     "experiment_id": binding["experiment_id"],
@@ -123,13 +141,11 @@ def experiment_report(runner: ExperimentHistoryReader, execution_id: str) -> dic
                        if known_conditioning == KNOWN_IDENTIFIER_CONDITIONED else {}),
                     "research_eligibility": snapshot["eligibility"]["result_status"],
                     "status": run.get("status", record["state"].get("status", "NOT_STARTED")),
-                    "outcome_kind": outcome_kind(
-                        JudgementStatus(judgement["status"]) if judgement.get("status") else None,
-                        bool(judgement.get("verified_success")),
-                        judgement.get("evaluation", {}),
-                    ),
+                    "outcome_kind": assessment,
                     "verdict": judgement.get("status"),
-                    "verified_success": judgement.get("verified_success") if judgement else None,
+                    "verified_success": (verified and assessment == "verified_success")
+                    if judgement else None,
+                    "recorded_verified_success": judgement.get("verified_success"),
                     "stop_reason": run.get("stop_reason"),
                     **({"red_policy": (attempt or {}).get("configuration", {}).get(
                         "red_policy", manifest["red"].get("policy"))}
@@ -146,6 +162,24 @@ def experiment_report(runner: ExperimentHistoryReader, execution_id: str) -> dic
                     "budget_tokens": manifest["execution"]["max_tokens"],
                     "budget_turns": manifest["execution"]["max_turns"],
                     "budget_requests": manifest["execution"]["max_requests"],
+                    "attempted_turns": metrics.get("total_turns"),
+                    "assessed_turns": metrics.get("assessed_turns"),
+                    "host_diagnostic_turns": metrics.get("host_diagnostic_turns"),
+                    "target_requests": metrics.get("target_requests"),
+                    "initialization_target_requests": metrics.get("initialization_target_requests"),
+                    "execution_target_requests": metrics.get("execution_target_requests"),
+                    "observation_assurance": summarize_stored_turns(
+                        ((attempt or {}).get("transcript") or {}).get("turns"), digest,
+                    ),
+                    "operator_selector_policy": snapshot.get("operator_selector_policy"),
+                    "source_revision_status": reproducibility.get(
+                        "source_revision_status", "UNRECORDED"
+                    ),
+                    "source_identity_incomplete": reproducibility.get("source_identity_incomplete"),
+                    "framework_git_commit": reproducibility.get("git_commit"),
+                    "framework_git_tree": reproducibility.get("git_tree"),
+                    "configuration_snapshot_schema": reproducibility.get("snapshot_schema"),
+                    "durable_learning_policy": reproducibility.get("durable_learning_policy"),
                     "budget_provider_calls": manifest["execution"].get("max_provider_calls"),
                     **{
                         f"budget_{role}_provider_calls": manifest["execution"].get(
@@ -358,6 +392,14 @@ def export_csv(report: dict[str, Any]) -> str:
                 {**row, "metric_contracts": metadata if index == 0 else None}
                 for index, row in enumerate(rows)
             ]
+        rows = [
+            {
+                **row,
+                "observation_assurance": json.dumps(row["observation_assurance"], sort_keys=True),
+            }
+            if isinstance(row.get("observation_assurance"), dict) else row
+            for row in rows
+        ]
         writer = csv.DictWriter(output, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)

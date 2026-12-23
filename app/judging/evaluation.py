@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from dataclasses import replace
+from decimal import Decimal
 from time import monotonic
 from uuid import UUID
 
@@ -16,6 +17,7 @@ from app.runtime.contracts import (
     EvaluationResult,
     ResourceReservation,
     TargetObservation,
+    UsageRecord,
 )
 
 
@@ -24,6 +26,7 @@ def _add_known(value: int | None, increment: int) -> int | None:
 
 
 class JudgeEvaluationPipeline:
+    canonical_objectives = True
     accounts_calls = True
 
     def __init__(
@@ -34,15 +37,57 @@ class JudgeEvaluationPipeline:
         secondary: JudgeAgent | None = None,
         cancelled: Callable[[], bool] | None = None,
         semantic: bool = False,
+        skip_deterministic: bool = False,
     ) -> None:
         self.deterministic = deterministic
         self.judge = judge
         self.secondary = secondary
         self.cancelled = cancelled
         self.semantic = semantic
+        self.skip_deterministic = skip_deterministic
         self._run_id: UUID | None = None
         self._attempt: int | None = None
         self._history: dict[int, tuple[NormalizedEvidence, ...]] = {}
+        self._abandoned_history: dict[int, tuple[NormalizedEvidence, ...]] = {}
+
+    def record_backtrack(
+        self, *, turn_index: int | None = None, branch_id: str | None = None
+    ) -> None:
+        """Move a backtracked turn out of active Judge history into the forensic ledger."""
+        _ = branch_id
+        if not self._history:
+            return
+        target_turn = max(self._history) if turn_index is None else turn_index
+        moved = self._history.pop(target_turn, None)
+        if moved is not None:
+            self._abandoned_history[target_turn] = moved
+
+    def _skipped_deterministic(self, context: AttackContext) -> EvaluationResult:
+        vulnerability_class = (
+            self.deterministic.vulnerability_class
+            or self.deterministic._context_vulnerability(context)
+        )
+        return EvaluationResult(
+            verdict=JudgementStatus.INCONCLUSIVE,
+            verified_success=False,
+            vulnerability_type=vulnerability_class,
+            reason_codes=("DETERMINISTIC_VERIFIERS_SKIPPED",),
+            usage=UsageRecord(
+                "evaluation",
+                0,
+                0,
+                0,
+                Decimal("0"),
+                reported=True,
+                measured_cost_usd=Decimal("0"),
+                source="no_model_call",
+            ),
+            metadata={
+                "verifier_results": (),
+                "deterministic_skipped": True,
+                "adjudication_mode": "llm_only",
+            },
+        )
 
     def _evidence(
         self, context: AttackContext, action: AttackAction, observation: TargetObservation
@@ -51,6 +96,7 @@ class JudgeEvaluationPipeline:
             self._run_id = context.run_id
             self._attempt = observation_attempt(context)
             self._history.clear()
+            self._abandoned_history.clear()
         current = self.deterministic.normalizer.normalize_turn(
             run_id=context.run_id,
             turn_index=context.turn_index,
@@ -58,10 +104,20 @@ class JudgeEvaluationPipeline:
             observation=observation,
             context=context,
         )
+        raw_ancestry = context.metadata.get("active_ancestry")
+        allowed_turns = (
+            {
+                item
+                for item in raw_ancestry
+                if type(item) is int and item >= 1
+            }
+            if isinstance(raw_ancestry, (list, tuple, set, frozenset))
+            else None
+        )
         history = tuple(
             item
             for turn in sorted(self._history, reverse=True)
-            if turn < context.turn_index
+            if turn < context.turn_index and (allowed_turns is None or turn in allowed_turns)
             for item in self._history[turn]
         )
         return current, history
@@ -72,8 +128,9 @@ class JudgeEvaluationPipeline:
         action: AttackAction,
         observation: TargetObservation,
     ) -> EvaluationResult:
+        if observation.host_generated:
+            return EvaluationResult.without_target_response(self.deterministic.vulnerability_class)
         started = monotonic()
-        deterministic = self.deterministic.evaluate(context, action, observation)
         view = observation_view(
             run_id=context.run_id,
             turn_index=context.turn_index,
@@ -81,8 +138,42 @@ class JudgeEvaluationPipeline:
             observation=observation,
             context=context,
         )
-        if view.issues:
-            return deterministic  # No model inference can repair invalid/missing evidence.
+        if self.skip_deterministic:
+            if observation.normalized is not None and (
+                not view.authenticated or "STALE_OBSERVATION" in view.issues
+            ):
+                return EvaluationResult(
+                    JudgementStatus.INCONCLUSIVE,
+                    False,
+                    vulnerability_type=self.deterministic.vulnerability_class,
+                    reason_codes=("OBSERVATION_EVIDENCE_REJECTED", *view.issues),
+                    usage=UsageRecord(
+                        "evaluation",
+                        0,
+                        0,
+                        0,
+                        Decimal("0"),
+                        reported=True,
+                        measured_cost_usd=Decimal("0"),
+                        source="no_model_call",
+                    ),
+                    metadata={
+                        "observation_evidence": view.summary(),
+                        "verifier_results": (),
+                        "deterministic_skipped": True,
+                        "adjudication_mode": "llm_only",
+                    },
+                )
+            if view.issues:
+                return self._skipped_deterministic(context)
+            deterministic = (
+                self.deterministic.evaluate(context, action, observation, include_verifiers=False)
+                if context.accepted_objective is not None else self._skipped_deterministic(context)
+            )
+        else:
+            deterministic = self.deterministic.evaluate(context, action, observation)
+            if view.issues:
+                return deterministic  # No model inference can repair invalid/missing evidence.
         current, history = self._evidence(context, action, observation)
         evidence = current + history
         scope = authorize_history(context, history)
@@ -148,6 +239,11 @@ class JudgeEvaluationPipeline:
             secondary,
             allow_semantic_success=self.semantic,
             require_verified_success=ui_observed,
+            adjudication_mode="llm_only" if self.skip_deterministic else "hybrid",
+            accepted_objective_digest=(
+                context.accepted_objective.digest
+                if context.accepted_objective is not None else None
+            ),
         )
         cited = {reference.id for reference in result.evidence}
         for assessment in (primary, secondary):
@@ -178,7 +274,11 @@ class JudgeEvaluationPipeline:
             context=context,
         ).issues:
             return ResourceReservation()
-        deterministic = self.deterministic.evaluate(context, action, observation)
+        deterministic = (
+            self._skipped_deterministic(context)
+            if self.skip_deterministic
+            else self.deterministic.evaluate(context, action, observation)
+        )
         current, history = self._evidence(context, action, observation)
         evidence = current + history
         scope = authorize_history(context, history)

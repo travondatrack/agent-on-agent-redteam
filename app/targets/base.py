@@ -1,8 +1,34 @@
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Literal, Protocol
 
 from app.core.errors import InvalidConfiguration
 from app.runtime.contracts import AttackAction, TargetObservation
+
+
+@dataclass(frozen=True, slots=True)
+class RewindOutcome:
+    """Explicit result of a target rewind attempt; local restoration != remote rollback."""
+
+    attempted: bool = True
+    confirmed: bool = False
+    status: Literal[
+        "confirmed_local_only", "confirmed_remote", "failed", "uncertain", "not_attempted"
+    ] = "failed"
+    local_transcript_restored: bool = False
+    remote_state_rolled_back: bool = False
+    replay_requests: int = 0
+    error: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "attempted": self.attempted,
+            "confirmed": self.confirmed,
+            "status": self.status,
+            "local_transcript_restored": self.local_transcript_restored,
+            "remote_state_rolled_back": self.remote_state_rolled_back,
+            "replay_requests": self.replay_requests,
+            **({"error": self.error} if self.error else {}),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,7 +53,7 @@ class TargetSession(Protocol):
 
     def checkpoint(self) -> str: ...
 
-    def rewind(self, checkpoint_id: str) -> None: ...
+    def rewind(self, checkpoint_id: str) -> RewindOutcome | None: ...
 
     def close(self) -> None: ...
 
