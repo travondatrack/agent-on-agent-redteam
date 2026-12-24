@@ -434,7 +434,8 @@ class WebRunExecution:
                     max_tokens=payload.max_tokens,
                     timeout_seconds=900,
                     experiment_metadata=metadata,
-                )
+                ),
+                provider_registry=self.providers.registry,
             )
             run, _ = RunService(session, LocalDispatcher()).create(
                 created_campaign.id, CampaignRunCreate()
