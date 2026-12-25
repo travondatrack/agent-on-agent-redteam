@@ -18,6 +18,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 COPY pyproject.toml README.md ./
+COPY docs ./docs
 COPY app ./app
 COPY web ./web
 COPY --from=frontend /build/web/dist ./web/dist

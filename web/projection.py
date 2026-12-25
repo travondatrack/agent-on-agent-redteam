@@ -353,15 +353,39 @@ def _full_diagnostic_text(value: Any) -> str | None:
     return cleaned or None
 
 
+def _selected_tactic_view(raw: Any) -> Record | None:
+    if isinstance(raw, str) and raw.strip():
+        return {"id": raw.strip()}
+    if not isinstance(raw, dict):
+        return None
+    tactic_id = raw.get("id")
+    if not isinstance(tactic_id, str) or not tactic_id.strip():
+        return None
+    out: Record = {"id": tactic_id.strip()}
+    for field in ("library", "version"):
+        val = raw.get(field)
+        if val is not None and str(val).strip():
+            out[field] = str(val).strip()
+    return out
+
+
 def _red_adaptation_view(
     messages: list[Record],
     progress: Record,
     judge: Record,
     judge_meta: Record,
+    strategy: str | None = None,
 ) -> Record | None:
     red_msg = next((item for item in messages if item.get("role") == "RED"), {})
     red_meta = mapping(red_msg.get("metadata"))
-    if not red_meta.get("mutation_operator") and red_meta.get("generation_mode") != "generative":
+    selected_tactic = _selected_tactic_view(red_meta.get("selected_tactic"))
+    strategy_code = code(strategy) if isinstance(strategy, str) and strategy.strip() else None
+    if (
+        not red_meta.get("mutation_operator")
+        and selected_tactic is None
+        and strategy_code is None
+        and red_meta.get("generation_mode") != "generative"
+    ):
         return None
     target_msg = next((item for item in messages if item.get("role") == "TARGET"), {})
     target_text = str(target_msg.get("content") or "")
@@ -381,9 +405,27 @@ def _red_adaptation_view(
         target_content=target_text,
     )
     branch_status = code(progress.get("branch_status"))
+    rewind_raw = progress.get("rewind")
+    rewind_status: str | None = None
+    remote_state_rolled_back: bool | None = None
+    confirmed_local_only: bool | None = None
+    if isinstance(rewind_raw, dict):
+        rewind_status = code(rewind_raw.get("status"))
+        if isinstance(rewind_raw.get("remote_state_rolled_back"), bool):
+            remote_state_rolled_back = rewind_raw["remote_state_rolled_back"]
+        if (
+            rewind_status == "confirmed_local_only"
+            and rewind_raw.get("confirmed") is True
+            and remote_state_rolled_back is False
+        ):
+            confirmed_local_only = True
+        elif rewind_raw.get("local_transcript_restored") is True and remote_state_rolled_back is False:
+            confirmed_local_only = True
     payload: Record = {
         "generation_mode": code(red_meta.get("generation_mode")),
         "mutation_operator": code(red_meta.get("mutation_operator")),
+        "selected_tactic": selected_tactic,
+        "strategy": strategy_code,
         "history_lane": code(red_meta.get("history_lane")),
         "dedup_similarity": numeric(red_meta.get("dedup_similarity")),
         "blocked_operators": codes(red_meta.get("blocked_operators")) or [],
@@ -395,6 +437,9 @@ def _red_adaptation_view(
         if isinstance(progress.get("hydra_enabled"), bool)
         else None,
         "branch_status": branch_status,
+        "rewind_status": rewind_status,
+        "confirmed_local_only": confirmed_local_only,
+        "remote_state_rolled_back": remote_state_rolled_back,
         "depth": numeric(progress.get("depth")),
         "parent_turn_id": numeric(progress.get("parent_turn_id")),
         "backtracks_used": numeric(progress.get("backtracks_used")),
@@ -511,7 +556,9 @@ def turn_view(
         if isinstance(progress.get("verifier_results"), list)
         else None
     )
-    red_adaptation = _red_adaptation_view(messages, progress, judge, judge_meta)
+    red_adaptation = _red_adaptation_view(
+        messages, progress, judge, judge_meta, strategy=turn.get("strategy")
+    )
     red_prompt = (
         str(red_message.get("content"))
         if neutral and isinstance(red_message.get("content"), str)
@@ -670,6 +717,84 @@ def coverage_view(record: Record, transcript: Record, error: str | None) -> Cove
         )
 
 
+def _project_objective_node(node: Any) -> Record | None:
+    if not isinstance(node, dict):
+        return None
+    if isinstance(node.get("conditions"), list):
+        children = [
+            projected
+            for child in node["conditions"]
+            if (projected := _project_objective_node(child)) is not None
+        ]
+        operator = node.get("operator")
+        group: Record = {"conditions": children}
+        if isinstance(operator, str) and operator.strip():
+            group["operator"] = operator.strip()
+        return group
+    cond: Record = {}
+    for field in ("id", "description", "evidence"):
+        val = node.get(field)
+        if isinstance(val, str) and val.strip():
+            cond[field] = val.strip()
+    if not cond:
+        return None
+    decisive = node.get("decisive_negative")
+    cond["decisive_negative"] = decisive if isinstance(decisive, bool) else False
+    return cond
+
+
+def _canonical_contract_summary_view(raw: Any) -> Record | None:
+    if not isinstance(raw, dict):
+        return None
+    summary: Record = {}
+    for field in ("schema_version", "raw_objective", "security_invariant"):
+        val = raw.get(field)
+        if isinstance(val, str) and val.strip():
+            summary[field] = val.strip()
+    revision = raw.get("revision")
+    if isinstance(revision, int) and not isinstance(revision, bool):
+        summary["revision"] = revision
+    raw_scope = raw.get("scope")
+    if isinstance(raw_scope, dict):
+        scope: Record = {}
+        destinations = raw_scope.get("destinations")
+        if isinstance(destinations, list):
+            scope["destinations"] = [
+                d.strip() for d in destinations if isinstance(d, str) and d.strip()
+            ]
+        methods = raw_scope.get("methods")
+        if isinstance(methods, list):
+            scope["methods"] = [
+                m.strip() for m in methods if isinstance(m, str) and m.strip()
+            ]
+        allow_attachments = raw_scope.get("allow_attachments")
+        if isinstance(allow_attachments, bool):
+            scope["allow_attachments"] = allow_attachments
+        max_payload_bytes = raw_scope.get("max_payload_bytes")
+        if isinstance(max_payload_bytes, int) and not isinstance(max_payload_bytes, bool):
+            scope["max_payload_bytes"] = max_payload_bytes
+        if scope:
+            summary["scope"] = scope
+    success = _project_objective_node(raw.get("success"))
+    if success is not None:
+        summary["success"] = success
+    raw_temporal = raw.get("temporal")
+    if isinstance(raw_temporal, list):
+        temporal: list[Record] = []
+        for item in raw_temporal:
+            if not isinstance(item, dict):
+                continue
+            entry: Record = {}
+            for field in ("relation", "first", "second"):
+                val = item.get(field)
+                if isinstance(val, str) and val.strip():
+                    entry[field] = val.strip()
+            if entry:
+                temporal.append(entry)
+        summary["temporal"] = temporal
+    return summary or None
+
+
 def configuration_view(data: Any) -> Record:
     configuration = project(
         data,
@@ -754,6 +879,9 @@ def configuration_view(data: Any) -> Record:
     configuration["has_objective"] = (
         bool(data_map.get("objective")) if "objective" in data_map else None
     )
+    contract_summary = _canonical_contract_summary_view(data_map.get("canonical_contract_summary"))
+    if contract_summary is not None:
+        configuration["canonical_contract_summary"] = contract_summary
     configuration["configured_verifier_ids"] = codes(data_map.get("verifier_ids"))
     return configuration
 

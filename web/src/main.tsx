@@ -19,6 +19,7 @@ import { BrowserPresetsPage } from './browser-presets'
 import { ChatPage } from './chat'
 import { ChatScope, useChatStatus } from './chat-api'
 import { Empty } from './ui'
+import { ViewModeProvider, ViewModeToggle } from './view-mode'
 import './styles.css'
 
 const primaryNavigation = [
@@ -185,6 +186,7 @@ function Shell() {
         <nav aria-label="Breadcrumb" className="breadcrumbs"><Link to="/">Workspace</Link><ChevronRight size={13} />
           <span aria-current="page">{parent?.[1] || 'Page unavailable'}</span></nav>
         <div className="top-actions">
+          <ViewModeToggle />
           <button
             type="button"
             className={'button compact' + (operatorToken ? ' selected-button' : '')}
@@ -275,5 +277,9 @@ const router = createBrowserRouter(createRoutesFromElements(
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 25_000 } } })
 
 createRoot(document.getElementById('root')!).render(
-  <QueryClientProvider client={queryClient}><RouterProvider router={router} /></QueryClientProvider>
+  <QueryClientProvider client={queryClient}>
+    <ViewModeProvider>
+      <RouterProvider router={router} />
+    </ViewModeProvider>
+  </QueryClientProvider>
 )

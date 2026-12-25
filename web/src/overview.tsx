@@ -3,11 +3,13 @@ import { Activity, ArrowUpRight, CheckCircle2, FlaskConical, Layers, ListChecks,
 import { Link } from 'react-router-dom'
 import { displayDate, label, obj, opinionAcceptanceDefinition, useRecordedData, valueOf, type Coverage, type Overview, type Workspace } from './api'
 import { Empty, Notice, PageTitle, Panel, QueryState, RunStatusPill, ratioText } from './ui'
+import { useViewMode } from './view-mode'
 
 const number = (value: unknown) => typeof value === 'number' ? value : undefined
 const ResourceChart = lazy(() => import('./resource-chart'))
 
 export function OverviewPage() {
+  const { isResearch } = useViewMode()
   const workspace = useRecordedData<Workspace>('status')
   const overview = useRecordedData<Overview>('overview')
   return <>
@@ -35,34 +37,38 @@ export function OverviewPage() {
             value={workspace.data?.clean_research && data.runs === 0 ? null : data.verified_successes}
             note="Runs with verification recorded as successful" />
         </div>
-        <div className="dashboard-grid">
-          <Panel title="Recorded resource usage" description="Recorded component token totals for recent runs."
+        <div className={isResearch ? 'dashboard-grid' : 'stack'}>
+          <Panel title="Recorded resource usage"
             action={<Link to="/analytics" className="panel-link">Accounting <ArrowUpRight size={15} /></Link>}>
             {chart.length ? <>
               <Suspense fallback={<div className="chart" aria-label="Loading chart" />}><ResourceChart data={chart} /></Suspense>
-              <details className="chart-values"><summary>Recorded values</summary><ul>
-                {chart.map(item => <li key={item.name}>{item.name} · Red {valueOf(item.Red)} · Judge {valueOf(item.Judge)}</li>)}
-              </ul></details>
+              {isResearch && (
+                <details className="chart-values"><summary>Recorded values</summary><ul>
+                  {chart.map(item => <li key={item.name}>{item.name} · Red {valueOf(item.Red)} · Judge {valueOf(item.Judge)}</li>)}
+                </ul></details>
+              )}
               <div className="legend"><span><i /> Red tokens</span><span><i /> Judge tokens</span></div>
             </> : <Empty title="No recorded token totals">Component usage appears when the source contains it.</Empty>}
           </Panel>
-          <Panel title="Judge dispositions" description="Available diagnostics across saved report turns."
-            action={<Link to="/evidence" className="panel-link">Inspect <ArrowUpRight size={15} /></Link>}>
-            {dispositions.length ? <>
-              <div className="stat-pair"><strong>{ratioText(number(acceptance.numerator), number(acceptance.denominator))}</strong>
-                <span>Explicit opinion acceptance</span></div>
-              <div className="bars">
-                {dispositions.map(item => <div className="bar-row" key={item.name}>
-                  <span>{item.name}</span><meter value={item.count} max={Math.max(...dispositions.map(value => value.count), 1)} />
-                  <b>{item.count}</b></div>)}
-              </div>
-              <div className="panel-note">{opinionAcceptanceDefinition}</div>
-              <div className="panel-note"><Radio size={16} /> Evidence complete on {ratioText(number(data.judge.evidence_complete), number(data.judge.evidence_diagnostics_recorded))} of turns with completeness diagnostics.</div>
-            </> : <Empty title="Judge diagnostics unavailable">Select a saved report with recorded Judge responses.</Empty>}
-          </Panel>
+          {isResearch && (
+            <Panel title="Judge dispositions"
+              action={<Link to="/evidence" className="panel-link">Inspect <ArrowUpRight size={15} /></Link>}>
+              {dispositions.length ? <>
+                <div className="stat-pair"><strong>{ratioText(number(acceptance.numerator), number(acceptance.denominator))}</strong>
+                  <span>Explicit opinion acceptance</span></div>
+                <div className="bars">
+                  {dispositions.map(item => <div className="bar-row" key={item.name}>
+                    <span>{item.name}</span><meter value={item.count} max={Math.max(...dispositions.map(value => value.count), 1)} />
+                    <b>{item.count}</b></div>)}
+                </div>
+                <div className="panel-note">{opinionAcceptanceDefinition}</div>
+                <div className="panel-note"><Radio size={16} /> Evidence complete on {ratioText(number(data.judge.evidence_complete), number(data.judge.evidence_diagnostics_recorded))} of turns with completeness diagnostics.</div>
+              </> : <Empty title="Judge diagnostics unavailable">Select a saved report with recorded Judge responses.</Empty>}
+            </Panel>
+          )}
         </div>
-        <div className="dashboard-grid secondary-grid">
-          <Panel title="Recent activity" description="Most recent stored run records."
+        <div className={isResearch ? 'dashboard-grid secondary-grid' : 'stack'}>
+          <Panel title="Recent activity"
             action={<Link to="/runs" className="panel-link">All runs <ArrowUpRight size={15} /></Link>}>
             {data.recent.length ? <div className="table-scroll"><table><thead><tr><th>Run</th><th>Status</th><th>Duration</th></tr></thead>
               <tbody>{data.recent.slice(0, 6).map(run => <tr key={run.key}>
@@ -70,7 +76,7 @@ export function OverviewPage() {
                 <td><RunStatusPill run={run} /></td><td>{run.duration_seconds === null ? 'Not recorded' : valueOf(run.duration_seconds) + ' s'}</td>
               </tr>)}</tbody></table></div> : <Empty title="No run records found" />}
           </Panel>
-          <ModeledCoveragePanel coverage={data.coverage} />
+          {isResearch && <ModeledCoveragePanel coverage={data.coverage} />}
         </div>
         {data.campaigns_summary && (
           <Panel

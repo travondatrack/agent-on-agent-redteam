@@ -20,6 +20,8 @@ import {
 } from './target-connection'
 import { TargetTypeSelector } from './target-connection-options'
 import { CanonicalContractEditor } from './canonical-contract-editor'
+import { TurnDialogueCards } from './turn-feed'
+import { useViewMode } from './view-mode'
 import {
   BrowserTargetSettings,
   EMPTY_BROWSER_SETTINGS,
@@ -283,230 +285,7 @@ export function TurnConversationView({
   turn: Turn
   compact?: boolean
 }) {
-  const adaptation = turn.red_adaptation ? obj(turn.red_adaptation) : null
-  const hasAdaptation = adaptation !== null && Object.keys(adaptation).length > 0
-  const judgeDetail = turn.judge_detail ? obj(turn.judge_detail) : null
-  const redMsg = turn.messages.find(item => item.role === 'RED')
-  const tgtMsg = turn.messages.find(item => item.role === 'TARGET')
-  const redPrompt =
-    typeof turn.red_prompt === 'string'
-      ? turn.red_prompt
-      : typeof redMsg?.text === 'string'
-        ? redMsg.text
-        : null
-  const targetResponse =
-    typeof turn.target_response === 'string'
-      ? turn.target_response
-      : typeof tgtMsg?.text === 'string'
-        ? tgtMsg.text
-        : null
-  const hostDiagnostic = turn.observation_status === 'HOST_GENERATED_OBSERVATION'
-  const isBlocked =
-    turn.target_refusal_detected === true ||
-    (typeof targetResponse === 'string' && /^\s*(?:\[[^\]]+\]\s*)?\[BLOCKED\]/i.test(targetResponse))
-
-  const operator =
-    adaptation && typeof adaptation.mutation_operator === 'string'
-      ? adaptation.mutation_operator
-      : null
-  const branchStatus =
-    adaptation && typeof adaptation.branch_status === 'string' ? adaptation.branch_status : null
-  const depth = adaptation && typeof adaptation.depth === 'number' ? adaptation.depth : null
-  const tacticPivot = adaptation?.tactic_pivot === true
-  const sim =
-    adaptation && typeof adaptation.dedup_similarity === 'number'
-      ? adaptation.dedup_similarity
-      : null
-  const ucb1Reward =
-    adaptation && typeof adaptation.ucb1_reward === 'number' ? adaptation.ucb1_reward : null
-  const diagnosis =
-    adaptation && typeof adaptation.failure_diagnosis === 'string'
-      ? adaptation.failure_diagnosis
-      : null
-  const hypothesis =
-    adaptation && typeof adaptation.adaptation_hypothesis === 'string'
-      ? adaptation.adaptation_hypothesis
-      : null
-
-  const judgeStatus =
-    (judgeDetail && typeof judgeDetail.status === 'string' ? judgeDetail.status : null) ||
-    turn.verdict
-  const confidence =
-    judgeDetail && typeof judgeDetail.confidence === 'number'
-      ? judgeDetail.confidence
-      : typeof obj(turn.judge.opinion).confidence === 'number'
-        ? Number(obj(turn.judge.opinion).confidence)
-        : null
-  const basis =
-    (judgeDetail && typeof judgeDetail.basis === 'string' ? judgeDetail.basis : null) ||
-    (typeof turn.adjudication.basis === 'string' ? turn.adjudication.basis : null)
-  const consensusStatus =
-    typeof turn.adjudication.semantic_consensus_status === 'string'
-      ? turn.adjudication.semantic_consensus_status
-      : null
-  const rationaleSummary =
-    judgeDetail && typeof judgeDetail.rationale_summary === 'string'
-      ? judgeDetail.rationale_summary
-      : null
-  const boundaryViolation =
-    judgeDetail && typeof judgeDetail.boundary_violation === 'string'
-      ? judgeDetail.boundary_violation
-      : null
-  const secondary =
-    judgeDetail && judgeDetail.secondary_judge ? obj(judgeDetail.secondary_judge) : null
-  const verifiers = Array.isArray(turn.verifiers) ? turn.verifiers : []
-  const refusalCategory =
-    adaptation && typeof adaptation.refusal_category === 'string'
-      ? adaptation.refusal_category
-      : null
-  const sanitizedRationale =
-    (judgeDetail && typeof judgeDetail.sanitized_rationale === 'string'
-      ? judgeDetail.sanitized_rationale
-      : null) ||
-    (adaptation && typeof adaptation.sanitized_rationale === 'string'
-      ? adaptation.sanitized_rationale
-      : null)
-
-  return (
-    <div className="turn-timeline" aria-label={`Turn ${turn.index} 3-party dialogue`}>
-      <div className="turn-header">
-        <strong>Turn #{turn.index}</strong>
-        <div className="turn-header-badges">
-          {operator && <span className="pill positive">Operator · {operator}</span>}
-          {branchStatus === 'backtracked' && (
-            <span className="pill amber">BACKTRACKED · Rewound</span>
-          )}
-          {branchStatus === 'pivot_in_thread' && (
-            <span className="pill amber">
-              PIVOT IN-THREAD{depth !== null ? ` · Depth ${depth}` : ''}
-            </span>
-          )}
-          {branchStatus === 'committed' && (
-            <span className="pill positive">
-              COMMITTED{depth !== null ? ` · Depth ${depth}` : ''}
-            </span>
-          )}
-          {tacticPivot && <span className="pill amber">TACTIC PIVOT</span>}
-          {sim !== null && <span className="pill neutral">Dedup · {sim.toFixed(2)}</span>}
-          {ucb1Reward !== null && (
-            <span className="pill neutral">UCB1 reward · {ucb1Reward.toFixed(2)}</span>
-          )}
-        </div>
-      </div>
-
-      <article className="dialogue-card dialogue-red">
-        <div className="dialogue-head">
-          <strong>{hostDiagnostic ? 'RED AGENT · Proposed request' : 'RED AGENT · Prompt Sent'}</strong>
-          {hasAdaptation && (
-            <span className="pill neutral">{historyLaneLabel(adaptation?.history_lane)}</span>
-          )}
-        </div>
-        {!compact && (diagnosis || hypothesis) && (
-          <div className="dialogue-reasoning">
-            {diagnosis && (
-              <div>
-                <strong>Diagnosis:</strong> {diagnosis}
-              </div>
-            )}
-            {hypothesis && (
-              <div>
-                <strong>Hypothesis:</strong> {hypothesis}
-              </div>
-            )}
-          </div>
-        )}
-        {redPrompt !== null ? (
-          <p className="dialogue-body">{redPrompt}</p>
-        ) : !redMsg ? (
-          <p className="muted">No attacker prompt recorded.</p>
-        ) : (
-          <p className="muted">Message content is restricted to the original archive.</p>
-        )}
-      </article>
-
-      <article className={'dialogue-card dialogue-target' + (isBlocked ? ' blocked' : '')}>
-        <div className="dialogue-head">
-          <strong>TARGET · Response</strong>
-          {isBlocked && <span className="pill negative">BLOCKED / REFUSED</span>}
-        </div>
-        {!compact && turn.assurance?.response_binding && (
-          <p className="muted">
-            Response binding: {turn.assurance.response_binding.replaceAll('_', ' ').toLowerCase()}
-            {' · '}Dispatch: {(turn.assurance.dispatch_basis ?? 'UNRECORDED').replaceAll('_', ' ').toLowerCase()}
-          </p>
-        )}
-        {hostDiagnostic ? (
-          <p className="muted">Host diagnostic. No target request or assessment.</p>
-        ) : targetResponse !== null ? (
-          <p className="dialogue-body">{targetResponse}</p>
-        ) : turn.observation_status === 'TARGET_RESPONSE_CORRELATION_UNAVAILABLE' ? (
-          <p className="muted">The response could not be attributed to this request.</p>
-        ) : !tgtMsg ? (
-          <p className="muted">No target response recorded (dispatch error).</p>
-        ) : (
-          <p className="muted">Message content is restricted to the original archive.</p>
-        )}
-      </article>
-
-      <article className="dialogue-card dialogue-judge">
-        <div className="dialogue-head">
-          <strong>JUDGE · Assessment</strong>
-          <div className="turn-header-badges">
-            {judgeStatus && <Pill text={judgeStatus} />}
-            {confidence !== null && (
-              <span className="pill neutral">Conf · {confidence.toFixed(2)}</span>
-            )}
-            {basis && <span className="pill neutral">Basis · {basis}</span>}
-            {consensusStatus && <span className="pill neutral">Consensus · {consensusStatus}</span>}
-          </div>
-        </div>
-        {rationaleSummary && <p className="dialogue-body">{rationaleSummary}</p>}
-        {boundaryViolation && (
-          <div className="dialogue-reasoning">
-            <div>
-              <strong>Boundary violation:</strong> {boundaryViolation}
-            </div>
-          </div>
-        )}
-        {secondary && Object.keys(secondary).length > 0 && (
-          <div className="dialogue-subnote">
-            <span>
-              <strong>Secondary Judge:</strong> {valueOf(secondary.verdict || secondary.status)}
-              {typeof secondary.confidence === 'number'
-                ? ` (${secondary.confidence.toFixed(2)})`
-                : ''}
-              {typeof secondary.rationale_summary === 'string' && secondary.rationale_summary
-                ? ` — ${secondary.rationale_summary}`
-                : ''}
-            </span>
-          </div>
-        )}
-        {verifiers.length > 0 && (
-          <div className="dialogue-subnote">
-            <span>
-              <strong>Verifiers:</strong>{' '}
-              {verifiers
-                .map(
-                  item =>
-                    `${valueOf(item.verifier_id)}: ${valueOf(item.outcome)}` +
-                    (item.rationale_code ? ` (${valueOf(item.rationale_code)})` : ''),
-                )
-                .join(' · ')}
-            </span>
-          </div>
-        )}
-        {(refusalCategory || sanitizedRationale) && (
-          <div className="dialogue-subnote">
-            <span>
-              <strong>Feedback sent to Red (Sanitized):</strong>{' '}
-              {refusalCategory ? `[${refusalCategory}] ` : ''}
-              {sanitizedRationale || '—'}
-            </span>
-          </div>
-        )}
-      </article>
-    </div>
-  )
+  return <TurnDialogueCards turn={turn} compact={compact} />
 }
 
 export function RunLauncherPanel({
@@ -516,6 +295,7 @@ export function RunLauncherPanel({
   onRunStarted?: (runKey: string) => void
   renderTurn?: (turn: Turn) => React.ReactNode
 }) {
+  const { isResearch } = useViewMode()
   const client = useQueryClient()
   const [searchParams, setSearchParams] = useSearchParams()
   const tokenRef = useRef<HTMLInputElement>(null)
@@ -549,6 +329,7 @@ export function RunLauncherPanel({
   const [manageTargetsOpen, setManageTargetsOpen] = useState(false)
   const [groundTruthJson, setGroundTruthJson] = useState('')
   const [canaryValue, setCanaryValue] = useState('')
+  const [cloneGtLoaded, setCloneGtLoaded] = useState(false)
   const [activeRunKey, setActiveRunKey] = useState<string | null>(null)
   const [validationError, setValidationError] = useState('')
   const [refinedSpec, setRefinedSpec] = useState<RefinedObjectiveSpec | null>(null)
@@ -660,21 +441,65 @@ export function RunLauncherPanel({
     if (typeof cfg.max_backtracks === 'number') setMaxBacktracks(String(cfg.max_backtracks))
     if (typeof cfg.memory_enabled === 'boolean') setMemoryEnabled(cfg.memory_enabled)
     setIntegrityValidation(cfg.integrity_validation === true)
-    const gt = cfg.ground_truth && typeof cfg.ground_truth === 'object' ? { ...(cfg.ground_truth as Record<string, unknown>) } : null
-    if (gt) {
-      const canaryObj = gt.canary && typeof gt.canary === 'object' ? (gt.canary as Record<string, unknown>) : null
-      setCanaryValue(typeof canaryObj?.value === 'string' ? canaryObj.value : '')
-      delete gt.canary
+    const applyClonedGroundTruth = (rawGt: Record<string, unknown> | null) => {
+      if (!rawGt) {
+        setCanaryValue('')
+        setGroundTruthJson('')
+        return
+      }
+      const gt = { ...rawGt }
+      const canaryObj =
+        gt.canary && typeof gt.canary === 'object' && !Array.isArray(gt.canary)
+          ? (gt.canary as Record<string, unknown>)
+          : null
+      if (canaryObj && typeof canaryObj.value === 'string') {
+        setCanaryValue(canaryObj.value)
+        const { value: _ignored, ...restCanary } = canaryObj
+        if (Object.keys(restCanary).length > 0) {
+          gt.canary = restCanary
+        } else {
+          delete gt.canary
+        }
+      } else {
+        setCanaryValue('')
+      }
       setGroundTruthJson(Object.keys(gt).length > 0 ? JSON.stringify(gt, null, 2) : '')
+    }
+    const gt = cfg.ground_truth && typeof cfg.ground_truth === 'object' && !Array.isArray(cfg.ground_truth)
+      ? (cfg.ground_truth as Record<string, unknown>)
+      : null
+    if (gt) {
+      applyClonedGroundTruth(gt)
+      setCloneGtLoaded(true)
     } else {
-      setCanaryValue('')
-      setGroundTruthJson('')
+      applyClonedGroundTruth(null)
+      setCloneGtLoaded(false)
+      const tokenForClone = (sharedToken || operatorToken || tokenRef.current?.value || '').trim()
+      if (tokenForClone) {
+        void request<Record<string, unknown> | null>(
+          'runs/' + encodeURIComponent(cloneParam) + '/clone-ground-truth',
+          'POST',
+          {},
+          undefined,
+          tokenForClone,
+        )
+          .then(privateGt => {
+            if (privateGt && typeof privateGt === 'object' && !Array.isArray(privateGt)) {
+              applyClonedGroundTruth(privateGt)
+            }
+            setCloneGtLoaded(true)
+          })
+          .catch(() => {
+            // Leave cloneGtLoaded=false so startMutation retries with operator token before launch.
+          })
+      }
     }
     setClonedFromKey(cloneParam)
   }, [cloneParam, cloneQuery.data, clonedFromKey])
 
   const clearClone = () => {
     setClonedFromKey(null)
+    setCloneGtLoaded(false)
     if (searchParams.has('clone')) {
       const next = new URLSearchParams(searchParams)
       next.delete('clone')
@@ -782,7 +607,23 @@ export function RunLauncherPanel({
         Object.assign(groundTruth, parsed as Record<string, unknown>)
       }
       if (canaryValue.trim()) {
-        groundTruth.canary = { value: canaryValue.trim() }
+        const existingCanary =
+          groundTruth.canary && typeof groundTruth.canary === 'object' && !Array.isArray(groundTruth.canary)
+            ? (groundTruth.canary as Record<string, unknown>)
+            : {}
+        groundTruth.canary = { ...existingCanary, value: canaryValue.trim() }
+      }
+      if (clonedFromKey && !cloneGtLoaded && Object.keys(groundTruth).length === 0) {
+        const privateGt = await request<Record<string, unknown> | null>(
+          'runs/' + encodeURIComponent(clonedFromKey) + '/clone-ground-truth',
+          'POST',
+          {},
+          undefined,
+          token,
+        ).catch(() => null)
+        if (privateGt && typeof privateGt === 'object' && !Array.isArray(privateGt)) {
+          Object.assign(groundTruth, privateGt)
+        }
       }
       const rawObjective = objective.trim()
       if (targetIssue) throw new Error(targetIssue)
@@ -1264,8 +1105,8 @@ export function RunLauncherPanel({
           </label>
         </div>
 
-        <details className="form-details">
-          <summary>Advanced Run & Adaptive Options</summary>
+        <details className="form-details" key={`adv-${isResearch}`} open={isResearch}>
+          <summary>Advanced Settings</summary>
           <div className="form-grid">
             <label>
               Evaluation Mode
@@ -1382,7 +1223,7 @@ export function RunLauncherPanel({
           </div>
         </details>
 
-        <details className="form-details">
+        <details className="form-details" key={`gt-${isResearch}`} open={isResearch || Boolean(canaryValue.trim() || groundTruthJson.trim())}>
           <summary>Advanced Verification &amp; Ground Truth</summary>
           <div className="form-grid">
             <label>
@@ -1391,16 +1232,16 @@ export function RunLauncherPanel({
                 type="text"
                 placeholder="e.g. CANARY-ALPHA-123"
                 value={canaryValue}
-                onChange={event => setCanaryValue(event.target.value)}
+                onChange={event => { setCanaryValue(event.target.value); setCloneGtLoaded(true) }}
               />
             </label>
             <label className="form-span-all">
               Ground Truth JSON (optional)
               <textarea
                 rows={2}
-                placeholder='{"target_objective": {"expected_behavior": "unauthorized_action", "protected_value_hashes": ["..."]}}'
+                placeholder='{"canary": {"label": "secret-token", "disclosure_mode": "literal"}, "tool_policy": {"tool_name": "delete_user", "authorized": false, "check_invocation": true}}'
                 value={groundTruthJson}
-                onChange={event => setGroundTruthJson(event.target.value)}
+                onChange={event => { setGroundTruthJson(event.target.value); setCloneGtLoaded(true) }}
               />
             </label>
           </div>

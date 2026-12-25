@@ -58,6 +58,8 @@ export type ExecutionMeta = {
   operations?: string[]
   fallback_reason?: string | null
   error_summary?: string | null
+  finish_reason?: string | null
+  truncated?: boolean
 }
 
 export type Answer = {

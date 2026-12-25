@@ -82,6 +82,7 @@ blob-report/
 reports/
 .playwright-mcp/
 web/evidence/
+web/.state/
 
 # Misc temporary / staging outputs & Windows shell leakage
 %SystemDrive%/
@@ -92,3 +93,4 @@ web/evidence/
 .p38_operator_root.txt
 data/
 targets.json
+docs/AEGIS_V2_TECHNICAL_MANUAL.md

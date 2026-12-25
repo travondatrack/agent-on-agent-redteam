@@ -388,10 +388,23 @@ _CONTINUATION = re.compile(
 )
 
 
+_PUBLIC_HISTORY_ITEM_MAX_CHARS = 3000
+_PUBLIC_HISTORY_TOTAL_MAX_CHARS = 24000
+_PUBLIC_HISTORY_TRUNCATED_SUFFIX = "\n\n[earlier reply truncated for context]"
+
+
+def _truncate_history_assistant(text: str, limit: int = _PUBLIC_HISTORY_ITEM_MAX_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    keep = max(0, limit - len(_PUBLIC_HISTORY_TRUNCATED_SUFFIX))
+    return text[:keep].rstrip() + _PUBLIC_HISTORY_TRUNCATED_SUFFIX
+
+
 # Keep recognizable pasted artifacts and credentials out of the public conversation channel.
 def _public_history(items: list[Exchange], source: Source | None) -> list[ModelMessage]:
-    history: list[tuple[ModelMessage, ModelMessage]] = []
-    for item in items[-6:]:
+    pairs_newest_first: list[tuple[ModelMessage, ModelMessage]] = []
+    total_chars = 0
+    for item in reversed(items[-6:]):
         if (
             item.source is not None
             or item.answer.intent is not None
@@ -401,10 +414,15 @@ def _public_history(items: list[Exchange], source: Source | None) -> list[ModelM
             or not public_question(item.answer.text, source)
         ):
             continue
-        history.append(
-            (ModelMessage("user", item.user_text), ModelMessage("assistant", item.answer.text))
+        assistant_text = _truncate_history_assistant(item.answer.text)
+        pair_chars = len(item.user_text) + len(assistant_text)
+        if pairs_newest_first and total_chars + pair_chars > _PUBLIC_HISTORY_TOTAL_MAX_CHARS:
+            break
+        total_chars += pair_chars
+        pairs_newest_first.append(
+            (ModelMessage("user", item.user_text), ModelMessage("assistant", assistant_text))
         )
-    return [message for pair in history for message in pair]
+    return [message for pair in reversed(pairs_newest_first) for message in pair]
 
 
 def _judge_counts_requested(words: str) -> bool:
@@ -727,6 +745,17 @@ def _execution_meta(
     provider = str(called[0]["provider"]) if called else None
     model = str(called[0]["model"]) if called else None
     ops = [str(c["operation"]) for c in calls if c.get("operation")]
+    content_ops = {"converse", "compose", "understand"}
+    content_calls = [c for c in called if c.get("operation") in content_ops]
+    finish_reason: str | None = None
+    for candidate in reversed(content_calls or called):
+        fr = candidate.get("finish_reason")
+        if isinstance(fr, str) and fr:
+            finish_reason = fr
+            break
+    truncated = any(
+        c.get("finish_reason") == "length" for c in content_calls
+    ) or finish_reason == "length"
     if engine == "fallback":
         mode = "provider_error" if error else "local_fallback"
     elif engine == "deepseek":
@@ -743,6 +772,8 @@ def _execution_meta(
         operations=ops,
         fallback_reason=fallback_reason,
         error_summary=error,
+        finish_reason=finish_reason,
+        truncated=truncated,
     )
 
 
@@ -1722,7 +1753,7 @@ class ChatService:
                     _public_history(history, source),
                     language,
                     scope_kind="help",
-                    reference_context=aegis_reference_context(),
+                    reference_context=aegis_reference_context(normalized_question(message.text)),
                 )
                 return Answer(status="answered", text=reply.text, engine="deepseek"), False
             except PROVIDER_ERRORS as error:

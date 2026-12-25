@@ -104,23 +104,6 @@ export function ChatHeader({
               </span>
             )}
           </div>
-
-          <div className={styles.headerSubtitle}>
-            {session?.source && (
-              <span>
-                {session.source.kind === 'campaign'
-                  ? `Campaign: ${session.source.label}`
-                  : session.source.kind === 'compare'
-                    ? `Comparing: ${session.source.run_keys?.length ?? 0} runs`
-                    : (
-                      <>
-                        Run: <code>{session.source.run_id.slice(0, 8)}</code> · {session.source.label}
-                      </>
-                    )}
-              </span>
-            )}
-            <span>{providerLabel}</span>
-          </div>
         </div>
       </div>
 

@@ -457,6 +457,16 @@ def create_workbench(
         providers.authorize(request)
         return campaigns.clone_objectives(campaign_id)
 
+    @app.post("/api/campaigns/{campaign_id}/clone-ground-truth")
+    def campaign_clone_ground_truth(
+        campaign_id: str, request: Request, _body: dict[str, object] | None = None,
+    ) -> JSONResponse:
+        providers.authorize(request)
+        return JSONResponse(
+            campaigns.clone_ground_truth(campaign_id),
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.post("/api/campaigns/{campaign_id}/cancel", response_model=CampaignDetailRead)
     def cancel_campaign(campaign_id: str, request: Request, _body: dict[str, object] | None = None):
         providers.authorize(request)
@@ -741,6 +751,26 @@ def create_workbench(
             with history.local_service() as service:
                 objective = history.clone_objective(service, uid)
         return objective.envelope() if objective is not None else None
+
+    @app.post("/api/workbench/runs/{key}/clone-ground-truth")
+    def run_clone_ground_truth(
+        key: str, request: Request, _body: dict[str, object] | None = None,
+    ) -> JSONResponse:
+        providers.authorize(request)
+        if key in history.archives:
+            raise ResourceNotFound("Private ground truth is unavailable for this record.")
+        try:
+            gt = web_runs.clone_ground_truth(key)
+        except ResourceNotFound:
+            if not key.startswith("local-"):
+                raise
+            try:
+                uid = UUID(key.removeprefix("local-"))
+            except ValueError as exc:
+                raise ResourceNotFound("Run was not found in the workbench.") from exc
+            with history.local_service() as service:
+                gt = history.clone_ground_truth(service, uid)
+        return JSONResponse(gt, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/workbench/runs/{key}/export")
     def export_run(

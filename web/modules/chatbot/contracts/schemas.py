@@ -48,7 +48,7 @@ class ReadingPlan(Contract):
 
 class DialogueReply(Contract):
     project_intent: Intent | None
-    text: Annotated[str, StringConstraints(strip_whitespace=True, max_length=5000)]
+    text: Annotated[str, StringConstraints(strip_whitespace=True)]
 
 
 RunSectionFocus = Literal[
@@ -150,6 +150,8 @@ class ExecutionMeta(Contract):
     operations: list[str] = Field(default_factory=list)
     fallback_reason: str | None = None
     error_summary: str | None = None
+    finish_reason: str | None = None
+    truncated: bool = False
 
 
 class RunQuery(Contract):
@@ -159,7 +161,7 @@ class RunQuery(Contract):
     topic: Literal["summary", "stop", "judge", "accounting", "coverage", "timeline"] | None
     sections: list[RunSectionFocus] = Field(default_factory=list, max_length=24)
     turn: Annotated[int, Field(strict=True, ge=0, le=2**31 - 1)] | None
-    text: Annotated[str, StringConstraints(strip_whitespace=True, max_length=5000)]
+    text: Annotated[str, StringConstraints(strip_whitespace=True)]
     intent_class: IntentClass | None = None
     answer_style: AnswerStyle | None = None
     target_subject: TargetSubject | None = None
@@ -167,7 +169,7 @@ class RunQuery(Contract):
 
 
 class DraftParagraph(Contract):
-    text: Annotated[str, Field(min_length=1, max_length=2500)]
+    text: Annotated[str, Field(min_length=1, max_length=12000)]
     sources: Annotated[list[str], Field(min_length=1, max_length=80)]
 
 

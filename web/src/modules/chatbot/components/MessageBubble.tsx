@@ -249,6 +249,14 @@ export function MessageBubble({ exchange, onOpenExcerpt, onOpenPage }: MessageBu
 
           <div className={styles.assistantActions}>
             {providerLabel && <span className={styles.engineBadge}>{providerLabel}</span>}
+            {(answer.execution?.truncated || answer.execution?.finish_reason === 'length') && (
+              <span
+                className={styles.truncatedBadge}
+                title='Provider stopped at output limit; ask "continue" to get the rest'
+              >
+                Output truncated (model limit)
+              </span>
+            )}
             <button
               type="button"
               className={styles.actionPill}

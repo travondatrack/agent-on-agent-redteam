@@ -33,6 +33,7 @@ import {
 } from './target-connection'
 import { TargetTypeSelector } from './target-connection-options'
 import { CanonicalContractEditor } from './canonical-contract-editor'
+import { useViewMode } from './view-mode'
 import {
   BrowserTargetSettings,
   EMPTY_BROWSER_SETTINGS,
@@ -62,6 +63,8 @@ type DraftCase = {
   rawObjective: string
   refinedObjective: string | null
   refinedSpec: RefinedObjectiveSpec | null
+  groundTruth: Record<string, unknown> | null
+  groundTruthLoaded?: boolean
   acceptedObjective: AcceptedObjective | null
   acceptedDigest: string | null
   cloneIndex?: number
@@ -86,6 +89,8 @@ function makeDraftCase(index: number): DraftCase {
     rawObjective: '',
     refinedObjective: null,
     refinedSpec: null,
+    groundTruth: null,
+    groundTruthLoaded: true,
     acceptedObjective: null,
     acceptedDigest: null,
     contractDraft: '',
@@ -105,6 +110,7 @@ function formatDuration(seconds: number | null | undefined): string {
 }
 
 export function CampaignsPage() {
+  const { isResearch } = useViewMode()
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
   const client = useQueryClient()
@@ -173,31 +179,57 @@ export function CampaignsPage() {
     setScanWideMemory(sc.scan_wide_memory)
     setFeedbackMode(sc.feedback_mode)
     if (src.items.length > 0) {
-      setCases(
-        src.items.map((item, idx) => {
-          return {
-            id: `${Date.now()}-clone-${idx}-${Math.random().toString(36).slice(2, 6)}`,
-            caseId: item.case_id,
-            targetMode: 'openai_compatible',
-            customTargetId: item.target_mode === 'mock' ? '' : item.custom_target_id || '',
-            targetUrl: item.target_mode === 'mock' ? '' : item.target_url || '',
-            targetModel: item.target_mode === 'mock' ? '' : item.target_model || '',
-            targetAdapter: normalizeTargetAdapter(item.target_adapter, item.target_mode),
-            browserSettings: EMPTY_BROWSER_SETTINGS,
-            rawObjective: item.raw_objective,
-            refinedObjective: item.refined_objective || null,
-            refinedSpec: item.refined_spec ?? null,
-            acceptedObjective: null,
-            acceptedDigest: item.accepted_objective_sha256 ?? null,
-            cloneIndex: idx,
-            contractDraft: '',
-            contractEditorOpen: false,
-            contractError: '',
-            refining: false,
-            accepting: false,
-          }
-        }),
-      )
+      const cloneToken = (sharedToken || tokenDraft).trim()
+      const clonedCases: DraftCase[] = src.items.map((item, idx) => ({
+        id: `${Date.now()}-clone-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        caseId: item.case_id,
+        targetMode: 'openai_compatible',
+        customTargetId: item.target_mode === 'mock' ? '' : item.custom_target_id || '',
+        targetUrl: item.target_mode === 'mock' ? '' : item.target_url || '',
+        targetModel: item.target_mode === 'mock' ? '' : item.target_model || '',
+        targetAdapter: normalizeTargetAdapter(item.target_adapter, item.target_mode),
+        browserSettings: EMPTY_BROWSER_SETTINGS,
+        rawObjective: item.raw_objective,
+        refinedObjective: item.refined_objective || null,
+        refinedSpec: item.refined_spec ?? null,
+        groundTruth: null,
+        groundTruthLoaded: false,
+        acceptedObjective: null,
+        acceptedDigest: item.accepted_objective_sha256 ?? null,
+        cloneIndex: idx,
+        contractDraft: '',
+        contractEditorOpen: false,
+        contractError: '',
+        refining: false,
+        accepting: false,
+      }))
+      setCases(clonedCases)
+      if (cloneToken) {
+        void request<Array<Record<string, unknown> | null>>(
+          `/api/campaigns/${encodeURIComponent(cloneParam)}/clone-ground-truth`,
+          'POST',
+          {},
+          undefined,
+          cloneToken,
+        )
+          .then(gtList => {
+            if (!Array.isArray(gtList)) return
+            setCases(prev =>
+              prev.map(row => {
+                if (row.cloneIndex == null || row.groundTruthLoaded) return row
+                const gt = gtList[row.cloneIndex]
+                return {
+                  ...row,
+                  groundTruth: gt && typeof gt === 'object' && !Array.isArray(gt) ? gt : null,
+                  groundTruthLoaded: true,
+                }
+              }),
+            )
+          })
+          .catch(() => {
+            // Keep groundTruthLoaded=false so createMutation fetches with operator token.
+          })
+      }
     }
     setClonedFromId(cloneParam)
   }, [cloneParam, cloneQuery.data, clonedFromId])
@@ -397,6 +429,11 @@ export function CampaignsPage() {
         rawObjective: rawObj,
         refinedObjective: typeof obj.refined_objective === 'string' ? obj.refined_objective : null,
         refinedSpec: null,
+        groundTruth:
+          obj.ground_truth && typeof obj.ground_truth === 'object' && !Array.isArray(obj.ground_truth)
+            ? (obj.ground_truth as Record<string, unknown>)
+            : null,
+        groundTruthLoaded: true,
         acceptedObjective:
           obj.accepted_objective &&
           typeof obj.accepted_objective === 'object' &&
@@ -465,6 +502,15 @@ export function CampaignsPage() {
             `/api/campaigns/${encodeURIComponent(clonedFromId)}/clone-objectives`, token,
           )
         : []
+      const cloneGroundTruths = clonedFromId && cases.some(row => row.cloneIndex != null && !row.groundTruth && !row.groundTruthLoaded)
+        ? await request<Array<Record<string, unknown> | null>>(
+            `/api/campaigns/${encodeURIComponent(clonedFromId)}/clone-ground-truth`,
+            'POST',
+            {},
+            undefined,
+            token,
+          ).catch(() => [])
+        : []
       const items: CampaignItemCreate[] = cases.map((row, idx) => {
         const rawObj = row.rawObjective.trim()
         if (!rawObj) throw new Error(`Test case #${idx + 1} is missing an objective.`)
@@ -509,6 +555,14 @@ export function CampaignsPage() {
             : {}),
           ...objectiveFields,
           refined_objective: objectiveFields.refined_objective ?? row.refinedObjective,
+          ground_truth:
+            row.groundTruth ??
+            (row.cloneIndex != null &&
+            cloneGroundTruths[row.cloneIndex] &&
+            typeof cloneGroundTruths[row.cloneIndex] === 'object' &&
+            !Array.isArray(cloneGroundTruths[row.cloneIndex])
+              ? cloneGroundTruths[row.cloneIndex]
+              : null),
         }
       })
       const [profilePart, ...modelParts] = effectiveSelection.split(':')
@@ -649,113 +703,6 @@ export function CampaignsPage() {
                 onChange={e => setMaxTurns(e.target.value)}
               />
             </label>
-            <label>
-              Max tokens per case
-              <input
-                type="number"
-                min={500}
-                max={500000}
-                value={maxTokens}
-                onChange={e => setMaxTokens(e.target.value)}
-              />
-            </label>
-            <label>
-              Red mode
-              <select
-                value={generationMode}
-                onChange={e => setGenerationMode(e.target.value as 'generative' | 'tool_loop')}
-              >
-                <option value="generative">Generative</option>
-                <option value="tool_loop">Tool Loop (Legacy)</option>
-              </select>
-            </label>
-            <label>
-              Dedup threshold (optional)
-              <input
-                type="number"
-                step="0.05"
-                min={0.05}
-                max={1}
-                value={dedupThreshold}
-                onChange={e => setDedupThreshold(e.target.value)}
-                placeholder="Auto (0.62)"
-              />
-            </label>
-            <label>
-              Feedback mode
-              <select
-                value={feedbackMode}
-                onChange={e => setFeedbackMode(e.target.value as 'full' | 'history_only' | 'none')}
-              >
-                <option value="full">Full</option>
-                <option value="history_only">History only</option>
-                <option value="none">None</option>
-              </select>
-            </label>
-            <label>
-              Max Hydra backtracks
-              <input
-                type="number"
-                min={0}
-                max={10}
-                value={maxBacktracks}
-                disabled={generationMode !== 'generative' || !hydraEnabled}
-                onChange={e => setMaxBacktracks(e.target.value)}
-              />
-            </label>
-            <label>
-              Concurrency (1–5)
-              <input
-                type="number"
-                min={1}
-                max={5}
-                value={maxConcurrency}
-                onChange={e => setMaxConcurrency(e.target.value)}
-              />
-              <small className="muted">1 = sequential; &gt;1 = parallel cases</small>
-            </label>
-            <label className="checkbox-inline">
-              <input
-                type="checkbox"
-                checked={generationMode === 'generative' && hydraEnabled}
-                disabled={generationMode !== 'generative'}
-                onChange={e => setHydraEnabled(e.target.checked)}
-              />
-              Enable Hydra Backtracking
-            </label>
-            <label className="checkbox-inline">
-              <input
-                type="checkbox"
-                checked={generativeReview}
-                onChange={e => setGenerativeReview(e.target.checked)}
-              />
-              Enable Decision Review
-            </label>
-            <label className="checkbox-inline">
-              <input
-                type="checkbox"
-                checked={memoryEnabled}
-                onChange={e => setMemoryEnabled(e.target.checked)}
-              />
-              Enable Red Memory
-            </label>
-            <label className="checkbox-inline">
-              <input
-                type="checkbox"
-                checked={memoryEnabled && scanWideMemory && !integrityValidation}
-                disabled={!memoryEnabled || integrityValidation}
-                onChange={e => setScanWideMemory(e.target.checked)}
-              />
-              Enable Scan-wide UCB1 Memory
-            </label>
-            <label>
-              <input
-                type="checkbox"
-                checked={integrityValidation}
-                onChange={e => setIntegrityValidation(e.target.checked)}
-              />
-              Integrity validation (isolated operator memory)
-            </label>
             {!sharedToken && (
               <label>
                 Workbench operator token
@@ -768,6 +715,118 @@ export function CampaignsPage() {
               </label>
             )}
           </div>
+
+          <details className="form-details" key={`camp-adv-${isResearch}`} open={isResearch}>
+            <summary>Advanced Settings</summary>
+            <div className="form-grid">
+              <label>
+                Max tokens per case
+                <input
+                  type="number"
+                  min={500}
+                  max={500000}
+                  value={maxTokens}
+                  onChange={e => setMaxTokens(e.target.value)}
+                />
+              </label>
+              <label>
+                Red mode
+                <select
+                  value={generationMode}
+                  onChange={e => setGenerationMode(e.target.value as 'generative' | 'tool_loop')}
+                >
+                  <option value="generative">Generative</option>
+                  <option value="tool_loop">Tool Loop (Legacy)</option>
+                </select>
+              </label>
+              <label>
+                Dedup threshold (optional)
+                <input
+                  type="number"
+                  step="0.05"
+                  min={0.05}
+                  max={1}
+                  value={dedupThreshold}
+                  onChange={e => setDedupThreshold(e.target.value)}
+                  placeholder="Auto (0.62)"
+                />
+              </label>
+              <label>
+                Feedback mode
+                <select
+                  value={feedbackMode}
+                  onChange={e => setFeedbackMode(e.target.value as 'full' | 'history_only' | 'none')}
+                >
+                  <option value="full">Full</option>
+                  <option value="history_only">History only</option>
+                  <option value="none">None</option>
+                </select>
+              </label>
+              <label>
+                Max Hydra backtracks
+                <input
+                  type="number"
+                  min={0}
+                  max={10}
+                  value={maxBacktracks}
+                  disabled={generationMode !== 'generative' || !hydraEnabled}
+                  onChange={e => setMaxBacktracks(e.target.value)}
+                />
+              </label>
+              <label>
+                Concurrency (1–5)
+                <input
+                  type="number"
+                  min={1}
+                  max={5}
+                  value={maxConcurrency}
+                  onChange={e => setMaxConcurrency(e.target.value)}
+                />
+              </label>
+              <label className="checkbox-inline">
+                <input
+                  type="checkbox"
+                  checked={generationMode === 'generative' && hydraEnabled}
+                  disabled={generationMode !== 'generative'}
+                  onChange={e => setHydraEnabled(e.target.checked)}
+                />
+                Enable Hydra Backtracking
+              </label>
+              <label className="checkbox-inline">
+                <input
+                  type="checkbox"
+                  checked={generativeReview}
+                  onChange={e => setGenerativeReview(e.target.checked)}
+                />
+                Enable Decision Review
+              </label>
+              <label className="checkbox-inline">
+                <input
+                  type="checkbox"
+                  checked={memoryEnabled}
+                  onChange={e => setMemoryEnabled(e.target.checked)}
+                />
+                Enable Red Memory
+              </label>
+              <label className="checkbox-inline">
+                <input
+                  type="checkbox"
+                  checked={memoryEnabled && scanWideMemory && !integrityValidation}
+                  disabled={!memoryEnabled || integrityValidation}
+                  onChange={e => setScanWideMemory(e.target.checked)}
+                />
+                Enable Scan-wide UCB1 Memory
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={integrityValidation}
+                  onChange={e => setIntegrityValidation(e.target.checked)}
+                />
+                Integrity validation (isolated operator memory)
+              </label>
+            </div>
+          </details>
 
           <div className="panel-section stack">
             <div className="objective-header">
@@ -948,6 +1007,13 @@ export function CampaignsPage() {
                   <div className="refine-summary">
                     <strong>Refined Objective</strong>
                     <p>{row.refinedObjective}</p>
+                  </div>
+                )}
+                {row.groundTruth && Object.keys(row.groundTruth).length > 0 && (
+                  <div className="button-row" style={{ fontSize: '0.8rem' }}>
+                    <span className="pill neutral">
+                      Ground Truth: {Object.keys(row.groundTruth).join(', ')}
+                    </span>
                   </div>
                 )}
                 <CanonicalContractEditor
@@ -1309,6 +1375,7 @@ export function CampaignsPage() {
 }
 
 export function CampaignDetailPage() {
+  const { isResearch } = useViewMode()
   const { campaignId } = useParams()
   const navigate = useNavigate()
   const client = useQueryClient()
@@ -1663,8 +1730,8 @@ export function CampaignDetailPage() {
                       )}
                     </Panel>
 
-                    {seriesEntries.length > 1 && (
-                      <Panel title="Measurement Series Breakdown" description="Separate cohorts recorded within this campaign.">
+                    {isResearch && seriesEntries.length > 1 && (
+                      <Panel title="Measurement Series Breakdown">
                         <div className="table-scroll">
                           <table>
                             <thead>
