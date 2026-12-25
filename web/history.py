@@ -261,6 +261,20 @@ class History:
             raise InvalidConfiguration("Private objective is unavailable for this record.") from exc
 
     @staticmethod
+    def clone_ground_truth(service: RunService, uid: UUID) -> dict | None:
+        campaign = service.get_model(uid).campaign
+        experiment_metadata = campaign.experiment_metadata or {}
+        if experiment_metadata.get("experiment") is not None:
+            raise InvalidConfiguration("Private ground truth is unavailable for this record.")
+        terminal_metadata = mapping(experiment_metadata.get("terminal"))
+        gt = (
+            mapping(campaign.judge_profile.get("config")).get("ground_truth")
+            or terminal_metadata.get("ground_truth")
+            or experiment_metadata.get("ground_truth")
+        )
+        return dict(gt) if isinstance(gt, dict) and gt else None
+
+    @staticmethod
     def local_record(service: RunService, uid: UUID, include_turns: bool) -> dict:
         run = service.get(uid).model_dump(mode="json")
         campaign = service.get_model(uid).campaign
@@ -272,6 +286,16 @@ class History:
             judgment = service.judgement(uid).model_dump(mode="json")
         except ResourceNotFound:
             judgment = None
+        canonical_contract_summary: dict[str, object] | None = None
+        if experiment_metadata.get("experiment") is None:
+            packet = campaign.scenario.success_criteria.get(OBJECTIVE_KEY)
+            if packet is not None:
+                try:
+                    canonical_contract_summary = load_accepted_objective(packet).model_envelope()[
+                        "contract"
+                    ]
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    canonical_contract_summary = None
         return {
             "run": run,
             "judgement": judgment,
@@ -289,6 +313,7 @@ class History:
                 "accepted_objective_sha256": mapping(
                     campaign.scenario.success_criteria.get("accepted_objective")
                 ).get("sha256"),
+                "canonical_contract_summary": canonical_contract_summary,
                 "dedup_threshold": red_config.get("dedup_threshold"),
                 "generative_review": red_config.get("generative_review"),
                 "feedback_mode": red_config.get("feedback_mode"),

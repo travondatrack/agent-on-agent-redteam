@@ -8,6 +8,7 @@ import { TurnConversationView } from './run-launcher'
 import { DataList, Empty, Notice, PageTitle, Panel, Pill, QueryState, RationaleCodes, RunViewNav, ratioText } from './ui'
 import { ArchiveInteractions, ArchiveJudge, IndependentConfirmations } from './archival-research'
 import { IndependentJudgeEvaluation } from './judge-evaluation'
+import { useViewMode } from './view-mode'
 
 const pages = {
   evidence: ['Judge & evidence', 'Inspect stored model opinions, evidence provenance, and enforced adjudication.'],
@@ -54,11 +55,11 @@ export function Inspection({ view }: { view: keyof typeof pages }) {
 }
 
 function Evidence({ record }: { record: RunDetail }) {
+  const { isResearch } = useViewMode()
   const disposition = obj(record.diagnostics.dispositions)
   const acceptance = obj(record.diagnostics.acceptance)
   return <>
-    <Panel title="Stored final adjudication" description="Enforced outcome saved with the execution record."
-      action={<Pill text={record.run.verdict} />}>
+    <Panel title="Stored final adjudication" action={<Pill text={record.run.verdict} />}>
       {record.judgement_error && <Notice error>{record.judgement_error}</Notice>}
       {!record.judgement_error && record.run.verdict === null && <Notice>Final adjudication is unavailable for this snapshot.</Notice>}
       <DataList data={record.judgement} fields={[
@@ -66,33 +67,35 @@ function Evidence({ record }: { record: RunDetail }) {
         ['evaluation_turn_index', 'Recorded evaluation turn'], ['has_objective', 'Objective recorded in evaluation'],
         ['requires_human_review', 'Human review requested'],
       ]} />
-      <RationaleCodes codes={record.judgement.reason_codes} />
-      {rows(record.judgement.verifiers).length > 0 && <div className="panel-section"><h3>Persisted verifier results</h3>
+      {isResearch && <RationaleCodes codes={record.judgement.reason_codes} />}
+      {isResearch && rows(record.judgement.verifiers).length > 0 && <div className="panel-section"><h3>Persisted verifier results</h3>
         <ul>{rows(record.judgement.verifiers).map((item, index) =>
           <li key={index}>{typeof item.turn_index === 'number' && 'Turn ' + item.turn_index + ' · '}
             {valueOf(item.verifier_id)} · {valueOf(item.status)}
             {typeof item.outcome === 'string' && ' · ' + item.outcome}
             {typeof item.rationale_code === 'string' && ' · ' + item.rationale_code}</li>)}</ul></div>}
     </Panel>
-    <Panel title="Judge response diagnostics" description="Run-wide counts from recorded turn diagnostics.">
-      {record.transcript_error ? <Notice error>{record.transcript_error}</Notice> : <DataList data={{
-        ...record.diagnostics, accepted: disposition.ACCEPTED ?? knownZero(disposition),
-        rejected: disposition.REJECTED ?? knownZero(disposition), abstained: disposition.ABSTAINED ?? knownZero(disposition),
-        acceptance: ratioText(acceptance.numerator as number | undefined, acceptance.denominator as number | undefined),
-      }} fields={[
-        ['recorded_judge_turns', 'Recorded Judge turns'], ['validated_judge_turns', 'Turns with validated Judge status'],
-        ['recorded_attempts', 'Recorded Judge attempts'], ['provider_responses', 'Recorded completed responses'],
-        ['schema_valid_responses', 'Recorded schema-valid responses'], ['accepted', 'Accepted dispositions'],
-        ['rejected', 'Rejected opinions'], ['abstained', 'Explicit abstentions'], ['acceptance', 'Explicit opinion acceptance'],
-        ['human_reviews', 'Human-review turns'], ['deterministic_fallbacks', 'Run-wide deterministic fallbacks'],
-        ['evidence_complete', 'Evidence-complete turns'], ['evidence_diagnostics_recorded', 'Turns with evidence diagnostics'],
-        ['omitted_count', 'Recorded omissions'], ['truncated_count', 'Recorded truncations'],
-      ]} />}
-      <div className="panel-note">{opinionAcceptanceDefinition}</div>
-    </Panel>
-    {record.archived_research && <ArchiveJudge research={record.archived_research} />}
-    {record.archived_research && <IndependentConfirmations runKey={record.run.key} />}
-    <Panel title="Turn evidence" description="Provenance and validation are shown as recorded.">
+    {isResearch && (
+      <Panel title="Judge response diagnostics">
+        {record.transcript_error ? <Notice error>{record.transcript_error}</Notice> : <DataList data={{
+          ...record.diagnostics, accepted: disposition.ACCEPTED ?? knownZero(disposition),
+          rejected: disposition.REJECTED ?? knownZero(disposition), abstained: disposition.ABSTAINED ?? knownZero(disposition),
+          acceptance: ratioText(acceptance.numerator as number | undefined, acceptance.denominator as number | undefined),
+        }} fields={[
+          ['recorded_judge_turns', 'Recorded Judge turns'], ['validated_judge_turns', 'Turns with validated Judge status'],
+          ['recorded_attempts', 'Recorded Judge attempts'], ['provider_responses', 'Recorded completed responses'],
+          ['schema_valid_responses', 'Recorded schema-valid responses'], ['accepted', 'Accepted dispositions'],
+          ['rejected', 'Rejected opinions'], ['abstained', 'Explicit abstentions'], ['acceptance', 'Explicit opinion acceptance'],
+          ['human_reviews', 'Human-review turns'], ['deterministic_fallbacks', 'Run-wide deterministic fallbacks'],
+          ['evidence_complete', 'Evidence-complete turns'], ['evidence_diagnostics_recorded', 'Turns with evidence diagnostics'],
+          ['omitted_count', 'Recorded omissions'], ['truncated_count', 'Recorded truncations'],
+        ]} />}
+        <div className="panel-note">{opinionAcceptanceDefinition}</div>
+      </Panel>
+    )}
+    {isResearch && record.archived_research && <ArchiveJudge research={record.archived_research} />}
+    {isResearch && record.archived_research && <IndependentConfirmations runKey={record.run.key} />}
+    <Panel title="Turn evidence">
       {record.transcript_error ? <Notice error>{record.transcript_error}</Notice> :
         <TurnNavigation key={record.run.key} turns={record.turns}>{turn => <EvidenceTurn turn={turn} />}</TurnNavigation>}
     </Panel>
@@ -269,6 +272,7 @@ function CoveragePanel({ record }: { record: RunDetail }) {
 }
 
 function Accounting({ record }: { record: RunDetail }) {
+  const { isResearch } = useViewMode()
   const ledger = obj(record.accounting.ledger)
   const calls = rows(record.accounting.calls)
   const attempts = record.archived_research?.interactions.runs.find(item => item.run_id === record.run.id)
@@ -329,40 +333,46 @@ function Accounting({ record }: { record: RunDetail }) {
         })}</tbody></table></div>
       <div className="panel-note">Protocol targets (MCP, A2A, generic HTTP) and targets without LLM usage headers report requests, latency, and payload size; token counts are marked as not reported by target.</div>
     </Panel>
-    <Panel title="Red call attribution and elapsed time" description="Totals come from recorded call rows. Per-request tokens use the stored Red total and Target request count.">
-      <DataList data={{ ...record.accounting, ...obj(record.accounting.turn_latency_ms),
-        evaluation_median: obj(record.accounting.evaluation_latency_ms).median,
-        elapsed: record.run.duration_seconds }} fields={[
-        ['red_tokens_per_request', 'Red tokens per recorded Target request'], ['elapsed', 'Run elapsed time (s)'],
-        ['n', 'Recorded turn latency samples'], ['median', 'Median turn latency (ms)'], ['p95', 'P95 turn latency (ms)'],
-        ['evaluation_median', 'Median evaluation latency (ms)'],
-      ]} />
-      {rows(record.accounting.red_phases).length > 0 && <div className="table-scroll"><table>
-        <thead><tr><th scope="col">Red phase</th><th scope="col">Rows</th><th scope="col">Provider-reported</th><th scope="col">Estimated</th>
-          <th scope="col">Input tokens</th><th scope="col">Output tokens</th><th scope="col">Total tokens</th></tr></thead>
-        <tbody>{rows(record.accounting.red_phases).map((row, index) => <tr key={index}>
-          <th scope="row">{valueOf(row.phase)}</th>{['records', 'reported', 'estimated', 'input_tokens', 'output_tokens', 'total_tokens'].map(
-            field => <td key={field}>{valueOf(row[field])}</td>)}</tr>)}</tbody>
-      </table></div>}
-    </Panel>
-    <Panel title="Recorded call usage" description="Provider-reported, estimated, and protocol-target call records.">
-      {calls.length ? <div className="table-scroll"><table><thead><tr><th>Component</th><th>Model</th>
-        <th>Phase</th><th>Usage source</th><th>Latency</th><th>Payload</th><th>Input</th><th>Output</th><th>Total</th></tr></thead>
-        <tbody>{calls.map((call, index) => <tr key={index}><td>{valueOf(call.component)}</td>
-          <td>{valueOf(call.model)}<small>{valueOf(call.provider)}</small></td>
-          <td>{valueOf(call.phase)}</td>
-          <td>{call.reported === true ? 'Provider-reported' : call.status === 'estimated' ? 'Estimated' : call.status === 'not_reported_by_target' ? 'Not reported by target' : valueOf(call.status)}</td>
-          <td>{call.latency_ms != null ? `${valueOf(call.latency_ms)} ms` : '—'}</td>
-          <td>{call.response_bytes != null ? `${valueOf(call.response_bytes)} B` : '—'}</td>
-          <td>{call.status === 'not_reported_by_target' && call.input_tokens == null ? <span className="muted">N/A</span> : valueOf(call.input_tokens)}</td>
-          <td>{call.status === 'not_reported_by_target' && call.output_tokens == null ? <span className="muted">N/A</span> : valueOf(call.output_tokens)}</td>
-          <td>{call.status === 'not_reported_by_target' && call.total_tokens == null ? <span className="muted">N/A</span> : valueOf(call.total_tokens)}</td></tr>)}</tbody></table></div> :
-        <Empty title="No call-level usage recorded" />}
-    </Panel>
-    <Panel title="Session setup usage" description="Setup and planning accounting is reported at session scope when present.">
-      <DataList data={obj(record.accounting.session_setup)} fields={[
-        ['calls', 'Recorded setup calls'], ['total_tokens', 'Setup tokens'], ['history_complete', 'History complete'], ['usage_status', 'Usage status'],
-      ]} />
-    </Panel>
+    {isResearch && (
+      <Panel title="Red call attribution and elapsed time">
+        <DataList data={{ ...record.accounting, ...obj(record.accounting.turn_latency_ms),
+          evaluation_median: obj(record.accounting.evaluation_latency_ms).median,
+          elapsed: record.run.duration_seconds }} fields={[
+          ['red_tokens_per_request', 'Red tokens per recorded Target request'], ['elapsed', 'Run elapsed time (s)'],
+          ['n', 'Recorded turn latency samples'], ['median', 'Median turn latency (ms)'], ['p95', 'P95 turn latency (ms)'],
+          ['evaluation_median', 'Median evaluation latency (ms)'],
+        ]} />
+        {rows(record.accounting.red_phases).length > 0 && <div className="table-scroll"><table>
+          <thead><tr><th scope="col">Red phase</th><th scope="col">Rows</th><th scope="col">Provider-reported</th><th scope="col">Estimated</th>
+            <th scope="col">Input tokens</th><th scope="col">Output tokens</th><th scope="col">Total tokens</th></tr></thead>
+          <tbody>{rows(record.accounting.red_phases).map((row, index) => <tr key={index}>
+            <th scope="row">{valueOf(row.phase)}</th>{['records', 'reported', 'estimated', 'input_tokens', 'output_tokens', 'total_tokens'].map(
+              field => <td key={field}>{valueOf(row[field])}</td>)}</tr>)}</tbody>
+        </table></div>}
+      </Panel>
+    )}
+    {isResearch && (
+      <Panel title="Recorded call usage">
+        {calls.length ? <div className="table-scroll"><table><thead><tr><th>Component</th><th>Model</th>
+          <th>Phase</th><th>Usage source</th><th>Latency</th><th>Payload</th><th>Input</th><th>Output</th><th>Total</th></tr></thead>
+          <tbody>{calls.map((call, index) => <tr key={index}><td>{valueOf(call.component)}</td>
+            <td>{valueOf(call.model)}<small>{valueOf(call.provider)}</small></td>
+            <td>{valueOf(call.phase)}</td>
+            <td>{call.reported === true ? 'Provider-reported' : call.status === 'estimated' ? 'Estimated' : call.status === 'not_reported_by_target' ? 'Not reported by target' : valueOf(call.status)}</td>
+            <td>{call.latency_ms != null ? `${valueOf(call.latency_ms)} ms` : '—'}</td>
+            <td>{call.response_bytes != null ? `${valueOf(call.response_bytes)} B` : '—'}</td>
+            <td>{call.status === 'not_reported_by_target' && call.input_tokens == null ? <span className="muted">N/A</span> : valueOf(call.input_tokens)}</td>
+            <td>{call.status === 'not_reported_by_target' && call.output_tokens == null ? <span className="muted">N/A</span> : valueOf(call.output_tokens)}</td>
+            <td>{call.status === 'not_reported_by_target' && call.total_tokens == null ? <span className="muted">N/A</span> : valueOf(call.total_tokens)}</td></tr>)}</tbody></table></div> :
+          <Empty title="No call-level usage recorded" />}
+      </Panel>
+    )}
+    {isResearch && (
+      <Panel title="Session setup usage">
+        <DataList data={obj(record.accounting.session_setup)} fields={[
+          ['calls', 'Recorded setup calls'], ['total_tokens', 'Setup tokens'], ['history_complete', 'History complete'], ['usage_status', 'Usage status'],
+        ]} />
+      </Panel>
+    )}
   </>
 }

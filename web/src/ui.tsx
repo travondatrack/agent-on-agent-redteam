@@ -4,15 +4,15 @@ import { AlertCircle, ChevronLeft, FileQuestion, Loader2, Search } from 'lucide-
 import { Link } from 'react-router-dom'
 import { label, valueOf, type Data, type Run } from './api'
 
-export function PageTitle({ title, description, actions }: { title: string; description: string; actions?: ReactNode }) {
-  return <header className="page-title"><div><h1>{title}</h1><p>{description}</p></div>{actions}</header>
+export function PageTitle({ title, actions }: { title: string; description?: string; actions?: ReactNode }) {
+  return <header className="page-title"><div><h1>{title}</h1></div>{actions}</header>
 }
 
-export function Panel({ title, description, action, children, className = '' }: {
+export function Panel({ title, action, children, className = '' }: {
   title: string; description?: string; action?: ReactNode; children: ReactNode; className?: string
 }) {
   return <section className={'panel ' + className}><header className="panel-header">
-    <div><h2>{title}</h2>{description && <p>{description}</p>}</div>{action}</header>{children}</section>
+    <div><h2>{title}</h2></div>{action}</header>{children}</section>
 }
 
 export function Notice({ children, error = false }: { children: ReactNode; error?: boolean }) {

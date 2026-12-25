@@ -600,6 +600,18 @@
   font-weight: 600;
 }
 
+.truncatedBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--alert) 35%, var(--line));
+  background: var(--alert-bg);
+  color: var(--alert);
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
 .actionPill {
   display: inline-flex;
   align-items: center;

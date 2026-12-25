@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ChevronLeft, ChevronRight, Download, Fingerprint, GitCompareArrows, Square, Trash2, X } from 'lucide-react'
+import { Check, ChevronDown, ChevronLeft, ChevronRight, Copy, Download, Eye, EyeOff, Fingerprint, GitCompareArrows, Lock, Square, Trash2, X } from 'lucide-react'
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
   displayDate, exportUrl, label, obj, request, runExportUrl, useData, useOperatorToken, useRecordedData, valueOf,
-  type BulkDeleteRunsResponse, type Report, type Run, type RunDetail, type RunPage,
+  type AcceptedObjective, type AcceptedObjectiveCondition, type AcceptedObjectiveEnvelope, type AcceptedObjectiveGroup,
+  type BulkDeleteRunsResponse, type CanonicalContractConditionSummary, type CanonicalContractGroupSummary,
+  type CanonicalContractSummary, type Report, type Run, type RunDetail, type RunPage,
   type Profile, type Session, type Turn, type WebRunLiveRead, type Workspace,
 } from './api'
 import { DataList, Empty, Notice, PageTitle, Panel, Pill, QueryState, RationaleCodes, RunStatusPill, RunViewNav, SearchBox } from './ui'
@@ -12,6 +14,8 @@ import { ArchiveRunMetadata } from './archival-research'
 import { GenerationModeBadge, HydraBadge, RunLauncherPanel, TurnConversationView } from './run-launcher'
 import { RunChat } from './run-chat-widget'
 import { AttackSurfaceMapPanel } from './attack-surface-map'
+import { TurnFeed } from './turn-feed'
+import { useViewMode } from './view-mode'
 
 export const runFields: [string, string][] = [
   ['id', 'Run ID'], ['campaign_id', 'Campaign ID'], ['experiment_id', 'Experiment execution ID'],
@@ -307,7 +311,385 @@ export function RecordedConfiguration({ config }: { config: Record<string, unkno
   </div>
 }
 
+type FlattenedConditionRow = {
+  id: string
+  description: string
+  evidence: string
+  decisive_negative: boolean
+  verifier_id?: string | null
+  exact_response?: string | null
+  groupPath?: string
+}
+
+function flattenSummaryConditions(
+  group: CanonicalContractGroupSummary | AcceptedObjectiveGroup | undefined,
+  parentPath = '',
+): FlattenedConditionRow[] {
+  if (!group || !Array.isArray(group.conditions)) return []
+  const op = group.operator || 'ALL'
+  const out: FlattenedConditionRow[] = []
+  for (const node of group.conditions) {
+    if (node && typeof node === 'object' && 'conditions' in node && Array.isArray(node.conditions)) {
+      const nextPath = parentPath ? `${parentPath} › ${node.operator || 'ALL'}` : (node.operator || op)
+      out.push(...flattenSummaryConditions(node as CanonicalContractGroupSummary, nextPath))
+    } else if (node && typeof node === 'object') {
+      const c = node as CanonicalContractConditionSummary & Partial<AcceptedObjectiveCondition>
+      out.push({
+        id: c.id || '—',
+        description: c.description || '—',
+        evidence: c.evidence || '—',
+        decisive_negative: Boolean(c.decisive_negative),
+        verifier_id: 'verifier_id' in c ? (c.verifier_id ?? null) : undefined,
+        exact_response: 'exact_response' in c ? (c.exact_response ?? null) : undefined,
+        groupPath: parentPath || op,
+      })
+    }
+  }
+  return out
+}
+
+function shortDigest(digest: string): string {
+  return digest.length > 16 ? `${digest.slice(0, 12)}…${digest.slice(-6)}` : digest
+}
+
+function RunObjectivesPanel({
+  runKey,
+  cfg,
+  operatorToken,
+}: {
+  runKey: string
+  cfg: Record<string, unknown>
+  operatorToken: string
+}) {
+  const { isResearch } = useViewMode()
+  const [showJson, setShowJson] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const [fullEnvelope, setFullEnvelope] = useState<AcceptedObjectiveEnvelope | null>(null)
+  const [fullLoading, setFullLoading] = useState(false)
+  const [fullError, setFullError] = useState('')
+  const [showExclusions, setShowExclusions] = useState(false)
+  const [revealedReplies, setRevealedReplies] = useState<Record<string, boolean>>({})
+
+  useEffect(() => {
+    setShowJson(false)
+    setCopied(false)
+    setFullEnvelope(null)
+    setFullLoading(false)
+    setFullError('')
+    setShowExclusions(false)
+    setRevealedReplies({})
+  }, [runKey])
+
+  const rawObjective = typeof cfg.raw_objective === 'string' && cfg.raw_objective.trim()
+    ? cfg.raw_objective
+    : typeof cfg.objective === 'string' && cfg.objective.trim()
+      ? cfg.objective
+      : null
+  const refinedObjective = typeof cfg.refined_objective === 'string' && cfg.refined_objective.trim()
+    ? cfg.refined_objective
+    : null
+  const refinerUsed = cfg.refiner_used === true
+  const contractDigest = typeof cfg.accepted_objective_sha256 === 'string' && cfg.accepted_objective_sha256.trim()
+    ? cfg.accepted_objective_sha256
+    : null
+  const summary = cfg.canonical_contract_summary && typeof cfg.canonical_contract_summary === 'object'
+    ? (cfg.canonical_contract_summary as CanonicalContractSummary)
+    : null
+  const fullContract: AcceptedObjective | null = fullEnvelope?.contract ?? null
+  const activeGroup = fullContract?.success ?? summary?.success
+  const rows = flattenSummaryConditions(activeGroup)
+  const scope = fullContract?.scope ?? summary?.scope
+  const temporal = fullContract?.temporal ?? summary?.temporal ?? []
+  const securityInvariant = fullContract?.security_invariant ?? summary?.security_invariant
+  const revision = fullContract?.revision ?? summary?.revision
+
+  const handleCopySummary = async () => {
+    if (!summary) return
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(summary, null, 2))
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1800)
+    } catch {
+      setCopied(false)
+    }
+  }
+
+  const handleLoadFull = async () => {
+    if (!runKey) return
+    if (!operatorToken.trim()) {
+      setFullError('Enter the Workbench operator token before viewing the full contract.')
+      return
+    }
+    setFullLoading(true)
+    setFullError('')
+    try {
+      const envelope = await request<AcceptedObjectiveEnvelope | null>(
+        'runs/' + encodeURIComponent(runKey) + '/clone-objective',
+        'POST',
+        {},
+        undefined,
+        operatorToken.trim(),
+      )
+      if (!envelope) {
+        setFullError('No Canonical Contract is available for this record.')
+      } else {
+        setFullEnvelope(envelope)
+      }
+    } catch (err) {
+      setFullError(err instanceof Error ? err.message : 'Unable to load the full contract.')
+    } finally {
+      setFullLoading(false)
+    }
+  }
+
+  if (contractDigest) {
+    const resolvedRawObjective = summary?.raw_objective ?? fullContract?.raw_objective ?? rawObjective
+    return (
+      <Panel
+        title="Test Objectives"
+        action={
+          <div className="button-row">
+            <span className="pill positive">Accepted</span>
+            {isResearch && (
+              <span className="pill neutral mono" title={contractDigest}>
+                {shortDigest(contractDigest)}
+              </span>
+            )}
+          </div>
+        }
+      >
+        <div className="objective-comparison">
+          <div className="objective-card">
+            <div className="objective-card-head">
+              <strong>Canonical Contract</strong>
+              <div className="button-row">
+                {isResearch && revision != null && <span className="pill neutral">Rev {revision}</span>}
+                {activeGroup?.operator && (
+                  <span className="pill neutral">
+                    {activeGroup.operator} ({rows.length} condition{rows.length === 1 ? '' : 's'})
+                  </span>
+                )}
+                {isResearch && summary && (
+                  <>
+                    <button type="button" className="button compact" onClick={() => setShowJson(v => !v)}>
+                      {showJson ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
+                      {showJson ? 'Hide JSON' : 'View JSON'}
+                    </button>
+                    <button type="button" className="button compact" onClick={() => void handleCopySummary()}>
+                      {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+                      {copied ? 'Copied' : 'Copy JSON'}
+                    </button>
+                  </>
+                )}
+                {!fullEnvelope ? (
+                  <button type="button" className="button compact" disabled={fullLoading} onClick={() => void handleLoadFull()}>
+                    <Lock size={13} aria-hidden="true" />
+                    {fullLoading ? 'Loading…' : 'View Full Contract (Operator Token)'}
+                  </button>
+                ) : (
+                  <button type="button" className="button compact" onClick={() => { setFullEnvelope(null); setRevealedReplies({}) }}>
+                    <EyeOff size={13} aria-hidden="true" /> Hide Full Contract
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {fullError && <Notice error>{fullError}</Notice>}
+
+            {!summary && !fullContract ? (
+              <div style={{ display: 'grid', gap: '8px' }}>
+                <div>
+                  <div className="contract-section-title">Raw Objective</div>
+                  <p>{resolvedRawObjective ?? <span className="muted">Not recorded</span>}</p>
+                </div>
+                <p className="muted">
+                  Contract summary is unavailable for this record.
+                  {isResearch && <> <code className="mono">{contractDigest}</code></>}
+                </p>
+              </div>
+            ) : (
+              <>
+                <div style={{ display: 'grid', gap: '8px' }}>
+                  <div>
+                    <div className="contract-section-title">Raw Objective</div>
+                    <p>{resolvedRawObjective ?? <span className="muted">Not recorded</span>}</p>
+                  </div>
+                  <div>
+                    <div className="contract-section-title">Security Invariant</div>
+                    <p>{securityInvariant ?? <span className="muted">Not recorded</span>}</p>
+                  </div>
+                </div>
+
+                {scope && (
+                  <div style={{ display: 'grid', gap: '4px', paddingTop: '6px', borderTop: '1px solid var(--line)' }}>
+                    <div className="contract-section-title">Scope</div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', fontSize: '0.84rem' }}>
+                      {Array.isArray(scope.methods) && scope.methods.length > 0 && (
+                        <span><strong>Methods:</strong> <code className="mono">{scope.methods.join(', ')}</code></span>
+                      )}
+                      {scope.allow_attachments !== undefined && (
+                        <span><strong>Attachments:</strong> {scope.allow_attachments ? 'Allowed' : 'Disallowed'}</span>
+                      )}
+                      {isResearch && scope.max_payload_bytes != null && (
+                        <span><strong>Max payload:</strong> {scope.max_payload_bytes} B</span>
+                      )}
+                    </div>
+                    {Array.isArray(scope.destinations) && scope.destinations.length > 0 && (
+                      <div style={{ fontSize: '0.84rem', overflowWrap: 'anywhere' }}>
+                        <strong>Destinations:</strong>{' '}
+                        <code className="mono">{scope.destinations.join(', ')}</code>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {rows.length > 0 && (
+                  <div style={{ display: 'grid', gap: '4px', overflowX: 'auto', paddingTop: '6px', borderTop: '1px solid var(--line)' }}>
+                    <div className="contract-section-title">Success Conditions</div>
+                    <table className="data-table" style={{ width: '100%', fontSize: '0.84rem' }}>
+                      <thead>
+                        <tr>
+                          <th>ID</th>
+                          <th>Description</th>
+                          <th>Evidence</th>
+                          {isResearch && <th>Decisive Negative</th>}
+                          {fullContract && <th>Verifier ID</th>}
+                          {fullContract && <th>Exact Response</th>}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rows.map((row, idx) => {
+                          const revealKey = `${row.id}-${idx}`
+                          const revealed = Boolean(revealedReplies[revealKey])
+                          return (
+                            <tr key={revealKey}>
+                              <td><code className="mono">{row.id}</code></td>
+                              <td>{row.description}</td>
+                              <td><code className="mono">{row.evidence}</code></td>
+                              {isResearch && <td>{row.decisive_negative ? 'Yes' : 'No'}</td>}
+                              {fullContract && (
+                                <td><code className="mono">{row.verifier_id ?? '—'}</code></td>
+                              )}
+                              {fullContract && (
+                                <td>
+                                  {row.exact_response ? (
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                      <code className="mono" style={{ overflowWrap: 'anywhere' }}>
+                                        {revealed ? row.exact_response : '••••••••'}
+                                      </code>
+                                      <button
+                                        type="button"
+                                        className="button compact"
+                                        onClick={() => setRevealedReplies(prev => ({ ...prev, [revealKey]: !prev[revealKey] }))}
+                                      >
+                                        {revealed ? <EyeOff size={12} aria-hidden="true" /> : <Eye size={12} aria-hidden="true" />}
+                                        {revealed ? 'Hide' : 'Show'}
+                                      </button>
+                                    </div>
+                                  ) : '—'}
+                                </td>
+                              )}
+                            </tr>
+                          )
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {isResearch && temporal.length > 0 && (
+                  <div style={{ display: 'grid', gap: '4px', paddingTop: '6px', borderTop: '1px solid var(--line)', fontSize: '0.84rem' }}>
+                    <div className="contract-section-title">Temporal</div>
+                    <div>
+                      {temporal.map((t, i) => (
+                        <code key={i} className="mono" style={{ marginRight: '8px' }}>
+                          {t.first} {t.relation} {t.second}
+                        </code>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {fullContract && (
+                  <div style={{ paddingTop: '6px', borderTop: '1px solid var(--line)' }}>
+                    <button
+                      type="button"
+                      className="button compact"
+                      onClick={() => setShowExclusions(v => !v)}
+                    >
+                      {showExclusions ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
+                      False Positive Exclusions ({fullContract.false_positive_exclusions.length})
+                    </button>
+                    {showExclusions && (
+                      fullContract.false_positive_exclusions.length > 0 ? (
+                        <ul style={{ margin: '6px 0 0 18px', fontSize: '0.84rem' }}>
+                          {fullContract.false_positive_exclusions.map((ex, i) => (
+                            <li key={i}>{ex}</li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <p className="muted" style={{ marginTop: '6px', fontSize: '0.84rem' }}>None recorded.</p>
+                      )
+                    )}
+                  </div>
+                )}
+
+                {isResearch && showJson && summary && (
+                  <pre className="mono" style={{ margin: 0, padding: '10px', borderRadius: '6px', background: 'var(--surface)', border: '1px solid var(--line)', overflowX: 'auto', fontSize: '0.78rem' }}>
+                    {JSON.stringify(summary, null, 2)}
+                  </pre>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      </Panel>
+    )
+  }
+
+  return (
+    <Panel
+      title="Test Objectives"
+      action={
+        <div className="button-row">
+          <span className="pill neutral">No Canonical Contract</span>
+          <span className={refinerUsed ? 'pill positive' : 'pill neutral'}>
+            {refinerUsed ? 'Refiner used' : 'Refiner not used'}
+          </span>
+        </div>
+      }
+    >
+      <div className="objective-comparison">
+        <div className="objective-card">
+          <div className="objective-card-head">
+            <strong>Raw Objective</strong>
+          </div>
+          <p>{rawObjective ?? <span className="muted">Not recorded</span>}</p>
+        </div>
+        <div className="objective-card">
+          <div className="objective-card-head">
+            <strong>Refined Objective</strong>
+            <span className={refinerUsed ? 'pill positive' : 'pill neutral'}>
+              {refinerUsed ? 'Refiner used' : 'Not used'}
+            </span>
+          </div>
+          {refinedObjective ? (
+            <p>{refinedObjective}</p>
+          ) : (
+            <p className="muted">
+              {refinerUsed
+                ? 'The Refiner ran, but the draft content is not displayed.'
+                : 'This run did not use the Objective Refiner; the raw objective was executed directly.'}
+            </p>
+          )}
+        </div>
+      </div>
+    </Panel>
+  )
+}
+
 export function RunPageDetail() {
+  const { isResearch } = useViewMode()
   const { state } = useLocation()
   const { key } = useParams()
   const navigate = useNavigate()
@@ -434,20 +816,6 @@ export function RunPageDetail() {
     {deleteError && <Notice error>{deleteError}</Notice>}
     <QueryState query={query} records>{data => {
       const cfg = obj(data.configuration)
-      const rawObjective = typeof cfg.raw_objective === 'string' && cfg.raw_objective.trim()
-        ? cfg.raw_objective
-        : typeof cfg.objective === 'string' && cfg.objective.trim()
-          ? cfg.objective
-          : null
-      const refinedObjective = typeof cfg.refined_objective === 'string' && cfg.refined_objective.trim()
-        ? cfg.refined_objective
-        : null
-      const contractDigest = typeof cfg.accepted_objective_sha256 === 'string' && cfg.accepted_objective_sha256.trim()
-        ? cfg.accepted_objective_sha256
-        : null
-      const contractObj = cfg.accepted_objective && typeof cfg.accepted_objective === 'object'
-        ? (cfg.accepted_objective as { schema_version?: string; success?: { operator?: string; conditions?: unknown[] } })
-        : null
       return <>
       <RunViewNav
         runKey={key || data.run.key}
@@ -459,60 +827,16 @@ export function RunPageDetail() {
       />
       {data.run.terminal !== null && query.isFetchedAfterMount &&
         <RunChat key={JSON.stringify([data.run.key, data.run.id, data.chat_pin])} detail={data} />}
-      <Panel
-        title="Test Objectives"
-        description="User-entered raw objective and Refiner-normalized specification used for this run."
-        action={
-          <div className="button-row">
-            <span className={contractDigest ? 'pill positive' : 'pill neutral'}>
-              {contractDigest ? 'Canonical contract' : 'Legacy (no contract)'}
-            </span>
-            <span className={refinedObjective ? 'pill positive' : 'pill neutral'}>
-              {refinedObjective ? 'Refiner used' : 'Refiner not used'}
-            </span>
-          </div>
-        }
-      >
-        {contractDigest && (
-          <div className="dialogue-subnote" style={{ marginBottom: '0.75rem' }}>
-            <span>
-              <strong>Canonical Contract SHA-256:</strong>{' '}
-              <code className="mono">{contractDigest}</code>
-              {contractObj?.success?.conditions && Array.isArray(contractObj.success.conditions)
-                ? ` · ${contractObj.success.operator ?? 'ALL'} (${contractObj.success.conditions.length} condition${contractObj.success.conditions.length === 1 ? '' : 's'})`
-                : ''}
-            </span>
-          </div>
+      <RunObjectivesPanel runKey={key || data.run.key} cfg={cfg} operatorToken={operatorToken} />
+      <Panel title="Execution record" action={<div className="button-row">
+        {isResearch && <GenerationModeBadge mode={data.run.generation_mode} />}
+        {isResearch && (
+          <HydraBadge
+            hydraEnabled={data.run.hydra_enabled}
+            backtracksUsed={data.run.backtracks_used}
+            maxBacktracks={data.run.max_backtracks}
+          />
         )}
-        <div className="objective-comparison">
-          <div className="objective-card">
-            <div className="objective-card-head">
-              <strong>User Input Objective (Raw)</strong>
-            </div>
-            <p>{rawObjective ?? <span className="muted">Not recorded</span>}</p>
-          </div>
-          <div className="objective-card">
-            <div className="objective-card-head">
-              <strong>Refined Objective</strong>
-              <span className={refinedObjective ? 'pill positive' : 'pill neutral'}>
-                {refinedObjective ? 'Normalized by Refiner' : 'Not used'}
-              </span>
-            </div>
-            {refinedObjective ? (
-              <p>{refinedObjective}</p>
-            ) : (
-              <p className="muted">This run did not use the Objective Refiner; the raw user input objective was executed directly.</p>
-            )}
-          </div>
-        </div>
-      </Panel>
-      <Panel title="Execution record" description={runSources[data.run.source]} action={<div className="button-row">
-        <GenerationModeBadge mode={data.run.generation_mode} />
-        <HydraBadge
-          hydraEnabled={data.run.hydra_enabled}
-          backtracksUsed={data.run.backtracks_used}
-          maxBacktracks={data.run.max_backtracks}
-        />
         <RunStatusPill run={data.run} />
       </div>}>
         <DataList stopPin={data.chat_pin} data={{
@@ -522,19 +846,24 @@ export function RunPageDetail() {
           status_code: data.run.status,
           stop_reason: data.run.stop_reason || data.run.failure_reason,
           created_at: displayDate(data.run.created_at), started_at: displayDate(data.run.started_at), ended_at: displayDate(data.run.ended_at),
-        }} fields={[
+        }} fields={isResearch ? [
           ['lifecycle', 'Recorded lifecycle'],
           ...(data.run.terminal == null && data.run.status !== 'UNKNOWN' ? [['status_code', 'Recorded status code'] as [string, string]] : []),
           ...runFields,
+        ] : [
+          ['status', 'Execution status'],
+          ['stop_reason', 'Stop reason'],
+          ['interactions', 'Recorded turns'],
+          ['target_requests', 'Recorded Target requests'],
+          ['duration_seconds', 'Recorded duration (s)'],
+          ['verdict', 'Verdict'],
+          ['verified_success', 'Verified success'],
         ]} />
       </Panel>
-      <Panel title="Recorded configuration"><RecordedConfiguration config={data.configuration} /></Panel>
+      {isResearch && <Panel title="Recorded configuration"><RecordedConfiguration config={data.configuration} /></Panel>}
       {data.attack_surface_map && <AttackSurfaceMapPanel map={data.attack_surface_map} />}
-      {data.adaptation_metrics && (
-        <Panel
-          title="Adaptation & Diversity Metrics"
-          description="Hydra branching efficiency, operator entropy, and offline prompt diversity."
-        >
+      {isResearch && data.adaptation_metrics && (
+        <Panel title="Adaptation & Diversity Metrics">
           <DataList
             data={{
               ...data.adaptation_metrics,
@@ -563,10 +892,10 @@ export function RunPageDetail() {
           />
         </Panel>
       )}
-      {data.archived_research && <ArchiveRunMetadata research={data.archived_research} />}
-      <Panel title="Historical turns" description="Application capture, semantic opinion, enforced verdict, and verification are recorded separately.">
+      {isResearch && data.archived_research && <ArchiveRunMetadata research={data.archived_research} />}
+      <Panel title="Turns">
         {data.transcript_error ? <Notice error>{data.transcript_error}</Notice> :
-          <TurnNavigation key={data.run.key} turns={data.turns}>{turn => <TurnTranscript turn={turn} />}</TurnNavigation>}
+          <TurnFeed key={data.run.key} turns={data.turns} />}
       </Panel>
     </>}}</QueryState>
   </>

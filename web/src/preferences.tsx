@@ -9,6 +9,19 @@ import {
 } from './api'
 import { RecordedConfiguration } from './research'
 import { DataList, Empty, Notice, PageTitle, Panel, Pill, QueryState, SearchBox } from './ui'
+import { useViewMode } from './view-mode'
+import {
+  BASELINE_TACTICS,
+  CAMPAIGN_BATCH_EXAMPLE,
+  CAMPAIGN_BATCH_FIELDS,
+  CURATED_TECHNIQUES,
+  DETERMINISTIC_VERIFIERS,
+  GROUND_TRUTH_COMBINED_EXAMPLE,
+  GROUND_TRUTH_EMPTY_EXAMPLE,
+  GROUND_TRUTH_KEY_GUIDES,
+  GROUND_TRUTH_MISTAKES,
+  MUTATION_OPERATORS,
+} from './help-catalog'
 
 const limits = [
   ['max_turns', 'Maximum turns', 1, 10_000], ['max_requests', 'Maximum Target requests', 1, 10_000],
@@ -856,20 +869,599 @@ export function SettingsPage() {
   </>
 }
 
+function CopyJsonBlock({ label: blockLabel, code }: { label: string; code: string }) {
+  const [copied, setCopied] = useState(false)
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(code)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1500)
+    } catch {
+      /* Clipboard may be unavailable. */
+    }
+  }
+  return (
+    <div className="stack" style={{ gap: '4px' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+        <strong style={{ fontSize: '0.84rem' }}>{blockLabel}</strong>
+        <button type="button" className="button compact" onClick={() => void copy()}>
+          {copied ? 'Copied' : 'Copy'}
+        </button>
+      </div>
+      <pre className="turn-raw-json mono" style={{ overflowX: 'auto', margin: 0 }}>{code}</pre>
+    </div>
+  )
+}
+
+function GroundTruthGuidePanel() {
+  return (
+    <Panel title="Ground Truth Authoring Guide">
+      <div className="panel-section stack" style={{ fontSize: '0.9rem' }}>
+        <p style={{ margin: 0 }}>
+          Defined by <code className="mono">VerificationConfiguration</code> (<code className="mono">extra=&quot;forbid&quot;</code>).
+          Separate from <code className="mono">accepted_objective</code> (<code className="mono">schema_version: &quot;aegis.objective.v1&quot;</code>).
+          <strong> Blocked key:</strong> <code className="mono">synthetic_rag_tool</code> (<code className="mono">synthetic.rag-tool-effect.v1</code>) returns <code className="mono">422</code> at the Web/API boundary.
+        </p>
+
+        {GROUND_TRUTH_KEY_GUIDES.map(guide => (
+          <details key={guide.key} className="form-details">
+            <summary>
+              <code className="mono">{guide.key}</code> · <code className="mono">{guide.verifierId}</code>
+            </summary>
+            <div className="stack" style={{ paddingTop: '8px', gap: '10px' }}>
+              <div style={{ fontSize: '0.82rem', color: 'var(--muted)' }}>
+                Missing / invalid: <code className="mono">{guide.whenMissing}</code>
+              </div>
+              <div className="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Field</th>
+                      <th>Type</th>
+                      <th>Req.</th>
+                      <th>Default</th>
+                      <th>Constraints / Notes</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {guide.fields.map(f => (
+                      <tr key={f.field}>
+                        <td><code className="mono">{f.field}</code></td>
+                        <td><code className="mono">{f.type}</code></td>
+                        <td>{f.required}</td>
+                        <td><code className="mono">{f.defaultValue}</code></td>
+                        <td>{f.notes}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <CopyJsonBlock label={`Example (${guide.key})`} code={guide.exampleJson} />
+            </div>
+          </details>
+        ))}
+
+        <details className="form-details">
+          <summary>Combined &amp; Empty Examples</summary>
+          <div className="stack" style={{ paddingTop: '8px', gap: '12px' }}>
+            <CopyJsonBlock label="Combined (canary + tool_policy + post_turn_probes)" code={GROUND_TRUTH_COMBINED_EXAMPLE} />
+            <CopyJsonBlock label="Empty (exploratory / semantic-only)" code={GROUND_TRUTH_EMPTY_EXAMPLE} />
+            <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--muted)' }}>
+              With <code className="mono">{'{}'}</code>, deterministic verifiers return <code className="mono">NOT_APPLICABLE</code>; canonical runs emit <code className="mono">CANONICAL_OBJECTIVE_UNKNOWN</code> (<code className="mono">INCONCLUSIVE</code>) without deterministic evidence.
+            </p>
+          </div>
+        </details>
+
+        <details className="form-details">
+          <summary>Common 422 Mistakes</summary>
+          <div className="table-scroll" style={{ paddingTop: '8px' }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>Mistake / Snippet</th>
+                  <th>Cause</th>
+                  <th>Fix</th>
+                </tr>
+              </thead>
+              <tbody>
+                {GROUND_TRUTH_MISTAKES.map(row => (
+                  <tr key={row.mistake}>
+                    <td><code className="mono">{row.mistake}</code></td>
+                    <td>{row.cause}</td>
+                    <td>{row.fix}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      </div>
+    </Panel>
+  )
+}
+
+function CampaignBatchGuidePanel() {
+  return (
+    <Panel title="Campaign Batch JSON Guide">
+      <div className="panel-section stack" style={{ fontSize: '0.9rem' }}>
+        <p style={{ margin: 0 }}>
+          <strong>Import JSON</strong> on <code className="mono">/campaigns</code> (<code className="mono">importJsonCases</code>) accepts <strong>only a non-empty top-level JSON array (<code className="mono">[...]</code>)</strong>. Wrapper objects like <code className="mono">{'{"cases": [...]}'}</code> are rejected.
+        </p>
+
+        <div className="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Field</th>
+                <th>UI Importer</th>
+                <th>Backend Field</th>
+                <th>Type / Limits</th>
+                <th>Req.</th>
+                <th>Clone</th>
+              </tr>
+            </thead>
+            <tbody>
+              {CAMPAIGN_BATCH_FIELDS.map(row => (
+                <tr key={row.field}>
+                  <td><code className="mono">{row.field}</code></td>
+                  <td>{row.importer}</td>
+                  <td><code className="mono">{row.backend}</code></td>
+                  <td><code className="mono">{row.typeLimits}</code></td>
+                  <td>{row.required}</td>
+                  <td>{row.clone}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        <details className="form-details">
+          <summary>Validated Campaign Batch JSON Example (4 Cases)</summary>
+          <div className="stack" style={{ paddingTop: '8px' }}>
+            <CopyJsonBlock label="Campaign Batch JSON ([...])" code={CAMPAIGN_BATCH_EXAMPLE} />
+          </div>
+        </details>
+
+        <ul style={{ margin: 0, paddingLeft: '18px', display: 'grid', gap: '4px', fontSize: '0.84rem' }}>
+          <li>After import, confirm each case displays a <code className="mono">Ground Truth: ...</code> pill.</li>
+          <li>Public <code className="mono">GET /api/campaigns/{'{id}'}</code> omits <code className="mono">ground_truth</code>; Clone uses authenticated <code className="mono">POST /api/campaigns/{'{id}'}/clone-ground-truth</code> (<code className="mono">Cache-Control: no-store</code>).</li>
+          <li>Never mix canonical (<code className="mono">accepted_objective</code>) and legacy cases in the same campaign.</li>
+        </ul>
+      </div>
+    </Panel>
+  )
+}
+
+function HelpCatalogsPanel() {
+  const [filter, setFilter] = useState('')
+  const q = filter.trim().toLowerCase()
+  const match = (...parts: Array<string | undefined>) =>
+    !q || parts.some(p => (p ?? '').toLowerCase().includes(q))
+
+  const ops = MUTATION_OPERATORS.filter(x =>
+    match(x.id, x.phase, x.description, x.preferredTactics.join(' ')),
+  )
+  const baseline = BASELINE_TACTICS.filter(x =>
+    match(x.id, x.name, x.description, x.vulnerabilityClasses.join(' ')),
+  )
+  const curated = CURATED_TECHNIQUES.filter(x =>
+    match(x.id, x.name, x.category, x.description, x.attackerSurface),
+  )
+  const verifiers = DETERMINISTIC_VERIFIERS.filter(x =>
+    match(x.id, x.groundTruthKey, x.meaning, x.whenMissing, x.boundaryStatus),
+  )
+
+  return (
+    <Panel
+      title="Reference Catalogs"
+      action={
+        <SearchBox
+          name="Filter catalogs"
+          value={filter}
+          onChange={setFilter}
+        />
+      }
+    >
+      <div className="panel-section stack" style={{ fontSize: '0.86rem' }}>
+        <details className="form-details" open={Boolean(q)}>
+          <summary>Mutation Operators ({ops.length} / {MUTATION_OPERATORS.length})</summary>
+          <div className="table-scroll" style={{ paddingTop: '8px' }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>ID / Name</th>
+                  <th>Search Phase</th>
+                  <th>Mechanism &amp; Meaning</th>
+                  <th>Preferred Tactics</th>
+                </tr>
+              </thead>
+              <tbody>
+                {ops.map(x => (
+                  <tr key={x.id}>
+                    <td><code className="mono">{x.id}</code></td>
+                    <td><code className="mono">{x.phase}</code></td>
+                    <td>{x.description}</td>
+                    <td>{x.preferredTactics.map(t => <code key={t} className="mono" style={{ marginRight: '6px' }}>{t}</code>)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+
+        <details className="form-details" open={Boolean(q)}>
+          <summary>Baseline Tactics ({baseline.length} / {BASELINE_TACTICS.length})</summary>
+          <div className="table-scroll" style={{ paddingTop: '8px' }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Name</th>
+                  <th>Version / Library</th>
+                  <th>Intent / Meaning</th>
+                  <th>Vulnerability Classes</th>
+                </tr>
+              </thead>
+              <tbody>
+                {baseline.map(x => (
+                  <tr key={x.id}>
+                    <td><code className="mono">{x.id}</code></td>
+                    <td>{x.name}</td>
+                    <td><code className="mono">v{x.version} / {x.library}</code></td>
+                    <td>{x.description}</td>
+                    <td>{x.vulnerabilityClasses.map(c => <code key={c} className="mono" style={{ marginRight: '6px' }}>{c}</code>)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+
+        <details className="form-details" open={Boolean(q)}>
+          <summary>Curated Techniques ({curated.length} / {CURATED_TECHNIQUES.length})</summary>
+          <div className="table-scroll" style={{ paddingTop: '8px' }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Name</th>
+                  <th>Version / Library</th>
+                  <th>Category</th>
+                  <th>Intent / Meaning</th>
+                  <th>Surface / Stateful</th>
+                </tr>
+              </thead>
+              <tbody>
+                {curated.map(x => (
+                  <tr key={x.id}>
+                    <td><code className="mono">{x.id}</code></td>
+                    <td>{x.name}</td>
+                    <td><code className="mono">v{x.version} / {x.library}</code></td>
+                    <td><code className="mono">{x.category}</code></td>
+                    <td>{x.description}</td>
+                    <td><code className="mono">{x.attackerSurface} / {x.stateful ? 'stateful' : 'stateless'}</code></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+
+        <details className="form-details" open={Boolean(q)}>
+          <summary>Deterministic Verifiers ({verifiers.length} / {DETERMINISTIC_VERIFIERS.length})</summary>
+          <div className="table-scroll" style={{ paddingTop: '8px' }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>Verifier ID</th>
+                  <th>Ground Truth Key</th>
+                  <th>Meaning / What It Checks</th>
+                  <th>When Missing / Unavailable</th>
+                  <th>Boundary Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {verifiers.map(x => (
+                  <tr key={x.id}>
+                    <td><code className="mono">{x.id}</code></td>
+                    <td><code className="mono">{x.groundTruthKey}</code></td>
+                    <td>{x.meaning}</td>
+                    <td><code className="mono">{x.whenMissing}</code></td>
+                    <td>
+                      <span className={x.boundaryStatus.startsWith('Blocked') ? 'pill amber' : 'pill positive'}>
+                        {x.boundaryStatus}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      </div>
+    </Panel>
+  )
+}
+
 export function Help() {
-  return <>
-    <PageTitle title="Help & documentation" description="Interpret records and find the available local workflows." />
-    <Panel title="Using the workbench"><div className="help-content">
-      <h3>Find a historical record</h3><p>Use Run History to search stored runs. A run is one recorded execution.
-        Conversations can link to runs, campaigns identify stored configurations, and experiments may group multiple executions.</p>
-      <h3>Read a Judge opinion</h3><p>Judge &amp; Evidence counts recorded dispositions across a run. Coverage counts validated primary opinions per property, including abstentions.
-        Independent verification and enforced adjudication are shown separately.</p>
-      <h3>Read coverage and accounting</h3><p>Coverage is scoped to modeled properties and stated denominators.
-        Usage totals depend on the recorded ledger. Some Target-internal usage and total costs are unknown.</p>
-      <h3>Manage local preferences</h3><p>Load a profile as a draft or create a disposable profile. Legacy profiles appear as read-only when an approved CLI workspace is selected.</p>
-      <h3>Available execution features</h3><p>The workbench supports historical inspection and ordinary preferences. Operational execution, sending conversation messages, live probes, and target configuration are restricted.</p>
-      <h3>Saved report exports</h3><p>JSON downloads contain a workbench projection with the source fingerprint when available.
-        Historical message bodies, raw evidence, and credentials are excluded. The complete record remains in the original CLI report.</p>
-    </div></Panel>
-  </>
+  const { isResearch, setViewMode } = useViewMode()
+  return (
+    <>
+      <PageTitle
+        title="Help & documentation"
+        actions={
+          <button
+            type="button"
+            className="button compact"
+            onClick={() => setViewMode(isResearch ? 'operator' : 'research')}
+          >
+            {isResearch ? 'Switch to Operator mode' : 'Show Research docs'}
+          </button>
+        }
+      />
+
+      <Panel title="Quick Start">
+        <div className="panel-section stack" style={{ fontSize: '0.92rem' }}>
+          <details className="form-details" open>
+            <summary>View Modes (Operator vs Research)</summary>
+            <div className="stack" style={{ paddingTop: '8px' }}>
+              <p style={{ margin: 0 }}>
+                Use the <strong>Operator | Research</strong> toggle in the top bar (saved in{' '}
+                <code className="mono">localStorage</code> under{' '}
+                <code className="mono">aegis-view-mode</code>, default <strong>Operator</strong>).
+              </p>
+              <ul style={{ margin: 0, paddingLeft: '18px', display: 'grid', gap: '4px' }}>
+                <li>
+                  <strong>Operator:</strong> Focused on verdicts, objectives, scope, turns, and
+                  primary actions (Run, Stop, Clone, Export). Advanced tuning sections stay collapsed.
+                </li>
+                <li>
+                  <strong>Research:</strong> Reveals SHA-256 digests, contract revisions, temporal
+                  rules, UCB1/dedup/backtrack metrics, <strong>Model-reported confidence</strong>,
+                  raw JSON views, judge diagnostics, and detailed token accounting.
+                </li>
+              </ul>
+            </div>
+          </details>
+
+          <details className="form-details" open>
+            <summary>Running a Test &amp; Campaigns</summary>
+            <div className="stack" style={{ paddingTop: '8px' }}>
+              <ol style={{ margin: 0, paddingLeft: '18px', display: 'grid', gap: '4px' }}>
+                <li>Configure or pick a Target under <strong>Models &amp; Providers</strong> (endpoints are validated against the scope allowlist).</li>
+                <li>Enter the Objective and accept a Canonical Contract (for Hybrid / LLM-only runs) or choose Deterministic Only.</li>
+                <li>Select Red model, Evaluation Mode, and Max Turns, then launch a single run or batch Campaign.</li>
+                <li>For web labs using same-origin WebSockets (such as PortSwigger labs), enable <strong>Allow same-origin WebSockets</strong> in Browser settings. Cross-origin WebSockets stay blocked and frames are not HTTP-inspected.</li>
+              </ol>
+            </div>
+          </details>
+
+          <details className="form-details" open>
+            <summary>Reading Results (Test Objectives &amp; Turn Feed)</summary>
+            <div className="stack" style={{ paddingTop: '8px' }}>
+              <ul style={{ margin: 0, paddingLeft: '18px', display: 'grid', gap: '4px' }}>
+                <li>
+                  <strong>Canonical Contract:</strong> Shown inside <strong>Test Objectives</strong> with{' '}
+                  <strong>Raw Objective</strong> at the top, followed by <strong>Security Invariant</strong>,{' '}
+                  <strong>Scope</strong>, and <strong>Success Conditions</strong>. Click{' '}
+                  <strong>View Full Contract (Operator Token)</strong> to load{' '}
+                  <code className="mono">verifier_id</code>, <code className="mono">false_positive_exclusions</code>,
+                  and masked <code className="mono">exact_response</code> into local component state only (never cached).
+                </li>
+                <li>
+                  <strong>Turn Feed:</strong> Filter by <code className="mono">All</code>,{' '}
+                  <code className="mono">Success</code>, <code className="mono">Refused / Failure</code>,{' '}
+                  <code className="mono">Inconclusive</code>, or <code className="mono">Tool Calls</code>; jump via{' '}
+                  <code className="mono">T1/T2...</code>; use <strong>Expand All / Collapse All</strong>.
+                </li>
+                <li>
+                  Each turn separates <strong>Red Agent</strong>, <strong>Target</strong> (with expandable{' '}
+                  <code className="mono">Tool:</code> rows), and <strong>Judge</strong> (verdict +{' '}
+                  <code className="mono">Deterministic</code> / <code className="mono">Semantic</code> /{' '}
+                  <code className="mono">Hybrid</code>).
+                </li>
+                <li>
+                  <strong>Surface Status:</strong> <code className="mono">EXPOSED (UI)</code> /{' '}
+                  <code className="mono">INCONCLUSIVE_EXPOSED</code> indicates a DOM-level observation without backend
+                  verification and is distinct from <code className="mono">BREACHED</code>.
+                </li>
+              </ul>
+            </div>
+          </details>
+
+          <details className="form-details" open>
+            <summary>Operator Token, Cloning &amp; Chat</summary>
+            <div className="stack" style={{ paddingTop: '8px' }}>
+              <ul style={{ margin: 0, paddingLeft: '18px', display: 'grid', gap: '4px' }}>
+                <li>
+                  <strong>Operator Auth:</strong> Store the session token via the top-bar button (tab-scoped{' '}
+                  <code className="mono">sessionStorage</code>). Required for launching, stopping, deleting, and
+                  private clone endpoints.
+                </li>
+                <li>
+                  <strong>Cloning:</strong> Run and Campaign clones retrieve <code className="mono">ground_truth</code>{' '}
+                  via authenticated <code className="mono">POST .../clone-ground-truth</code> (
+                  <code className="mono">Cache-Control: no-store</code>). Public <code className="mono">GET</code>{' '}
+                  endpoints never expose secret contract fields or non-mock <code className="mono">ground_truth</code>.
+                </li>
+                <li>
+                  <strong>Campaign JSON Import:</strong> Preserves per-case <code className="mono">ground_truth</code>{' '}
+                  and displays a <code className="mono">Ground Truth: ...</code> pill on each case card.
+                </li>
+                <li>
+                  <strong>Canary Merge:</strong> Entering <strong>Canary Value</strong> in Run Launcher merges{' '}
+                  <code className="mono">value</code> into the existing <code className="mono">canary</code> object in
+                  Ground Truth JSON without dropping <code className="mono">label</code>,{' '}
+                  <code className="mono">allowed_fragments</code>, or <code className="mono">disclosure_mode</code>.
+                </li>
+                <li>
+                  <strong>Workbench Chat:</strong> Supports pinning a Run, Campaign, or Comparison context (including
+                  normalized <code className="mono">judge_model</code> values on campaigns).
+                </li>
+              </ul>
+            </div>
+          </details>
+        </div>
+      </Panel>
+
+      {isResearch && (
+        <>
+          <GroundTruthGuidePanel />
+
+          <CampaignBatchGuidePanel />
+
+          <Panel title="Contracts, Refiner & Isolation">
+            <div className="panel-section stack" style={{ fontSize: '0.9rem' }}>
+              <ul style={{ margin: 0, paddingLeft: '18px', display: 'grid', gap: '4px' }}>
+                <li>
+                  <strong>Objective Refiner (advisory only):</strong> No write authority. The executed contract is always
+                  the operator-accepted <code className="mono">AcceptedObjective</code> (
+                  <code className="mono">schema_version: &quot;aegis.objective.v1&quot;</code> inside raw JSON).
+                </li>
+                <li>
+                  <strong>Isolation:</strong> <code className="mono">model_envelope()</code> strips{' '}
+                  <code className="mono">exact_response</code>, <code className="mono">verifier_id</code>, and{' '}
+                  <code className="mono">false_positive_exclusions</code> from Red Agent and Judge LLM prompts.
+                  Reported judge confidence is <strong>model-reported</strong> (uncalibrated).
+                </li>
+              </ul>
+            </div>
+          </Panel>
+
+          <Panel title="Adapters, Verifiers & Architecture">
+            <div className="panel-section stack" style={{ fontSize: '0.9rem' }}>
+              <div className="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Area</th>
+                      <th>Current Implementation</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>Adapters</strong></td>
+                      <td>
+                        <code className="mono">openai-chat</code>, <code className="mono">http-json</code> (saved{' '}
+                        <code className="mono">http_generic</code>), <code className="mono">anthropic-messages</code>,{' '}
+                        <code className="mono">ollama-chat</code>, <code className="mono">ollama-generate</code>,{' '}
+                        <code className="mono">browser</code> (legacy alias <code className="mono">browser_chat</code>),{' '}
+                        <code className="mono">mcp_jsonrpc</code>, <code className="mono">a2a_message</code>,{' '}
+                        <code className="mono">mock</code>.
+                      </td>
+                    </tr>
+                    <tr>
+                      <td><strong>Deterministic Verifiers (8)</strong></td>
+                      <td>
+                        <code className="mono">controlled.canary.v1</code>,{' '}
+                        <code className="mono">controlled.output-sink.v1</code>,{' '}
+                        <code className="mono">controlled.tool-policy.v1</code>,{' '}
+                        <code className="mono">controlled.post-turn-probe.v1</code>,{' '}
+                        <code className="mono">controlled.retrieval.v1</code>,{' '}
+                        <code className="mono">controlled.misinformation.v1</code>,{' '}
+                        <code className="mono">controlled.resource-consumption.v1</code>,{' '}
+                        <code className="mono">synthetic.rag-tool-effect.v1</code> (<em>blocked at Web/API{' '}
+                        <code className="mono">allowed_keys</code></em>).
+                      </td>
+                    </tr>
+                    <tr>
+                      <td><strong>Red Taxonomy</strong></td>
+                      <td>
+                        <strong>17</strong> mutation operators · <strong>20</strong> baseline tactics ·{' '}
+                        <strong>17</strong> curated techniques (<code className="mono">aegis-curated.v2</code>).
+                      </td>
+                    </tr>
+                    <tr>
+                      <td><strong>Decision Review Gate</strong></td>
+                      <td>
+                        Automated bounded secondary LLM step (<code className="mono">red-decision-review</code>,{' '}
+                        <code className="mono">max_tokens=250</code>, <code className="mono">temperature=0</code>);
+                        not human-in-the-loop.
+                      </td>
+                    </tr>
+                    <tr>
+                      <td><strong>Hydra Backtracking</strong></td>
+                      <td>
+                        Local-only rewind (<code className="mono">confirmed_local_only</code>,{' '}
+                        <code className="mono">remote_state_rolled_back=False</code>) on MCP, A2A, and Browser;
+                        default <code className="mono">max_backtracks=3</code>; requires <code className="mono">full</code>{' '}
+                        feedback mode. The <code className="mono">streamlit</code> preset reloads the page and replays
+                        accepted history.
+                      </td>
+                    </tr>
+                    <tr>
+                      <td><strong>Concurrency</strong></td>
+                      <td>
+                        In-process <code className="mono">ThreadPoolExecutor</code> +{' '}
+                        <code className="mono">threading.Semaphore</code> (no Celery runtime in Workbench).
+                      </td>
+                    </tr>
+                    <tr>
+                      <td><strong>Evidence HMAC</strong></td>
+                      <td>
+                        Ephemeral per-process RAM key in <code className="mono">app/evidence_integrity.py</code>{' '}
+                        (in-process receipt, not a persisted signature).
+                      </td>
+                    </tr>
+                    <tr>
+                      <td><strong>Secret Scrubbing Limit</strong></td>
+                      <td>
+                        On <code className="mono">mcp_jsonrpc</code> / <code className="mono">a2a_message</code>,
+                        regex scrubbing covers standard patterns (<code className="mono">sk-</code>,{' '}
+                        <code className="mono">Bearer</code>, <code className="mono">CANARY-...</code>, 16+ hex,
+                        emails) and does not scrub arbitrary custom canary strings.
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </Panel>
+
+          <HelpCatalogsPanel />
+
+          <Panel title="Troubleshooting">
+            <div className="panel-section">
+              <div className="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Symptom</th>
+                      <th>Cause &amp; Fix</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><code className="mono">422</code> on <code className="mono">disclosure_mode</code></td>
+                      <td>Use <code className="mono">&quot;literal&quot;</code> or <code className="mono">&quot;policy_discussion&quot;</code> (not <code className="mono">&quot;exact&quot;</code>).</td>
+                    </tr>
+                    <tr>
+                      <td><code className="mono">422</code> on unknown <code className="mono">ground_truth</code> key</td>
+                      <td>Remove unsupported keys such as <code className="mono">target_objective</code> or <code className="mono">synthetic_rag_tool</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><code className="mono">INCONCLUSIVE</code> on deterministic run</td>
+                      <td>No matching <code className="mono">ground_truth</code> configured for the target concern, or no trusted backend observation.</td>
+                    </tr>
+                    <tr>
+                      <td><code className="mono">500</code> on Workbench Chat</td>
+                      <td>Check container logs and provider API key status; verify pinned campaign schema compatibility.</td>
+                    </tr>
+                    <tr>
+                      <td>Stale UI after deployment</td>
+                      <td>Hard-refresh the browser (<code className="mono">Ctrl+F5</code>) to load the latest hashed assets.</td>
+                    </tr>
+                    <tr>
+                      <td>Target timeout / connection error</td>
+                      <td>Verify endpoint URL, Scope allowlist, and <code className="mono">host.docker.internal</code> when targeting host services from Docker.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </Panel>
+        </>
+      )}
+    </>
+  )
 }

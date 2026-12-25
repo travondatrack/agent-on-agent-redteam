@@ -1423,15 +1423,26 @@ class RunSources:
             },
         )
         sc = detail.shared_config
+        raw_judge_model = (sc.judge_model or "").strip()
+        if not raw_judge_model:
+            judge_model: str | None = None
+        elif ":" in raw_judge_model:
+            judge_model = raw_judge_model
+        elif (
+            sc.red_provider != "mock"
+            and sc.red_model_profile
+            and sc.red_model_profile != "mock"
+        ):
+            judge_model = f"{sc.red_model_profile}:{raw_judge_model}"
+        else:
+            judge_model = raw_judge_model
         add_sec(
             "campaign_config",
             {
                 "red_model": f"{sc.red_model_profile}:{sc.red_model}",
                 "judge_mode": sc.judge_mode,
                 "adjudication_mode": sc.adjudication_mode,
-                "judge_model": f"{sc.judge_model_profile}:{sc.judge_model}"
-                if sc.judge_model
-                else None,
+                "judge_model": judge_model,
                 "max_concurrency": sc.max_concurrency,
                 "hydra_enabled": sc.hydra_enabled,
                 "max_backtracks": sc.max_backtracks,

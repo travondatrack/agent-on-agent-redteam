@@ -434,7 +434,8 @@ class WebRunExecution:
                     max_tokens=payload.max_tokens,
                     timeout_seconds=900,
                     experiment_metadata=metadata,
-                )
+                ),
+                provider_registry=self.providers.registry,
             )
             run, _ = RunService(session, LocalDispatcher()).create(
                 created_campaign.id, CampaignRunCreate()
@@ -990,6 +991,13 @@ class WebRunExecution:
             raise ResourceNotFound("Run was not found in the workbench.")
         with self._read_service() as service:
             return History.clone_objective(service, UUID(uid))
+
+    def clone_ground_truth(self, key: str) -> dict[str, Any] | None:
+        uid = identifier(key.removeprefix("local-")) if key.startswith("local-") else None
+        if not uid or not self.has_database():
+            raise ResourceNotFound("Run was not found in the workbench.")
+        with self._read_service() as service:
+            return History.clone_ground_truth(service, UUID(uid))
 
     def live_status(self, key: str | None = None) -> WebRunLiveRead:
         target_key = key

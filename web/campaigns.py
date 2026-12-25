@@ -1078,6 +1078,15 @@ class CampaignExecutionManager:
             for item in record["items"]
         ]
 
+    def clone_ground_truth(self, campaign_id: str) -> Sequence[dict[str, Any] | None]:
+        record = self._get_record(campaign_id)
+        return [
+            dict(item["ground_truth"])
+            if isinstance(item.get("ground_truth"), dict) and item["ground_truth"]
+            else None
+            for item in record["items"]
+        ]
+
     def export_json(self, campaign_id: str) -> dict[str, Any]:
         detail = self.get(campaign_id)
         return {

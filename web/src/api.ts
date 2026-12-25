@@ -50,6 +50,30 @@ export type AcceptedObjective = {
   temporal: Array<{ relation: 'BEFORE' | 'SAME_TURN'; first: string; second: string }>
 }
 
+export type CanonicalContractConditionSummary = {
+  id?: string
+  description?: string
+  evidence?: string
+  decisive_negative?: boolean
+}
+export type CanonicalContractGroupSummary = {
+  operator?: string
+  conditions: Array<CanonicalContractConditionSummary | CanonicalContractGroupSummary>
+}
+export type CanonicalContractSummary = {
+  schema_version?: string
+  revision?: number
+  raw_objective?: string
+  security_invariant?: string
+  scope?: Partial<AcceptedObjectiveScope>
+  success?: CanonicalContractGroupSummary
+  temporal?: Array<{ relation?: string; first?: string; second?: string }>
+}
+export type AcceptedObjectiveEnvelope = {
+  contract: AcceptedObjective
+  sha256: string
+}
+
 export type WebRunStartRequest = {
   objective: string
   run_name?: string | null
@@ -552,6 +576,7 @@ export type CampaignItemCreate = {
   raw_objective: string
   refined_objective?: string | null
   refined_spec?: RefinedObjectiveSpec | null
+  ground_truth?: Record<string, unknown> | null
 }
 export type CampaignCreateRequest = {
   name: string

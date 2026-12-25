@@ -1,4 +1,5 @@
 import json
+import math
 import os
 from pathlib import Path
 from typing import Any, Literal
@@ -12,7 +13,50 @@ from app.model_clients.errors import ModelUnavailableError
 from app.model_clients.openai_compatible import OpenAICompatibleModelClient
 from app.model_clients.registry import ModelProviderRegistry, default_model_provider_registry
 
-CONVERSATION_TIMEOUT_SECONDS = 60.0
+CONVERSATION_TIMEOUT_SECONDS = 120.0
+DEFAULT_CHAT_MAX_TOKENS = 8192
+DEFAULT_CHAT_COMPOSE_MAX_TOKENS = 8192
+
+
+def _positive_int_env(name: str, *, default: int | None) -> int | None:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    cleaned = raw.strip().casefold()
+    if cleaned in {"0", "none", "null", "omit"}:
+        return None
+    try:
+        value = int(cleaned)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _positive_float_env(name: str, *, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        return default
+    return value if math.isfinite(value) and value > 0 else default
+
+
+def chat_max_tokens() -> int | None:
+    return _positive_int_env("AEGIS_CHAT_MAX_TOKENS", default=DEFAULT_CHAT_MAX_TOKENS)
+
+
+def chat_compose_max_tokens() -> int | None:
+    base = chat_max_tokens()
+    default = DEFAULT_CHAT_COMPOSE_MAX_TOKENS if base is None else base
+    if "AEGIS_CHAT_COMPOSE_MAX_TOKENS" not in os.environ:
+        return base
+    return _positive_int_env("AEGIS_CHAT_COMPOSE_MAX_TOKENS", default=default)
+
+
+def chat_timeout_seconds() -> float:
+    return _positive_float_env("AEGIS_CHAT_TIMEOUT_SECONDS", default=CONVERSATION_TIMEOUT_SECONDS)
 
 
 def _enabled(name: str, *, default: bool = False) -> bool:
@@ -167,6 +211,21 @@ def resolve_chatbot_provider(
     return None, None, False, "no_provider_configured"
 
 
+def _apply_chat_client_defaults(client: ModelClient, settings: Settings) -> None:
+    if not isinstance(client, OpenAICompatibleModelClient):
+        return
+    timeout = chat_timeout_seconds()
+    if os.environ.get("AEGIS_CHAT_TIMEOUT_SECONDS", "").strip():
+        client.timeout_seconds = timeout
+    elif "model_request_timeout_seconds" not in settings.model_fields_set:
+        client.timeout_seconds = timeout
+    elif client.timeout_seconds < timeout:
+        client.timeout_seconds = timeout
+    if chat_max_tokens() is None or chat_compose_max_tokens() is None:
+        # Avoid falling back to registry default_generation_parameters["max_tokens"] (e.g. 800).
+        client.default_generation_parameters.pop("max_tokens", None)
+
+
 def create_chat_deepseek_client(
     settings: Settings,
     registry: ModelProviderRegistry,
@@ -181,11 +240,7 @@ def create_chat_deepseek_client(
         effective = settings.model_copy(update={"deepseek_api_key": vault_key})
         effective_registry = default_model_provider_registry(effective)
     client = effective_registry.create("deepseek", model, max_retries=0)
-    if (
-        isinstance(client, OpenAICompatibleModelClient)
-        and "model_request_timeout_seconds" not in settings.model_fields_set
-    ):
-        client.timeout_seconds = CONVERSATION_TIMEOUT_SECONDS
+    _apply_chat_client_defaults(client, settings)
     return client
 
 
@@ -213,8 +268,7 @@ def create_chat_llm_client(
         if providers is not None and hasattr(providers, "_sync_registry_ollama"):
             providers._sync_registry_ollama([model])
         client = registry.create("ollama", model, max_retries=0)
-        if isinstance(client, OpenAICompatibleModelClient):
-            client.timeout_seconds = CONVERSATION_TIMEOUT_SECONDS
+        _apply_chat_client_defaults(client, settings)
         return client
     return create_chat_deepseek_client(
         settings,
